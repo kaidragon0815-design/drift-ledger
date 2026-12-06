@@ -1,0 +1,113 @@
+/**
+ * Drift Ledger — append-only finding ledger (pure JS, no Forge imports).
+ * Created 2026-12-06.
+ *
+ * Entry: { seq, at, type, findingId, by, note, finding? }
+ * type ∈ FINDING_OPENED | FINDING_RESOLVED | FINDING_ACKNOWLEDGED | SCAN
+ * Prior entries are never mutated; current state is derived by replay().
+ */
+'use strict';
+
+const ENTRY_TYPES = Object.freeze({
+  OPENED: 'FINDING_OPENED',
+  RESOLVED: 'FINDING_RESOLVED',
+  ACKNOWLEDGED: 'FINDING_ACKNOWLEDGED',
+  SCAN: 'SCAN',
+});
+
+const CHUNK_SIZE = 200;
+
+function sortedEntries(entries) {
+  return [...(entries || [])].sort((a, b) => (a.seq || 0) - (b.seq || 0));
+}
+
+function lastSeq(entries) {
+  let max = 0;
+  for (const e of entries || []) if ((e.seq || 0) > max) max = e.seq;
+  return max;
+}
+
+/**
+ * Replay entries into current state.
+ * @returns {Map<string, {findingId, status, finding, openedAt, resolvedAt, acknowledgedAt, acknowledgedBy, note, timesOpened}>}
+ */
+function replay(entries) {
+  const state = new Map();
+  for (const e of sortedEntries(entries)) {
+    if (!e.findingId || e.type === ENTRY_TYPES.SCAN) continue;
+    const prev = state.get(e.findingId);
+    if (e.type === ENTRY_TYPES.OPENED) {
+      state.set(e.findingId, {
+        findingId: e.findingId,
+        status: 'open',
+        finding: e.finding || (prev && prev.finding) || null,
+        openedAt: e.at,
+        resolvedAt: null,
+        acknowledgedAt: null,
+        acknowledgedBy: null,
+        note: null,
+        timesOpened: (prev ? prev.timesOpened : 0) + 1,
+      });
+    } else if (e.type === ENTRY_TYPES.RESOLVED && prev) {
+      state.set(e.findingId, { ...prev, status: 'resolved', resolvedAt: e.at });
+    } else if (e.type === ENTRY_TYPES.ACKNOWLEDGED && prev && prev.status !== 'resolved') {
+      state.set(e.findingId, { ...prev, status: 'acknowledged', acknowledgedAt: e.at, acknowledgedBy: e.by || null, note: e.note || prev.note });
+    }
+  }
+  return state;
+}
+
+/** Timestamp of the latest SCAN entry, or null. */
+function lastScanAt(entries) {
+  let at = null;
+  for (const e of sortedEntries(entries)) if (e.type === ENTRY_TYPES.SCAN) at = e.at;
+  return at;
+}
+
+/**
+ * Compute the new entries produced by a scan. Idempotent: applying the same findings twice
+ * opens nothing new (only a SCAN marker is appended). Vanished findings are resolved;
+ * previously resolved findings that re-appear are re-opened.
+ */
+function applyScan(ledgerEntries, findings, { by = 'drift-ledger', now } = {}) {
+  const at = now || new Date().toISOString();
+  const state = replay(ledgerEntries);
+  let seq = lastSeq(ledgerEntries);
+  const out = [];
+  const current = new Map();
+  for (const f of findings || []) current.set(f.id, f);
+  let opened = 0;
+  let resolved = 0;
+  for (const [id, f] of current) {
+    const s = state.get(id);
+    if (!s || s.status === 'resolved') {
+      out.push({ seq: ++seq, at, type: ENTRY_TYPES.OPENED, findingId: id, by, note: s ? 'reopened' : null, finding: f });
+      opened++;
+    }
+  }
+  for (const [id, s] of state) {
+    if (s.status !== 'resolved' && !current.has(id)) {
+      out.push({ seq: ++seq, at, type: ENTRY_TYPES.RESOLVED, findingId: id, by, note: 'no longer detected' });
+      resolved++;
+    }
+  }
+  out.push({ seq: seq + 1, at, type: ENTRY_TYPES.SCAN, findingId: null, by, note: `findings=${current.size} opened=${opened} resolved=${resolved}` });
+  return out;
+}
+
+/** New ACKNOWLEDGED entry (or [] if the finding is unknown or already resolved). */
+function acknowledge(ledgerEntries, findingId, { by, note, now } = {}) {
+  const s = replay(ledgerEntries).get(findingId);
+  if (!s || s.status === 'resolved') return [];
+  return [{ seq: lastSeq(ledgerEntries) + 1, at: now || new Date().toISOString(), type: ENTRY_TYPES.ACKNOWLEDGED, findingId, by: by || null, note: note ? String(note).slice(0, 500) : null }];
+}
+
+/** Split entries into storage chunks of CHUNK_SIZE. */
+function chunkEntries(entries, size = CHUNK_SIZE) {
+  const sorted = sortedEntries(entries);
+  const chunks = [];
+  for (let i = 0; i < sorted.length; i += size) chunks.push(sorted.slice(i, i + size));
+  return chunks;
+}
+
+module.exports = { ENTRY_TYPES, CHUNK_SIZE, replay, applyScan, acknowledge, lastScanAt, lastSeq, chunkEntries };

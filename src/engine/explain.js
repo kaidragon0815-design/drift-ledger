@@ -1,0 +1,86 @@
+/**
+ * Drift Ledger — deterministic plain-English explanations (no LLM).
+ * Created 2026-12-06.
+ */
+'use strict';
+
+const { displayValue } = require('./model');
+
+function fmtWhen(e) {
+  const parts = [];
+  if (e.changedAt) parts.push(`on ${e.changedAt}`);
+  if (e.changedBy) parts.push(`by ${e.changedBy}`);
+  if (e.source) parts.push(`(source: ${e.source})`);
+  return parts.length ? ' ' + parts.join(' ') : '';
+}
+
+function evidenceLines(finding) {
+  return (finding.evidence || []).map(
+    (e) => `- ${e.field}: expected ${displayValue(e.expected)}, actual ${displayValue(e.actual)}${fmtWhen(e)}`,
+  );
+}
+
+const TEMPLATES = {
+  REQ_CHANGED_AFTER_START: {
+    what: (f) => `Requirement ${f.requirementId} was revised after work item ${f.workItemKey} had already started or finished, so the work was built against an older version.`,
+    fix: (f) => `Review the diff between the versions of ${f.requirementId}, update ${f.workItemKey} (or re-link it to refresh its snapshot) and re-open it if rework is needed.`,
+  },
+  KEY_FIELD_MISMATCH: {
+    what: (f) => `A key field of requirement ${f.requirementId} no longer matches the value work item ${f.workItemKey} was built against.`,
+    fix: (f) => `Align ${f.workItemKey} with the current value in ${f.requirementId}, then re-link the requirement to capture a fresh snapshot.`,
+  },
+  DONE_BUT_DEPRECATED: {
+    what: (f) => `Work item ${f.workItemKey} was completed, but requirement ${f.requirementId} has since been deprecated.`,
+    fix: (f) => `Confirm whether the output of ${f.workItemKey} should be withdrawn or re-linked to the requirement that replaced ${f.requirementId}.`,
+  },
+  ORPHAN_WORK_ITEM: {
+    what: (f) => `Work item ${f.workItemKey} is not linked to any requirement, so drift cannot be tracked for it.`,
+    fix: (f) => `Link ${f.workItemKey} to its requirement, or add the label "no-req" if it intentionally has none.`,
+  },
+  UNCOVERED_REQUIREMENT: {
+    what: (f) => `Active requirement ${f.requirementId} has no linked work items, so nobody is tracked as delivering it.`,
+    fix: (f) => `Create or link a work item for ${f.requirementId}, or mark the requirement deprecated if it is no longer needed.`,
+  },
+  ACCEPTANCE_CHANGED: {
+    what: (f) => `The acceptance criteria of requirement ${f.requirementId} changed after work item ${f.workItemKey} was linked.`,
+    fix: (f) => `Re-check ${f.workItemKey} against the new acceptance criteria and re-link to capture the new snapshot.`,
+  },
+  CAMPAIGN_CREATIVE_STALE: {
+    what: (f) => `Creative/asset item ${f.workItemKey} is marked done, but the offer or claim copy in campaign brief ${f.requirementId} changed afterwards, so the published creative shows outdated terms.`,
+    fix: (f) => `Pull or update the creative from ${f.workItemKey} before launch and get the new claim copy re-approved.`,
+  },
+  SUPERSEDED_REVISION: {
+    what: (f) => `Work item ${f.workItemKey} is based on a drawing revision that has been superseded by the revision now effective in ${f.requirementId}.`,
+    fix: (f) => `Stop work on ${f.workItemKey}, quarantine parts made to the old revision, and re-issue the job against the effective revision and ECO.`,
+  },
+  UNAPPROVED_PROOF_IN_PRODUCTION: {
+    what: (f) => `Work item ${f.workItemKey} is in production (or done) using a proof version that is not the approved proof in ${f.requirementId}.`,
+    fix: (f) => `Hold production for ${f.workItemKey}, remake plates/dies from the approved proof, and record the customer approval.`,
+  },
+  TERMS_NOT_EFFECTIVE: {
+    what: (f) => `Case ${f.workItemKey} uses policy terms that were not the effective terms of ${f.requirementId} on the case date.`,
+    fix: (f) => `Re-issue the document for ${f.workItemKey} on the terms effective on the case date and inform the client of the differences.`,
+  },
+};
+
+function suggestFix(finding) {
+  const t = TEMPLATES[finding && finding.ruleId];
+  return t ? t.fix(finding) : 'Review the evidence and align the work item with its requirement.';
+}
+
+/** Plain-English deterministic explanation including evidence and a suggested fix. */
+function explain(finding) {
+  if (!finding || !finding.ruleId) return 'No finding supplied.';
+  const t = TEMPLATES[finding.ruleId];
+  const what = t ? t.what(finding) : `Rule ${finding.ruleId} detected drift.`;
+  const lines = [
+    `[${String(finding.severity || 'medium').toUpperCase()}] ${finding.ruleId}: ${finding.title}`,
+    what,
+  ];
+  const ev = evidenceLines(finding);
+  if (ev.length) lines.push('Evidence:', ...ev);
+  lines.push(`Suggested fix: ${suggestFix(finding)}`);
+  return lines.join('\n');
+}
+
+module.exports = { explain, suggestFix, TEMPLATES };

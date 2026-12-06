@@ -1,0 +1,55 @@
+/**
+ * Drift Ledger tests — in-memory fake Jira client and clock. Created 2026-12-06.
+ */
+'use strict';
+
+function makeClock(start = '2026-12-06T00:00:00.000Z', stepMs = 60000) {
+  let t = Date.parse(start);
+  return () => {
+    t += stepMs;
+    return new Date(t).toISOString();
+  };
+}
+
+function createFakeJira(clock) {
+  const issues = new Map();
+  const counters = {};
+  const calls = [];
+  return {
+    issues,
+    calls,
+    async searchProjectIssues(pk) {
+      calls.push(['search', pk]);
+      return [...issues.values()].filter((w) => w.key.startsWith(pk + '-')).map((w) => structuredClone(w));
+    },
+    async getWorkItem(key) {
+      calls.push(['get', key]);
+      if (!issues.has(key)) throw new Error(`Jira issue ${key} failed: HTTP 404`);
+      return structuredClone(issues.get(key));
+    },
+    async setLink(key, value) {
+      calls.push(['setLink', key, value.requirementId]);
+      const w = issues.get(key);
+      w.requirementId = value.requirementId;
+      w.snapshot = value.snapshot;
+      return true;
+    },
+    async createIssue({ projectKey, summary, labels = [] }) {
+      counters[projectKey] = (counters[projectKey] || 0) + 1;
+      const key = `${projectKey}-${counters[projectKey]}`;
+      calls.push(['create', key, summary]);
+      issues.set(key, { key, summary, status: 'To Do', statusCategory: 'new', statusChangedAt: clock(), assignee: null, dueDate: null, requirementId: null, snapshot: null, labels });
+      return key;
+    },
+    async transitionToCategory(key, cat) {
+      calls.push(['transition', key, cat]);
+      const w = issues.get(key);
+      w.statusCategory = cat;
+      w.status = cat === 'done' ? 'Done' : 'In Progress';
+      w.statusChangedAt = clock();
+      return true;
+    },
+  };
+}
+
+module.exports = { createFakeJira, makeClock };

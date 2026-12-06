@@ -5,10 +5,12 @@
   "description": "Drift Ledger - deterministic requirement drift ledger for Jira business teams (Codegeist 2026). Created 2026-12-06.",
   "license": "UNLICENSED",
   "type": "commonjs",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
-    "test": "node --test test/",
-    "lint": "eslint src test",
+    "test": "node --test \"test/**/*.test.js\"",
+    "lint": "eslint src test eslint.config.js",
     "forge:lint": "forge lint"
   },
   "dependencies": {
@@ -19,5 +21,10 @@
     "@forge/resolver": "^2.0.2",
     "react": "^18.3.1"
   },
-  "devDependencies": {}
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0"
+  },
+  "main": "src/index.js"
 }

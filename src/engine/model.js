@@ -1,0 +1,197 @@
+/**
+ * Drift Ledger — domain model helpers (pure JS, no Forge imports).
+ * Created 2026-12-06.
+ *
+ * Shapes (see SPEC.md "Domain model"):
+ *  Requirement: { id, source, sourceRef, title, version, status, updatedAt, updatedBy, pack, fields, acceptance, history? }
+ *  WorkItem:    { key, summary, status, statusCategory, statusChangedAt, assignee, dueDate, requirementId,
+ *                 snapshot: { requirementVersion, fields, acceptanceHash, acceptance?, capturedAt }, labels }
+ *  Finding:     { id, ruleId, severity, requirementId, workItemKey, title, evidence[], detectedAt, status, pack }
+ */
+'use strict';
+
+const crypto = require('node:crypto');
+
+const SEVERITIES = Object.freeze(['high', 'medium', 'low']);
+const SEVERITY_RANK = Object.freeze({ high: 0, medium: 1, low: 2 });
+const STATUS_CATEGORIES = Object.freeze(['new', 'indeterminate', 'done']);
+const REQUIREMENT_STATUSES = Object.freeze(['active', 'deprecated']);
+const SOURCES = Object.freeze(['confluence', 'notion', 'demo']);
+const PACK_KEYS = Object.freeze(['campaign', 'mold-eco', 'print-proof', 'insurance', 'core']);
+const FINDING_STATUSES = Object.freeze(['open', 'acknowledged', 'resolved']);
+
+const RULE_IDS = Object.freeze({
+  R1: 'REQ_CHANGED_AFTER_START',
+  R2: 'KEY_FIELD_MISMATCH',
+  R3: 'DONE_BUT_DEPRECATED',
+  R4: 'ORPHAN_WORK_ITEM',
+  R5: 'UNCOVERED_REQUIREMENT',
+  R6: 'ACCEPTANCE_CHANGED',
+});
+
+/** Short, stable hex hash (sha1, truncated). */
+function stableHash(input, length = 16) {
+  return crypto.createHash('sha1').update(String(input)).digest('hex').slice(0, length);
+}
+
+/** Normalise a scalar/array value so that cosmetically different values compare equal. */
+function normalizeValue(value) {
+  if (value === undefined || value === null) return '';
+  if (Array.isArray(value)) {
+    return value.map((v) => normalizeValue(v)).filter((v) => v !== '').sort().join('|');
+  }
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : '';
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (typeof value === 'object') {
+    return JSON.stringify(Object.keys(value).sort().map((k) => [k, normalizeValue(value[k])]));
+  }
+  const s = String(value).replace(/\s+/g, ' ').trim();
+  if (/^-?\d+(\.\d+)?%?$/.test(s)) {
+    return String(Number(s.replace('%', '')));
+  }
+  return s;
+}
+
+function valuesEqual(a, b) {
+  return normalizeValue(a) === normalizeValue(b);
+}
+
+/** Human readable rendering of a value for evidence. */
+function displayValue(value) {
+  if (value === undefined || value === null || value === '') return '(none)';
+  if (Array.isArray(value)) return value.join(', ');
+  if (typeof value === 'object') return JSON.stringify(value);
+  return String(value);
+}
+
+/** Hash of an acceptance-criteria list (order-insensitive, whitespace-insensitive). */
+function hashAcceptance(acceptance) {
+  const list = Array.isArray(acceptance) ? acceptance : acceptance ? [acceptance] : [];
+  const norm = list
+    .map((a) => String(a).replace(/\s+/g, ' ').trim().toLowerCase())
+    .filter(Boolean)
+    .sort();
+  return stableHash(norm.join('\n'), 12);
+}
+
+function toTime(iso) {
+  if (!iso) return NaN;
+  const t = Date.parse(iso);
+  return Number.isNaN(t) ? NaN : t;
+}
+
+function normalizeRequirement(raw) {
+  const r = raw || {};
+  const pack = PACK_KEYS.includes(String(r.pack || '').toLowerCase()) ? String(r.pack).toLowerCase() : 'core';
+  const status = String(r.status || 'active').toLowerCase() === 'deprecated' ? 'deprecated' : 'active';
+  const version = Number.parseInt(r.version, 10);
+  return {
+    id: String(r.id || '').trim(),
+    source: SOURCES.includes(r.source) ? r.source : 'demo',
+    sourceRef: r.sourceRef || null,
+    title: r.title ? String(r.title) : '',
+    version: Number.isFinite(version) && version > 0 ? version : 1,
+    status,
+    updatedAt: r.updatedAt || null,
+    updatedBy: r.updatedBy || null,
+    pack,
+    fields: r.fields && typeof r.fields === 'object' ? { ...r.fields } : {},
+    acceptance: Array.isArray(r.acceptance) ? r.acceptance.map(String) : [],
+    history: Array.isArray(r.history) ? r.history : [],
+  };
+}
+
+function normalizeWorkItem(raw) {
+  const w = raw || {};
+  const cat = STATUS_CATEGORIES.includes(w.statusCategory) ? w.statusCategory : 'new';
+  const snap = w.snapshot && typeof w.snapshot === 'object' ? w.snapshot : null;
+  return {
+    key: String(w.key || ''),
+    summary: w.summary ? String(w.summary) : '',
+    status: w.status ? String(w.status) : '',
+    statusCategory: cat,
+    statusChangedAt: w.statusChangedAt || null,
+    assignee: w.assignee || null,
+    dueDate: w.dueDate || null,
+    requirementId: w.requirementId || null,
+    snapshot: snap
+      ? {
+          requirementVersion: Number.parseInt(snap.requirementVersion, 10) || 0,
+          fields: snap.fields && typeof snap.fields === 'object' ? { ...snap.fields } : {},
+          acceptanceHash: snap.acceptanceHash || null,
+          acceptance: Array.isArray(snap.acceptance) ? snap.acceptance.map(String) : undefined,
+          capturedAt: snap.capturedAt || null,
+        }
+      : null,
+    labels: Array.isArray(w.labels) ? w.labels.map(String) : [],
+  };
+}
+
+/** Build the snapshot stored on a work item when it is linked to a requirement. */
+function buildSnapshot(requirement, capturedAt) {
+  const req = normalizeRequirement(requirement);
+  return {
+    requirementVersion: req.version,
+    fields: { ...req.fields },
+    acceptanceHash: hashAcceptance(req.acceptance),
+    acceptance: [...req.acceptance],
+    capturedAt: capturedAt || null,
+  };
+}
+
+/** Construct a Finding with a stable id (hash of ruleId+reqId+itemKey+evidenceKey). */
+function makeFinding({ ruleId, severity, requirementId, workItemKey, title, evidence, detectedAt, evidenceKey, pack }) {
+  const sev = SEVERITIES.includes(severity) ? severity : 'medium';
+  const id = 'F-' + stableHash([ruleId, requirementId || '-', workItemKey || '-', evidenceKey || ''].join('|'), 12);
+  return {
+    id,
+    ruleId,
+    severity: sev,
+    requirementId: requirementId || null,
+    workItemKey: workItemKey || null,
+    title,
+    evidence: (evidence || []).map((e) => ({
+      field: e.field,
+      expected: e.expected === undefined ? null : e.expected,
+      actual: e.actual === undefined ? null : e.actual,
+      changedAt: e.changedAt || null,
+      changedBy: e.changedBy || null,
+      source: e.source || null,
+    })),
+    detectedAt: detectedAt || null,
+    status: 'open',
+    pack: pack || 'core',
+  };
+}
+
+function compareFindings(a, b) {
+  return (
+    SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity] ||
+    String(a.ruleId).localeCompare(String(b.ruleId)) ||
+    String(a.requirementId || '').localeCompare(String(b.requirementId || '')) ||
+    String(a.workItemKey || '').localeCompare(String(b.workItemKey || ''), undefined, { numeric: true }) ||
+    a.id.localeCompare(b.id)
+  );
+}
+
+module.exports = {
+  SEVERITIES,
+  SEVERITY_RANK,
+  STATUS_CATEGORIES,
+  REQUIREMENT_STATUSES,
+  SOURCES,
+  PACK_KEYS,
+  FINDING_STATUSES,
+  RULE_IDS,
+  stableHash,
+  normalizeValue,
+  valuesEqual,
+  displayValue,
+  hashAcceptance,
+  toTime,
+  normalizeRequirement,
+  normalizeWorkItem,
+  buildSnapshot,
+  makeFinding,
+  compareFindings,
+};
