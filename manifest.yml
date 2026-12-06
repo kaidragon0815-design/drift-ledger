@@ -7,7 +7,7 @@
 #     description: Deterministic, evidence-backed ledger of Jira work drifting from its requirement
 #     keywords: [drift, requirement, ledger]
 app:
-  id: ari:cloud:ecosystem::app/00000000-0000-0000-0000-000000000000
+  id: ari:cloud:ecosystem::app/0ce1e202-10a1-499b-9984-041157935f5f
   runtime:
     name: nodejs24.x
     architecture: arm64
@@ -37,7 +37,8 @@ modules:
   rovo:agent:
     - key: drift-ledger-agent
       name: Drift Ledger
-      description: Reports evidence-backed drift between Jira work items and the requirements they were built against.
+      description: Reports evidence-backed drift between Jira work items and the
+        requirements they were built against.
       prompt: resource:agent;prompt.txt
       conversationStarters:
         - Show high severity drift in this project
@@ -61,7 +62,8 @@ modules:
       name: List drift
       function: list-drift-fn
       actionVerb: GET
-      description: Lists current drift findings (from the Drift Ledger) for a Jira project, optionally filtered by severity.
+      description: Lists current drift findings (from the Drift Ledger) for a Jira
+        project, optionally filtered by severity.
       inputs:
         projectKey:
           title: Project key
@@ -77,23 +79,27 @@ modules:
       name: Explain drift
       function: explain-drift-fn
       actionVerb: GET
-      description: Returns a deterministic plain-English explanation, evidence and suggested fix for one drift finding.
+      description: Returns a deterministic plain-English explanation, evidence and
+        suggested fix for one drift finding.
       inputs:
         findingId:
           title: Finding ID
           type: string
           required: true
-          description: Drift Ledger finding id, e.g. F-1a2b3c4d5e6f, as returned by list-drift.
+          description: Drift Ledger finding id, e.g. F-1a2b3c4d5e6f, as returned by
+            list-drift.
         projectKey:
           title: Project key
           type: string
           required: false
-          description: Jira project key that owns the finding. Defaults to the project in context.
+          description: Jira project key that owns the finding. Defaults to the project in
+            context.
     - key: trace-issue
       name: Trace issue
       function: trace-issue-fn
       actionVerb: GET
-      description: Traces a Jira work item to its linked requirement, shows how many versions behind it is and its drift findings.
+      description: Traces a Jira work item to its linked requirement, shows how many
+        versions behind it is and its drift findings.
       inputs:
         issueKey:
           title: Issue key
@@ -104,7 +110,9 @@ modules:
       name: Link requirement
       function: link-requirement-fn
       actionVerb: UPDATE
-      description: Links a Jira work item to a requirement and captures a snapshot of the current requirement version. Writes only when confirmed is true; ask the user to confirm first.
+      description: Links a Jira work item to a requirement and captures a snapshot of
+        the current requirement version. Writes only when confirmed is true; ask
+        the user to confirm first.
       inputs:
         issueKey:
           title: Issue key
@@ -120,12 +128,16 @@ modules:
           title: Confirmed by user
           type: boolean
           required: false
-          description: Set to true ONLY after the user explicitly said yes to this exact write in the current conversation. Without true, nothing is written and a confirmation request is returned.
+          description: Set to true ONLY after the user explicitly said yes to this exact
+            write in the current conversation. Without true, nothing is written
+            and a confirmation request is returned.
     - key: create-fix-task
       name: Create fix task
       function: create-fix-task-fn
       actionVerb: CREATE
-      description: Creates a Jira task to fix one drift finding, with the explanation and evidence in the description. Writes only when confirmed is true; ask the user to confirm first.
+      description: Creates a Jira task to fix one drift finding, with the explanation
+        and evidence in the description. Writes only when confirmed is true; ask
+        the user to confirm first.
       inputs:
         findingId:
           title: Finding ID
@@ -136,12 +148,15 @@ modules:
           title: Project key
           type: string
           required: false
-          description: Jira project key to create the task in. Defaults to the project in context.
+          description: Jira project key to create the task in. Defaults to the project in
+            context.
         confirmed:
           title: Confirmed by user
           type: boolean
           required: false
-          description: Set to true ONLY after the user explicitly said yes to this exact write in the current conversation. Without true, nothing is written and a confirmation request is returned.
+          description: Set to true ONLY after the user explicitly said yes to this exact
+            write in the current conversation. Without true, nothing is written
+            and a confirmation request is returned.
   function:
     - key: resolver
       handler: index.handler
