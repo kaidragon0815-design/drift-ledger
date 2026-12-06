@@ -43,6 +43,7 @@ import {
   parseConfluenceIds,
   severityAppearance,
   severityLabel,
+  severityRank,
 } from './helpers';
 
 const pageStyle = xcss({
@@ -410,7 +411,8 @@ function ProjectPageApp() {
       key: finding.id,
       cells: [
         {
-          key: `${finding.id}-sev`,
+          // DynamicTable sorts by cell `key`, so sortable cells carry their sort value as key.
+          key: `${severityRank(finding.severity)}-${finding.id}`,
           content: (
             <Lozenge appearance={severityAppearance(finding.severity)}>
               {severityLabel(finding.severity)}
@@ -418,7 +420,7 @@ function ProjectPageApp() {
           ),
         },
         {
-          key: `${finding.id}-rule`,
+          key: `${finding.ruleId || ''}-${finding.id}`,
           content: (
             <Stack space="space.025">
               <Text weight="semibold">{finding.ruleId}</Text>
@@ -427,15 +429,15 @@ function ProjectPageApp() {
           ),
         },
         {
-          key: `${finding.id}-pack`,
+          key: `${finding.pack || 'core'}-${finding.id}`,
           content: <Lozenge appearance="default">{finding.pack || 'core'}</Lozenge>,
         },
         {
-          key: `${finding.id}-req`,
+          key: `${finding.requirementId || ''}-${finding.id}`,
           content: <Text>{finding.requirementId || '—'}</Text>,
         },
         {
-          key: `${finding.id}-item`,
+          key: `${finding.workItemKey || ''}-${finding.id}`,
           content: <Text>{finding.workItemKey || '—'}</Text>,
         },
         {
@@ -451,7 +453,7 @@ function ProjectPageApp() {
           ),
         },
         {
-          key: `${finding.id}-status`,
+          key: `${statusValue}-${finding.id}`,
           content: (
             <Stack space="space.025">
               <Lozenge appearance={findingStatusAppearance(statusValue)}>{statusValue}</Lozenge>
@@ -512,7 +514,7 @@ function ProjectPageApp() {
             >
               {scanning ? 'Scanning...' : 'Run scan'}
             </Button>
-            <Button appearance="default" isDisabled={loading} onClick={openDemoModal}>
+            <Button appearance="default" isDisabled={loading || scanning} onClick={openDemoModal}>
               Load demo
             </Button>
             <Button
@@ -925,7 +927,10 @@ function ProjectPageApp() {
 
                 <SectionMessage appearance="warning" title="This action writes a new issue to Jira">
                   <Text>
-                    A new Jira Task titled &quot;Fix drift: {fixTarget.title}&quot; with label &quot;drift-ledger-fix&quot; will be created in project {projectKey}, and finding {fixTarget.id} will be acknowledged in the ledger.
+                    A new Jira work item titled &quot;Fix drift: {fixTarget.title}&quot; with label &quot;drift-ledger-fix&quot; will be created in project {projectKey}
+                    {fixTarget.status === 'open' || !fixTarget.status
+                      ? `, and finding ${fixTarget.id} will be acknowledged in the ledger.`
+                      : '.'}
                   </Text>
                 </SectionMessage>
 

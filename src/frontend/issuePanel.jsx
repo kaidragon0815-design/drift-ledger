@@ -179,7 +179,12 @@ function IssuePanelApp() {
 
   const renderVersionsBehind = () => {
     if (versionsBehind === null || versionsBehind === undefined) {
-      return <Lozenge appearance="default">Not linked</Lozenge>;
+      // versionsBehind is null both when unlinked and when the linked requirement is missing from sources.
+      return item?.requirementId ? (
+        <Lozenge appearance="moved">Requirement not found</Lozenge>
+      ) : (
+        <Lozenge appearance="default">Not linked</Lozenge>
+      );
     }
     if (versionsBehind === 0) {
       return <Lozenge appearance="success">0 versions behind (up to date)</Lozenge>;

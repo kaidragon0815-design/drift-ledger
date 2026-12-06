@@ -36,6 +36,13 @@ export function severityAppearance(severity) {
   return 'default';
 }
 
+/** Sort rank for DynamicTable keys: high sorts before medium before low. */
+export function severityRank(severity) {
+  if (severity === 'high') return 0;
+  if (severity === 'medium') return 1;
+  return 2;
+}
+
 export function severityLabel(severity) {
   if (severity === 'high') return 'HIGH';
   if (severity === 'medium') return 'MEDIUM';
