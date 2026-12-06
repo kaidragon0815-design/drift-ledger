@@ -36,7 +36,7 @@ import {
   packLabel,
   severityAppearance,
   severityLabel,
-} from './helpers';
+} from './helpers.jsx';
 
 const panelStyle = xcss({
   padding: 'space.150',

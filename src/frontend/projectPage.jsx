@@ -44,7 +44,7 @@ import {
   severityAppearance,
   severityLabel,
   severityRank,
-} from './helpers';
+} from './helpers.jsx';
 
 const pageStyle = xcss({
   padding: 'space.300',
