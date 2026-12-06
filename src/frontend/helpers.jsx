@@ -339,7 +339,12 @@ export function resetResultView(res, projectKey) {
   if (kept.length) {
     parts.push(`Kept: ${kept.map((k) => (typeof reasons[k] === 'string' && reasons[k] ? `${k} (${reasons[k]})` : k)).join(', ')}.`);
   }
-  parts.push('Drift Ledger history for this project was cleared; project settings were kept.');
+  const cleared = Array.isArray(r.kvsCleared) ? r.kvsCleared.length > 0 : Number(r.kvsCleared) > 0;
+  parts.push(
+    cleared
+      ? 'Drift Ledger history for this project was cleared; project settings were kept.'
+      : 'Drift Ledger history for this project was kept; project settings were kept.',
+  );
   if (r.ok === false) {
     return {
       appearance: 'warning',

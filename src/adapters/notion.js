@@ -13,10 +13,10 @@
 
 const { rowsToRequirements } = require('./text');
 const { forgeApi, ensureOk } = require('./forge');
+const { compactId } = require('../notionId');
 
 const NOTION_VERSION = '2025-09-03';
 const NOTION_API = 'https://api.notion.com/v1';
-const ID_RE = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i;
 const SPECIAL_ORDER = ['REQ-ID', 'Title', 'Pack', 'Version', 'Status'];
 
 function richText(arr) {
@@ -93,12 +93,6 @@ function parseNotionRows(rows) {
     }
   }
   return out;
-}
-
-/** Page / database id without dashes (lower-case hex), or null if it is not a Notion id. */
-function compactId(id) {
-  const s = String(id || '').trim();
-  return ID_RE.test(s) ? s.replace(/-/g, '').toLowerCase() : null;
 }
 
 function assertNotionId(id, what = 'Notion database id') {
@@ -182,12 +176,24 @@ function createNotionClient({ token, fetchImpl } = {}) {
   return { retrieveDatabase, queryDataSource, fetchRows };
 }
 
-/** Query a Notion database (all pages) and parse rows. Returns [] without a token. */
-async function fetchNotionRequirements(databaseId, { token, env = process.env, fetchImpl, maxPages = 10 } = {}) {
+/**
+ * Query a Notion database (all pages up to maxPages) and parse rows, keeping completeness metadata:
+ * `hasMore` (rows beyond maxPages were not read) and `warnings` (e.g. more than 5 data sources). The
+ * service turns either into a warning so the scan runs with sourcesComplete=false (no false DANGLING_LINK).
+ * @returns {Promise<{requirements:object[], hasMore:boolean, warnings:string[]}>}
+ */
+async function fetchNotionRequirementsWithMeta(databaseId, { token, env = process.env, fetchImpl, maxPages = 10 } = {}) {
   const t = token || (env && env.NOTION_TOKEN) || null;
-  if (!t || !databaseId) return [];
-  const { rows } = await createNotionClient({ token: t, fetchImpl }).fetchRows(databaseId, { maxPages });
-  return parseNotionRows(rows);
+  if (!t || !databaseId) return { requirements: [], hasMore: false, warnings: [] };
+  const { rows, hasMore, warnings } = await createNotionClient({ token: t, fetchImpl }).fetchRows(databaseId, { maxPages });
+  const out = [...(warnings || [])];
+  if (hasMore) out.push(`Notion database has more rows than Drift Ledger reads (${maxPages} pages of 100); some requirements were not read.`);
+  return { requirements: parseNotionRows(rows), hasMore: Boolean(hasMore), warnings: out };
+}
+
+/** Query a Notion database (all pages) and parse rows. Returns [] without a token. */
+async function fetchNotionRequirements(databaseId, opts = {}) {
+  return (await fetchNotionRequirementsWithMeta(databaseId, opts)).requirements;
 }
 
 /**
@@ -215,5 +221,6 @@ module.exports = {
   pageUrl,
   createNotionClient,
   fetchNotionRequirements,
+  fetchNotionRequirementsWithMeta,
   testNotionConnection,
 };

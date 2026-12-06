@@ -58,6 +58,9 @@ import {
 } from './helpers.jsx';
 import { EvidenceCell } from './issueTrace.jsx';
 
+/** Max loadDemo calls per click while the backend reports partial progress. */
+const DEMO_MAX_ROUNDS = 5;
+
 const pageStyle = xcss({
   padding: 'space.300',
 });
@@ -148,6 +151,7 @@ function ProjectPageApp() {
   const [demoConfirmText, setDemoConfirmText] = useState('');
   const [demoSubmitting, setDemoSubmitting] = useState(false);
   const [demoModalError, setDemoModalError] = useState(null);
+  const [demoProgress, setDemoProgress] = useState(null);
 
   // Reset demo modal state
   const [resetModalOpen, setResetModalOpen] = useState(false);
@@ -250,12 +254,28 @@ function ProjectPageApp() {
     try {
       const scenarioKey = demoScenario?.value || 'all';
       const phaseNum = Number(demoPhase?.value || 1);
-      const res = await invoke('loadDemo', {
-        projectKey,
-        scenario: scenarioKey,
-        phase: phaseNum,
-        dryRun: demoDryRun,
-      });
+      // A live load is time-boxed per call (Forge 25 s limit): while the backend answers partial:true it has
+      // recorded its progress and must be called again; it resumes without creating duplicates.
+      let res = null;
+      const createdSoFar = [];
+      for (let round = 0; round < DEMO_MAX_ROUNDS; round++) {
+        res = await invoke('loadDemo', {
+          projectKey,
+          scenario: scenarioKey,
+          phase: phaseNum,
+          dryRun: demoDryRun,
+        });
+        if (Array.isArray(res?.created)) createdSoFar.push(...res.created);
+        if (!res?.partial) break;
+        const done = Number(res?.progress?.done) || 0;
+        const total = Number(res?.progress?.total) || 0;
+        setDemoProgress(`Still loading: ${done} of ${total} demo work items ready. Continuing…`);
+      }
+      setDemoProgress(null);
+      if (res?.partial) {
+        throw new Error('The demo is still loading after several rounds. Click Load demo again to continue; nothing is duplicated.');
+      }
+      if (res && !res.dryRun) res = { ...res, created: createdSoFar };
 
       if (res?.dryRun) {
         const previewSummary = res?.findingsPreview?.summary || {
@@ -300,6 +320,7 @@ function ProjectPageApp() {
       setDemoModalOpen(false);
       setDemoConfirmText('');
     } catch (err) {
+      setDemoProgress(null);
       setDemoModalError(errorMessage(err, 'Failed to load demo scenario.'));
     } finally {
       setDemoSubmitting(false);
@@ -370,8 +391,8 @@ function ProjectPageApp() {
         projectKey,
         confirm: RESET_DEMO_CONFIRM_PHRASE,
       });
-      // ok:false means a partial reset: the backend already deleted what it could and cleared the stored
-      // Drift Ledger data, so close the dialog, show what happened and reload either way.
+      // ok:false means nothing or only part was reset (no demo, no Delete issues permission, or some issues
+      // could not be deleted; then the Drift Ledger history is kept for a retry). Show what happened and reload.
       setResetModalOpen(false);
       setResetConfirmText('');
       setPreviewData(null);
@@ -1087,6 +1108,11 @@ function ProjectPageApp() {
                 {demoModalError ? (
                   <SectionMessage appearance="error" title="Demo loader error">
                     <Text>{demoModalError}</Text>
+                  </SectionMessage>
+                ) : null}
+                {demoProgress ? (
+                  <SectionMessage appearance="information" title="Loading demo">
+                    <Text>{demoProgress}</Text>
                   </SectionMessage>
                 ) : null}
 

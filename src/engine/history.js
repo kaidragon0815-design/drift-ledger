@@ -14,7 +14,7 @@ const { stableHash, normalizeValue, hashAcceptance } = require('./model');
 
 const MAX_VERSIONS = 50;
 /** How many versions are embedded in requirement.history (used for "when did this field change"). */
-const EMBEDDED_HISTORY = 10;
+const EMBEDDED_HISTORY = 5;
 
 /** Content hash of the parts of a requirement that define a version: fields, acceptance and status. */
 function contentHash(req) {
@@ -52,6 +52,22 @@ function observeVersion(stored, req, observedAt) {
 }
 
 /**
+ * Effective edit time of an observed version. Notion's last_edited_time is rounded DOWN to the minute
+ * (…:00.000Z), so an edit made in the same minute as a Jira status change can look older than it. For a
+ * re-observed version (version > 1) whose edit time has that minute-rounded shape, the real edit happened
+ * somewhere in [T, T + 60 s) and before we observed it, so the latest possible instant
+ * min(observedAt, T + 59.999 s) is used. This keeps REQ_CHANGED_AFTER_START from missing a same-minute
+ * edit (when ambiguous we report rather than stay silent). Version 1 (the baseline) is never adjusted.
+ */
+function effectiveEditTime(v) {
+  const edited = v && v.lastEditedTime ? Date.parse(v.lastEditedTime) : NaN;
+  const observed = v && v.observedAt ? Date.parse(v.observedAt) : NaN;
+  if (Number.isNaN(edited)) return (v && (v.lastEditedTime || v.observedAt)) || null;
+  if (!(Number(v.version) > 1) || edited % 60000 !== 0 || Number.isNaN(observed) || observed <= edited) return v.lastEditedTime;
+  return new Date(Math.min(observed, edited + 59999)).toISOString();
+}
+
+/**
  * Requirement as seen by the engine: version = our observed version (1-based), updatedAt / updatedBy =
  * when the current version was edited in Notion, history = recent versions in the engine's
  * [{version, at, by, fields}] shape (so evidence can say when a field took its current value).
@@ -63,10 +79,10 @@ function withObservedVersion(req, history) {
   return {
     ...req,
     version: cur.version,
-    updatedAt: cur.lastEditedTime || cur.observedAt || req.updatedAt || null,
+    updatedAt: effectiveEditTime(cur) || req.updatedAt || null,
     updatedBy: cur.lastEditedBy || req.updatedBy || null,
-    history: versions.slice(-EMBEDDED_HISTORY).map((v) => ({ version: v.version, at: v.lastEditedTime || v.observedAt || null, by: v.lastEditedBy || null, fields: v.fields || {} })),
+    history: versions.slice(-EMBEDDED_HISTORY).map((v) => ({ version: v.version, at: effectiveEditTime(v), by: v.lastEditedBy || null, fields: v.fields || {} })),
   };
 }
 
-module.exports = { contentHash, observeVersion, withObservedVersion, MAX_VERSIONS, EMBEDDED_HISTORY };
+module.exports = { contentHash, observeVersion, withObservedVersion, effectiveEditTime, MAX_VERSIONS, EMBEDDED_HISTORY };

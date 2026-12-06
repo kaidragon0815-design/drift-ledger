@@ -7,10 +7,25 @@
 
 const MAX_LEN = 200;
 
-/** Reduce any error/value to a short, single-line, printable message. */
-function sanitizeMessage(input) {
+/** Token-shaped substrings (Notion ntn_/secret_ tokens, Bearer credentials) are masked before anything else. */
+const SECRET_PATTERNS = [/\b(?:ntn|secret)_[A-Za-z0-9_-]{6,}/g, /\bBearer\s+[^\s"',;]+/gi];
+
+function maskSecrets(s) {
+  return SECRET_PATTERNS.reduce((acc, re) => acc.replace(re, '***'), String(s));
+}
+
+/** Message text of an error or value (untruncated). */
+function rawMessage(input) {
   const raw = input && typeof input === 'object' && 'message' in input ? input.message : input;
-  const s = String(raw == null ? 'Unknown error' : raw)
+  return raw == null ? 'Unknown error' : String(raw);
+}
+
+/**
+ * Reduce any error/value to a short, single-line, printable message. Token-shaped substrings are masked
+ * on the FULL message before truncation, so a token crossing the length limit cannot leak half-masked.
+ */
+function sanitizeMessage(input) {
+  const s = maskSecrets(rawMessage(input))
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/[^\x20-\x7E]/g, '?')
     .replace(/\s{2,}/g, ' ')
@@ -25,4 +40,4 @@ function httpError(what, status) {
   return err;
 }
 
-module.exports = { sanitizeMessage, httpError, MAX_LEN };
+module.exports = { sanitizeMessage, maskSecrets, rawMessage, httpError, MAX_LEN };

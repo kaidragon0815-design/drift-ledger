@@ -130,10 +130,19 @@ function createJiraClient({ forge = forgeApi } = {}) {
     return true;
   }
 
+  // A client lives for one invocation, so issue types are fetched at most once per project per invocation
+  // (concurrent createIssue calls share the in-flight request; a failed request is not cached).
+  const issueTypesCache = new Map();
   async function getIssueTypes(projectKey) {
     const key = assertProjectKey(projectKey);
-    const json = await requestJson(route`/rest/api/3/issue/createmeta/${key}/issuetypes`, { method: 'GET' }, 'Jira issue types');
-    return (json && (json.issueTypes || json.values)) || [];
+    if (!issueTypesCache.has(key)) {
+      const p = requestJson(route`/rest/api/3/issue/createmeta/${key}/issuetypes`, { method: 'GET' }, 'Jira issue types').then(
+        (json) => (json && (json.issueTypes || json.values)) || [],
+      );
+      issueTypesCache.set(key, p);
+      p.catch(() => issueTypesCache.get(key) === p && issueTypesCache.delete(key));
+    }
+    return issueTypesCache.get(key);
   }
 
   /**
@@ -164,6 +173,25 @@ function createJiraClient({ forge = forgeApi } = {}) {
     if (!res || !res.ok) return false;
     const json = await res.json().catch(() => null);
     const p = json && json.permissions && json.permissions.ADMINISTER;
+    return Boolean(p && p.havePermission === true);
+  }
+
+  /**
+   * True only if the calling user holds the Delete issues permission in the project.
+   * GET /rest/api/3/mypermissions?projectKey=<key>&permissions=DELETE_ISSUES as the user (read:jira-work).
+   * Fail-closed: any HTTP / network / parse failure means "no".
+   */
+  async function canDeleteIssues(projectKey) {
+    const key = assertProjectKey(projectKey);
+    let res;
+    try {
+      res = await asUser().requestJira(route`/rest/api/3/mypermissions?projectKey=${key}&permissions=DELETE_ISSUES`, { method: 'GET', headers: { Accept: 'application/json' } });
+    } catch {
+      return false;
+    }
+    if (!res || !res.ok) return false;
+    const json = await res.json().catch(() => null);
+    const p = json && json.permissions && json.permissions.DELETE_ISSUES;
     return Boolean(p && p.havePermission === true);
   }
 
@@ -216,7 +244,7 @@ function createJiraClient({ forge = forgeApi } = {}) {
     return true;
   }
 
-  return { searchProjectIssues, getWorkItem, getLink, setLink, createIssue, transitionToCategory, getIssueTypes, canBrowseProject, isJiraAdmin, deleteIssue };
+  return { searchProjectIssues, getWorkItem, getLink, setLink, createIssue, transitionToCategory, getIssueTypes, canBrowseProject, isJiraAdmin, canDeleteIssues, deleteIssue };
 }
 
 module.exports = {

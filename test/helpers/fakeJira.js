@@ -14,16 +14,26 @@ function makeClock(start = '2026-12-06T00:00:00.000Z', stepMs = 60000) {
 /**
  * `denied`: project keys the fake current user cannot browse. `admin`: result of the ADMINISTER check.
  * `cannotDelete`: issue keys whose deletion is forbidden for the fake user.
+ * `noDeletePermission`: project keys where the DELETE_ISSUES permission check says no.
+ * `moved`: Map old key → new key (GET of the old key returns the moved issue under its new key).
  */
-function createFakeJira(clock, { denied = [], admin = false, cannotDelete = [] } = {}) {
+function createFakeJira(clock, { denied = [], admin = false, cannotDelete = [], noDeletePermission = [] } = {}) {
   const issues = new Map();
   const counters = {};
   const calls = [];
   const deniedSet = new Set(denied);
+  const noDeleteSet = new Set(noDeletePermission);
+  const moved = new Map();
   return {
     issues,
     calls,
     deniedSet,
+    noDeleteSet,
+    moved,
+    async canDeleteIssues(pk) {
+      calls.push(['canDelete', pk]);
+      return !noDeleteSet.has(pk);
+    },
     async canBrowseProject(pk) {
       calls.push(['browse', pk]);
       return !deniedSet.has(pk);
@@ -34,6 +44,7 @@ function createFakeJira(clock, { denied = [], admin = false, cannotDelete = [] }
     },
     async getWorkItem(key) {
       calls.push(['get', key]);
+      if (moved.has(key)) key = moved.get(key);
       if (!issues.has(key)) throw Object.assign(new Error(`Jira issue ${key} failed: HTTP 404`), { status: 404 });
       return structuredClone(issues.get(key));
     },
@@ -59,6 +70,7 @@ function createFakeJira(clock, { denied = [], admin = false, cannotDelete = [] }
     async deleteIssue(key) {
       calls.push(['delete', key]);
       if (cannotDelete.includes(key)) return 'forbidden';
+      if (moved.has(key)) key = moved.get(key);
       if (!issues.has(key)) return 'missing';
       issues.delete(key);
       return 'deleted';

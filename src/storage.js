@@ -5,13 +5,15 @@
  * Keys: ledger:<projectKey>[:<n>] (append-only entries, chunked by 200), ledgermeta:<projectKey>
  *       ({chunks: n}, a read hint so chunks can be fetched in parallel), reqcache:<projectKey>,
  *       config:<projectKey>, demo:<projectKey>, reqhist:<projectKey>:<reqId> (observed Notion versions),
- *       reqhistindex:<projectKey> (list of reqIds with a reqhist key, so resetDemo can clear them),
+ *       reqhistindex:<projectKey> ({v:2, scan, seen:{reqId: scan}}: every reqId with a reqhist key, written
+ *       BEFORE the reqhist value so clearProjectData never misses one; old ids are pruned),
  *       notionmeta (non-secret token metadata), admindefaults. The Notion token itself lives in the
  *       encrypted secret store (kvs.setSecret('notion:token')), never in a plain key.
  */
 'use strict';
 
 const { CHUNK_SIZE, chunkEntries } = require('./engine/ledger');
+const { mapLimit } = require('./concurrency');
 
 function defaultKvs() {
   return require('@forge/kvs').kvs;
@@ -192,12 +194,18 @@ function createStore(kvsArg) {
     async setReqHistory(projectKey, reqId, hist) {
       await kvs().set(reqHistKey(projectKey, reqId), hist);
     },
-    async getReqHistIndex(projectKey) {
-      const v = await kvs().get(`reqhistindex:${projectKey}`);
-      return Array.isArray(v) ? v : [];
+    async deleteReqHistory(projectKey, reqId) {
+      await kvs().delete(reqHistKey(projectKey, reqId));
     },
-    async setReqHistIndex(projectKey, ids) {
-      await kvs().set(`reqhistindex:${projectKey}`, ids);
+    /**
+     * Index of reqhist keys: { v: 2, scan: <observing scans so far>, seen: { <reqId>: <scan last seen> } }.
+     * A legacy plain array of ids is read as "seen at scan 0".
+     */
+    async getReqHistIndex(projectKey) {
+      return normalizeReqHistIndex(await kvs().get(`reqhistindex:${projectKey}`));
+    },
+    async setReqHistIndex(projectKey, index) {
+      await kvs().set(`reqhistindex:${projectKey}`, normalizeReqHistIndex(index));
     },
     async getNotionMeta() {
       return (await kvs().get('notionmeta')) || null;
@@ -232,18 +240,31 @@ function createStore(kvsArg) {
         keys.push(chunkKey(projectKey, n));
       }
       keys.push(metaKey(projectKey), `reqcache:${projectKey}`);
-      const idx = await kvs().get(`reqhistindex:${projectKey}`);
-      const ids = Array.isArray(idx) ? idx : [];
+      const ids = Object.keys(normalizeReqHistIndex(await kvs().get(`reqhistindex:${projectKey}`)).seen);
       for (const id of ids) keys.push(reqHistKey(projectKey, id));
-      keys.push(`reqhistindex:${projectKey}`);
-      for (const k of keys) await kvs().delete(k);
-      return keys;
+      // The index goes last, so a failed run leaves it in place and a retry still finds every reqhist key.
+      const head = keys;
+      await mapLimit(head, DELETE_CONCURRENCY, (k) => kvs().delete(k));
+      await kvs().delete(`reqhistindex:${projectKey}`);
+      return [...head, `reqhistindex:${projectKey}`];
     },
   };
+}
+
+const DELETE_CONCURRENCY = 8;
+
+function normalizeReqHistIndex(v) {
+  if (Array.isArray(v)) return { v: 2, scan: 0, seen: Object.fromEntries(v.filter((x) => typeof x === 'string').map((id) => [id, 0])) };
+  if (v && typeof v === 'object' && v.seen && typeof v.seen === 'object') {
+    const seen = {};
+    for (const [id, n] of Object.entries(v.seen)) seen[id] = Number.isInteger(n) ? n : 0;
+    return { v: 2, scan: Number.isInteger(v.scan) ? v.scan : 0, seen };
+  }
+  return { v: 2, scan: 0, seen: {} };
 }
 
 function reqHistKey(projectKey, reqId) {
   return `reqhist:${projectKey}:${reqId}`;
 }
 
-module.exports = { createStore, createMemoryKvs, createMemoKvs, chunkKey, metaKey, reqHistKey, LedgerReadCancelled };
+module.exports = { createStore, createMemoryKvs, createMemoKvs, chunkKey, metaKey, reqHistKey, normalizeReqHistIndex, LedgerReadCancelled };

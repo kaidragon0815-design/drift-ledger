@@ -82,6 +82,7 @@ module.exports = {
   PACK_RULE_IDS,
   model,
   attachSourceUrls,
+  NOTION_URL_RE,
   scoreFindings: health.scoreFindings,
   trend: health.trend,
   observeVersion: history.observeVersion,

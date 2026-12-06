@@ -12,7 +12,7 @@
 'use strict';
 
 const TOKEN_SECRET_KEY = 'notion:token';
-const TOKEN_RE = /^(secret_|ntn_)[A-Za-z0-9]{20,}$/;
+const TOKEN_RE = /^(secret_|ntn_)[A-Za-z0-9_-]{20,}$/;
 const MAX_TOKEN_LEN = 200;
 
 /** Validate a token without echoing it back in the error. */
@@ -56,7 +56,16 @@ function createNotionAuth(store, { env = process.env, clock = () => new Date().t
     const t = assertTokenFormat(token);
     await store.setSecret(TOKEN_SECRET_KEY, t);
     const meta = { configured: true, last4: last4(t), savedAt: clock(), savedBy: by };
-    await store.setNotionMeta(meta);
+    try {
+      await store.setNotionMeta(meta);
+    } catch (e) {
+      // Keep secret and metadata consistent: roll the secret back (best effort) so status() never says
+      // "not configured" while a token is actually in use.
+      await Promise.resolve()
+        .then(() => store.deleteSecret(TOKEN_SECRET_KEY))
+        .catch(() => {});
+      throw e;
+    }
     return { configured: true, last4: meta.last4, savedAt: meta.savedAt };
   }
 

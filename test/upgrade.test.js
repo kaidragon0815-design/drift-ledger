@@ -68,6 +68,7 @@ function notionAdapterWith(fetchImpl) {
   return {
     ...notionReal,
     fetchNotionRequirements: (db, o) => notionReal.fetchNotionRequirements(db, { ...o, fetchImpl }),
+    fetchNotionRequirementsWithMeta: (db, o) => notionReal.fetchNotionRequirementsWithMeta(db, { ...o, fetchImpl }),
     testNotionConnection: (db, o) => notionReal.testNotionConnection(db, { ...o, fetchImpl }),
   };
 }
@@ -283,7 +284,7 @@ test('Notion scans record observed versions; drift evidence carries the Notion p
   const hist1 = await kvs.get('reqhist:DL:REQ-N01');
   assert.equal(hist1.versions.length, 1);
   assert.equal(hist1.versions[0].lastEditedTime, '2026-11-10T02:00:00.000Z');
-  assert.deepEqual(await kvs.get('reqhistindex:DL'), ['REQ-N01']);
+  assert.deepEqual(await kvs.get('reqhistindex:DL'), { v: 2, scan: 1, seen: { 'REQ-N01': 1 } }, 'index written with scan counter');
   assert.ok(ov.findings.some((f) => f.ruleId === 'UNCOVERED_REQUIREMENT' && f.evidence[0].url === PAGE_URL));
 
   const key = await jira.createIssue({ projectKey: 'DL', summary: 'Hero banner', labels: ['creative'] });
@@ -308,7 +309,9 @@ test('Notion scans record observed versions; drift evidence carries the Notion p
   const ev = r2.evidence[0];
   assert.deepEqual(
     { field: ev.field, expected: ev.expected, actual: ev.actual, changedAt: ev.changedAt, changedBy: ev.changedBy, source: ev.source, url: ev.url },
-    { field: 'offerPrice', expected: 1200, actual: 1280, changedAt: state.at, changedBy: 'user-mei', source: 'notion', url: PAGE_URL },
+    // state.at is minute-aligned (like Notion's rounded last_edited_time), so the effective edit time is the
+    // latest instant of that minute that is not after our observation.
+    { field: 'offerPrice', expected: 1200, actual: 1280, changedAt: new Date(Date.parse(state.at) + 59999).toISOString(), changedBy: 'user-mei', source: 'notion', url: PAGE_URL },
   );
   assert.equal(r1.evidence[0].url, PAGE_URL);
   assert.equal(r1.evidence[1].url, undefined, 'Jira evidence gets no Notion link');
@@ -482,10 +485,14 @@ test('loadDemo: an interrupted run is repaired on retry without duplicate issues
     return realSetLink(...a);
   };
   await assert.rejects(() => svc.loadDemo({ projectKey: 'DL', phase: 1, dryRun: false }), /HTTP 500/);
-  assert.equal(jira.issues.size, 1);
+  // Items run 4 at a time: the first failure stops new items, in-flight ones finish and are recorded.
+  const createdFirst = jira.issues.size;
+  assert.ok(createdFirst >= 1 && createdFirst <= 4, String(createdFirst));
+  const recorded = Object.values((await svc.store.getDemo('DL')).items);
+  assert.deepEqual(recorded.sort(), [...jira.issues.keys()].sort(), 'every created issue is recorded');
   const retry = await svc.loadDemo({ projectKey: 'DL', phase: 1, dryRun: false });
   assert.equal(jira.issues.size, 12);
-  assert.equal(retry.created.length, 11);
+  assert.equal(retry.created.length, 12 - createdFirst);
   assert.equal(jira.issues.get('DL-1').requirementId, 'REQ-C01', 'first issue linked on retry');
   assert.equal(retry.noop, false);
 });

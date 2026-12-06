@@ -6,6 +6,7 @@
 
 const { fixtures, SCENARIOS, DEMO_LABEL } = require('./fixtures');
 const { buildSnapshot } = require('../engine/model');
+const { mapLimit } = require('../concurrency');
 
 function resolveScenarios(scenario) {
   if (scenario === 'all' || !scenario) return [...SCENARIOS];
@@ -97,16 +98,46 @@ function toWorkItem(it, key) {
 }
 
 /**
+ * Serialized, coalescing writer for the demo record: writes never overlap (so a slower, older write can
+ * never land after a newer one and drop a recorded issue key), and calls made while a write is queued
+ * share it. Each write stores the record as it is when the write starts, so it includes every mutation
+ * made before the caller awaited.
+ */
+function createDemoWriter(store, projectKey, demo) {
+  let tail = Promise.resolve();
+  let queued = null;
+  return function persist() {
+    if (queued) return queued;
+    const p = tail.then(() => {
+      queued = null;
+      return store.setDemo(projectKey, demo);
+    });
+    queued = p;
+    tail = p.catch(() => {});
+    return p;
+  };
+}
+
+/** Default demo concurrency (Jira requests in flight). */
+const DEMO_CONCURRENCY = 4;
+
+/**
  * Live demo loader: creates Jira issues for fixture items and stores demo requirements in KVS.
- * Idempotent per scenario/phase:
- *  - every created issue is recorded in demo.items immediately after creation, and marked in demo.linked
- *    once its link + transition are done, so a run interrupted half-way repairs (never duplicates) on retry;
+ * Idempotent and resumable per scenario/phase:
+ *  - every created issue is recorded in demo.items right after creation, and marked in demo.linked once
+ *    its link + transition are done, so an interrupted (or time-boxed) run continues on the next call and
+ *    never duplicates an issue;
  *  - re-running phase 1 after phase 2 creates nothing and keeps phase 2 (phases never go backwards);
  *  - re-running an already-loaded scenario/phase is a no-op (`changed: false`, nothing written).
+ * Performance: items are processed `concurrency` at a time; per item the link property write and the
+ * status transition run in parallel. `deadline` (epoch ms, with `nowMs`) stops starting new items once
+ * reached: the call then returns `partial: true` (items not yet done stay pending, scenarios are not
+ * marked loaded) and the caller invokes it again. On an error no new items are started, in-flight ones
+ * finish and are recorded, then the error is rethrown.
  * Requires an injected `jira` client and `store`.
- * @returns {Promise<{created:string[], skipped:string[], repaired:string[], requirements:object[], changed:boolean}>}
+ * @returns {Promise<{created:string[], skipped:string[], repaired:string[], requirements:object[], changed:boolean, partial:boolean, progress:{done:number,total:number}}>}
  */
-async function loadDemoIntoJira({ jira, store, projectKey, scenario = 'all', phase = 1, now }) {
+async function loadDemoIntoJira({ jira, store, projectKey, scenario = 'all', phase = 1, now, deadline = Infinity, nowMs = Date.now, concurrency = DEMO_CONCURRENCY }) {
   const scenarios = resolveScenarios(scenario);
   const ph = normalizePhase(phase);
   const at = now || new Date().toISOString();
@@ -116,16 +147,20 @@ async function loadDemoIntoJira({ jira, store, projectKey, scenario = 'all', pha
   // Records written before `linked` existed were only saved after linking, so they count as linked.
   if (!demo.linked) demo.linked = Object.fromEntries(Object.keys(demo.items).map((id) => [id, true]));
   const before = JSON.stringify({ scenarios: demo.scenarios, items: demo.items, linked: demo.linked });
+  const persist = createDemoWriter(store, projectKey, demo);
   const created = [];
   const skipped = [];
   const repaired = [];
 
-  for (const it of fixtureItems(scenarios)) {
+  const all = fixtureItems(scenarios);
+  const pending = [];
+  for (const it of all) {
+    if (demo.items[it.id] && demo.linked[it.id]) skipped.push(demo.items[it.id]);
+    else pending.push(it);
+  }
+
+  async function processItem(it) {
     let issueKey = demo.items[it.id];
-    if (issueKey && demo.linked[it.id]) {
-      skipped.push(issueKey);
-      continue;
-    }
     const req = it.requirementId ? v1Requirement(it.scenario, it.requirementId) : null;
     if (!issueKey) {
       const issueSpec = {
@@ -144,18 +179,39 @@ async function loadDemoIntoJira({ jira, store, projectKey, scenario = 'all', pha
       demo.items[it.id] = issueKey;
       created.push(issueKey);
       // Persist right after creation: a failure below must never lead to a second issue on retry.
-      await store.setDemo(projectKey, demo);
+      await persist();
     } else {
       repaired.push(issueKey);
     }
-    if (req) {
-      await jira.setLink(issueKey, { requirementId: req.id, snapshot: buildSnapshot(req, at), demoId: it.id });
-    }
-    if (it.statusCategory !== 'new' && typeof jira.transitionToCategory === 'function') {
-      await jira.transitionToCategory(issueKey, it.statusCategory);
-    }
+    // Link property and status transition are independent Jira writes: run them in parallel.
+    await Promise.all([
+      req ? jira.setLink(issueKey, { requirementId: req.id, snapshot: buildSnapshot(req, at), demoId: it.id }) : null,
+      it.statusCategory !== 'new' && typeof jira.transitionToCategory === 'function' ? jira.transitionToCategory(issueKey, it.statusCategory) : null,
+    ]);
     demo.linked[it.id] = true;
-    await store.setDemo(projectKey, demo);
+    await persist();
+  }
+
+  let error = null;
+  try {
+    // The first wave always starts, so every call makes progress even with an exhausted budget.
+    await mapLimit(pending, concurrency, processItem, { shouldStart: (i) => i < concurrency || nowMs() < deadline });
+  } catch (e) {
+    error = e;
+  }
+  // Order of `created` follows fixture order regardless of completion order.
+  const order = new Map(all.map((it, i) => [demo.items[it.id], i]));
+  created.sort((a, b) => order.get(a) - order.get(b));
+  repaired.sort((a, b) => order.get(a) - order.get(b));
+  if (error) {
+    await persist().catch(() => {});
+    throw error;
+  }
+  const done = all.filter((it) => demo.items[it.id] && demo.linked[it.id]).length;
+  const progress = { done, total: all.length };
+  if (done < all.length) {
+    // Time budget reached: everything done so far is recorded; the next call continues from here.
+    return { created, skipped, repaired, requirements: Array.isArray(demo.requirements) ? demo.requirements : [], changed: true, partial: true, progress };
   }
 
   // Phase-2 change must be later than any status change made while creating issues above.
@@ -180,7 +236,7 @@ async function loadDemoIntoJira({ jira, store, projectKey, scenario = 'all', pha
     demo.updatedAt = at;
     await store.setDemo(projectKey, demo);
   }
-  return { created, skipped, repaired, requirements: reqs, changed };
+  return { created, skipped, repaired, requirements: reqs, changed, partial: false, progress };
 }
 
 module.exports = {
@@ -190,5 +246,7 @@ module.exports = {
   buildDemoDataset,
   fixtureItems,
   loadDemoIntoJira,
+  createDemoWriter,
+  DEMO_CONCURRENCY,
   DEMO_LABEL,
 };

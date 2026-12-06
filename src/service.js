@@ -17,12 +17,15 @@ const { createJiraClient, assertProjectKey, assertIssueKey, projectKeyOf } = req
 const confluenceAdapter = () => require('./adapters/confluence');
 const notionAdapter = () => require('./adapters/notion');
 const demoLoader = () => require('./demo/loader');
-const { sanitizeMessage } = require('./errors');
+const { sanitizeMessage, rawMessage } = require('./errors');
 const { createNotionAuth } = require('./notionAuth');
 const { scoreFindings, trend } = require('./engine/health');
 const { observeVersion, withObservedVersion } = require('./engine/history');
+const { compactId } = require('./notionId');
+const { mapLimit } = require('./concurrency');
 
 const FINDING_ID_RE = /^F-[0-9a-f]{12}$/;
+const { NOTION_URL_RE } = engine;
 
 /** Finding ids are `F-` + 12 hex chars (see makeFinding). Anything else is rejected before use. */
 function assertFindingId(findingId) {
@@ -50,12 +53,17 @@ class AdminRequiredError extends Error {
 }
 
 const RESET_CONFIRM = 'RESET';
+const INVALID_NOTION_ID = 'Invalid Notion database id (expected 32 hex characters, dashes optional)';
 const REQ_ID_KEY_RE = /^REQ-[A-Z0-9_-]{1,60}$/;
 
-/** Replace every occurrence of a secret in a message (defence in depth; adapters never include it). */
+/**
+ * Replace every occurrence of a secret in a message (defence in depth; adapters never include it).
+ * The full secret is removed from the UNTRUNCATED message first; sanitizeMessage then masks any other
+ * token-shaped text (ntn_/secret_/Bearer) and only then truncates.
+ */
 function redact(message, secret) {
-  const m = sanitizeMessage(message);
-  return secret && secret.length >= 8 ? m.split(secret).join('***') : m;
+  const raw = rawMessage(message);
+  return sanitizeMessage(secret && secret.length >= 8 ? raw.split(secret).join('***') : raw);
 }
 
 /** Friendly, token-free message for a failed Notion call. */
@@ -66,6 +74,29 @@ function notionErrorMessage(e, token) {
   if (status === 404) return 'Database not found (HTTP 404). Check the id and share the database with the integration (… → Connections).';
   if (status === 429) return 'Notion rate limit reached (HTTP 429). Try again in a minute.';
   return redact(e, token);
+}
+
+const MAX_TRACKED_REQS = 500;
+const MAX_INDEX_IDS = 1000;
+const PRUNE_AFTER_SCANS = 20;
+const HISTORY_CONCURRENCY = 10;
+const RESET_CONCURRENCY = 4;
+/** loadDemo stops STARTING new demo items after this long (items in flight + the scan still fit in 25 s). */
+const DEMO_TIME_BUDGET_MS = 15000;
+const REQCACHE_SOFT_LIMIT = 180 * 1024; // Forge KVS values are capped at 240 KiB
+
+/**
+ * Keep reqcache:<pk> under the KVS value limit: if the serialized cache is too large, the embedded
+ * per-requirement history (only used to date field changes in evidence) is cut to 2 versions, then dropped.
+ */
+function fitReqCache(cache) {
+  const size = (c) => Buffer.byteLength(JSON.stringify(c), 'utf8');
+  if (size(cache) <= REQCACHE_SOFT_LIMIT) return cache;
+  for (const keep of [2, 0]) {
+    const c = { ...cache, requirements: cache.requirements.map((r) => (Array.isArray(r.history) ? { ...r, history: keep ? r.history.slice(-keep) : [] } : r)) };
+    if (size(c) <= REQCACHE_SOFT_LIMIT || keep === 0) return c;
+  }
+  return cache;
 }
 
 const ALL_PACK_KEYS = [...PACKS_BY_KEY.keys()];
@@ -80,13 +111,15 @@ function normalizeConfig(input = {}) {
         .split(/[\s,]+/)
         .filter(Boolean);
   const confluencePageIds = [...new Set(ids.map((x) => String(x).trim()).filter(Boolean))];
-  for (const id of confluencePageIds) if (!/^\d{1,20}$/.test(id)) throw new Error(`Invalid Confluence page id "${id}" (digits only)`);
+  // Error messages are fixed text: they never echo the input (a token pasted into the wrong field must not
+  // come back in an error shown in the UI).
+  for (const id of confluencePageIds) if (!/^\d{1,20}$/.test(id)) throw new Error('Invalid Confluence page id (digits only)');
   if (confluencePageIds.length > 20) throw new Error('At most 20 Confluence pages are supported');
-  let notionDatabaseId = input.notionDatabaseId ? String(input.notionDatabaseId).trim() : null;
-  if (notionDatabaseId && !/^[0-9a-f-]{32,36}$/i.test(notionDatabaseId)) throw new Error(`Invalid Notion database id "${notionDatabaseId}"`);
-  if (!notionDatabaseId) notionDatabaseId = null;
+  const rawDb = input.notionDatabaseId ? String(input.notionDatabaseId).trim() : '';
+  const notionDatabaseId = rawDb ? compactId(rawDb) : null;
+  if (rawDb && !notionDatabaseId) throw new Error(INVALID_NOTION_ID);
   const packs = Array.isArray(input.packs) ? [...new Set(input.packs.map(String))] : [...ALL_PACK_KEYS];
-  for (const p of packs) if (!PACKS_BY_KEY.has(p)) throw new Error(`Unknown pack "${p}"`);
+  for (const p of packs) if (!PACKS_BY_KEY.has(p)) throw new Error(`Unknown pack (expected one of ${ALL_PACK_KEYS.join(', ')})`);
   return { confluencePageIds, notionDatabaseId, packs };
 }
 
@@ -113,6 +146,9 @@ function createService(deps = {}) {
   const confluence = () => deps.confluence || confluenceAdapter();
   const notion = () => deps.notion || notionAdapter();
   const clock = deps.clock || (() => new Date().toISOString());
+  // Wall-clock milliseconds for time budgets (deps.clock may be a simulated clock in tests).
+  const nowMs = deps.nowMs || Date.now;
+  const demoBudgetMs = Number.isFinite(deps.demoBudgetMs) ? deps.demoBudgetMs : DEMO_TIME_BUDGET_MS;
   const notionAuth = deps.notionAuth || createNotionAuth(store, { env: deps.env || process.env, clock });
 
   // Per-invocation cache (a service instance is created per resolver / action call).
@@ -167,8 +203,11 @@ function createService(deps = {}) {
         ...(notionWanted
           ? [
               Promise.resolve()
-                .then(() => notion().fetchNotionRequirements(config.notionDatabaseId, { token }))
-                .then((reqs) => applyNotionHistory(projectKey, reqs || [], { persist })),
+                .then(() => fetchNotion(config.notionDatabaseId, token))
+                .then(async (meta) => {
+                  const h = await applyNotionHistory(projectKey, meta.requirements, { persist });
+                  return { requirements: h.requirements, warnings: [...meta.warnings, ...h.warnings] };
+                }),
             ]
           : []),
       ]),
@@ -181,39 +220,71 @@ function createService(deps = {}) {
     if (config.notionDatabaseId) {
       if (notionWanted) {
         const r = settled[pageIds.length];
-        if (r.status === 'fulfilled') requirements.push(...(r.value || []));
-        else warnings.push(`Notion database: ${notionErrorMessage(r.reason, token)}`);
+        if (r.status === 'fulfilled') {
+          requirements.push(...r.value.requirements);
+          // Truncation (hasMore / too many data sources / untracked rows) makes the source incomplete, so
+          // the scan runs with sourcesComplete=false and does not report false DANGLING_LINKs.
+          for (const w of r.value.warnings) warnings.push(`Notion database: ${redact(w, token)}`);
+        } else warnings.push(`Notion database: ${notionErrorMessage(r.reason, token)}`);
       } else {
         warnings.push('Notion database configured but no Notion token is set (Jira settings → Apps → Drift Ledger settings); skipped.');
       }
     }
-    if (persist) await store.setReqCache(projectKey, { at: clock(), requirements, warnings });
+    if (persist) await store.setReqCache(projectKey, fitReqCache({ at: clock(), requirements, warnings }));
     return { requirements: [...requirements, ...(await demoRequirements(projectKey))], warnings };
+  }
+
+  /** Notion rows with completeness metadata (older injected adapters only expose fetchNotionRequirements). */
+  async function fetchNotion(databaseId, token) {
+    const n = notion();
+    if (typeof n.fetchNotionRequirementsWithMeta === 'function') {
+      const m = (await n.fetchNotionRequirementsWithMeta(databaseId, { token })) || {};
+      return { requirements: Array.isArray(m.requirements) ? m.requirements : [], warnings: Array.isArray(m.warnings) ? m.warnings : [] };
+    }
+    return { requirements: (await n.fetchNotionRequirements(databaseId, { token })) || [], warnings: [] };
   }
 
   /**
    * Notion has no property history: compare each row with its stored observed history
    * (reqhist:<pk>:<reqId>) and append a version when (fields, acceptance, status) changed.
    * persist=false computes the same versions without writing (read-only paths).
+   * Bounded: at most MAX_TRACKED_REQS rows are tracked (warning beyond), KVS calls run with
+   * HISTORY_CONCURRENCY, and ids not seen for PRUNE_AFTER_SCANS observing scans (or beyond MAX_INDEX_IDS)
+   * are pruned. Write order keeps every reqhist key reachable from reqhistindex (for clearProjectData):
+   * pruned values are deleted first (still indexed), then the index (incl. new ids), then new values.
+   * @returns {Promise<{requirements:object[], warnings:string[]}>}
    */
   async function applyNotionHistory(projectKey, reqs, { persist = true } = {}) {
     const now = clock();
     const seen = new Set();
     const unique = reqs.filter((r) => r && REQ_ID_KEY_RE.test(r.id) && !seen.has(r.id) && seen.add(r.id));
-    const observed = await Promise.all(
-      unique.map(async (r) => {
-        const stored = await store.getReqHistory(projectKey, r.id);
-        const obs = observeVersion(stored, r, now);
-        if (obs.changed && persist) await store.setReqHistory(projectKey, r.id, obs.history);
-        return withObservedVersion(r, obs.history);
-      }),
-    );
-    if (persist && unique.length) {
-      const index = await store.getReqHistIndex(projectKey);
-      const missing = unique.map((r) => r.id).filter((id) => !index.includes(id));
-      if (missing.length) await store.setReqHistIndex(projectKey, [...index, ...missing]);
+    const tracked = unique.slice(0, MAX_TRACKED_REQS);
+    const warnings = [];
+    if (unique.length > MAX_TRACKED_REQS) {
+      warnings.push(`${unique.length} requirements found; observed versions are tracked for the first ${MAX_TRACKED_REQS} only.`);
     }
-    return observed;
+    if (persist) {
+      const index = await store.getReqHistIndex(projectKey);
+      const scan = index.scan + 1;
+      const current = new Set(tracked.map((r) => r.id));
+      const others = Object.keys(index.seen)
+        .filter((id) => !current.has(id))
+        .sort((a, b) => index.seen[b] - index.seen[a] || (a < b ? -1 : 1)); // most recently seen first
+      const room = Math.max(0, MAX_INDEX_IDS - current.size);
+      const stale = others.filter((id, i) => i >= room || scan - index.seen[id] > PRUNE_AFTER_SCANS);
+      await mapLimit(stale, HISTORY_CONCURRENCY, (id) => store.deleteReqHistory(projectKey, id));
+      const next = { ...index.seen };
+      for (const id of stale) delete next[id];
+      for (const id of current) next[id] = scan;
+      await store.setReqHistIndex(projectKey, { v: 2, scan, seen: next });
+    }
+    const observed = await mapLimit(tracked, HISTORY_CONCURRENCY, async (r) => {
+      const stored = await store.getReqHistory(projectKey, r.id);
+      const obs = observeVersion(stored, r, now);
+      if (obs.changed && persist) await store.setReqHistory(projectKey, r.id, obs.history);
+      return withObservedVersion(r, obs.history);
+    });
+    return { requirements: [...observed, ...unique.slice(MAX_TRACKED_REQS)], warnings };
   }
 
   /** Cached requirements, else a live fetch. Never writes KVS (safe for GET actions). */
@@ -307,7 +378,12 @@ function createService(deps = {}) {
           const st = state.get(f.id);
           return st ? withState({ ...st, finding: f }) : f;
         });
-      const raw = t.requirement ? requirements.find((r) => r && r.id === t.requirement.id && r.url) : null;
+      // Same URL allow-list as engine evidence: only Notion page URLs, from the highest observed version.
+      const raw = t.requirement
+        ? requirements
+            .filter((r) => r && r.id === t.requirement.id && r.source === 'notion' && typeof r.url === 'string' && NOTION_URL_RE.test(r.url))
+            .sort((a, b) => (Number(b.version) || 0) - (Number(a.version) || 0))[0]
+        : null;
       const requirement = t.requirement && raw ? { ...t.requirement, url: raw.url } : t.requirement;
       return { item: t.item, requirement, versionsBehind: t.versionsBehind, findings };
     });
@@ -338,16 +414,25 @@ function createService(deps = {}) {
     if (dryRun !== false) {
       const data = buildDemoDataset({ scenario, phase: ph, keyPrefix: 'DEMO' });
       const { findings, summary } = engine.scan({ ...data, now: DEMO_DRY_RUN_NOW });
-      return { created: [], skipped: [], dryRun: true, findingsPreview: { summary, findings } };
+      return { created: [], skipped: [], dryRun: true, findingsPreview: { summary, findings, score: scoreFindings(findings) } };
     }
+    const startedAt = nowMs();
     const pk = await authorize(projectKey);
-    const { created, skipped, changed } = await loadDemoIntoJira({ jira: jira(), store, projectKey: pk, scenario, phase: ph, now: clock() });
+    // Forge resolvers time out after 25 s. Stop starting new demo items once the budget is spent (the scan
+    // still has to fit afterwards); the caller re-invokes while `partial` is true and the loader resumes.
+    const { created, skipped, changed, partial, progress } = await timings.track(
+      'jira',
+      loadDemoIntoJira({ jira: jira(), store, projectKey: pk, scenario, phase: ph, now: clock(), deadline: startedAt + demoBudgetMs, nowMs }),
+    );
+    if (partial) {
+      return { created, skipped, dryRun: false, noop: false, partial: true, next: 'call again', progress, findingsPreview: null };
+    }
     // Idempotent: re-running a scenario/phase that is already loaded changes nothing (no write, no scan),
     // unless the project was never scanned.
     let overview = changed ? null : await getOverview({ projectKey: pk });
     const noop = Boolean(overview && overview.lastScanAt);
     if (!noop) overview = await runScan({ projectKey: pk }, { by });
-    return { created, skipped, dryRun: false, noop, findingsPreview: { summary: overview.summary, findings: overview.findings } };
+    return { created, skipped, dryRun: false, noop, partial: false, progress, findingsPreview: { summary: overview.summary, findings: overview.findings, score: overview.score } };
   }
 
   async function linkRequirement({ issueKey, requirementId }, { by } = {}) {
@@ -489,8 +574,8 @@ function createService(deps = {}) {
   async function testNotionConnection({ databaseId }) {
     await assertAdmin();
     const defaults = (await store.getAdminDefaults()) || {};
-    const dbId = String(databaseId || defaults.notionDatabaseId || '').trim();
-    if (!/^[0-9a-f-]{32,36}$/i.test(dbId)) throw new Error('Invalid Notion database id (expected 32 hex characters, dashes optional)');
+    const dbId = compactId(databaseId || defaults.notionDatabaseId || '');
+    if (!dbId) throw new Error(INVALID_NOTION_ID);
     const token = await notionAuth.resolveToken();
     if (!token) return { ok: false, error: 'No Notion token configured. Save an internal integration token first.', databaseTitle: null, rowCount: 0, sampleRequirementIds: [], warnings: [] };
     try {
@@ -502,70 +587,84 @@ function createService(deps = {}) {
     }
   }
 
+  /** Delete issues permission in the project (fail-closed; per invocation). */
+  async function canDeleteIssues(pk) {
+    const client = jira();
+    if (typeof client.canDeleteIssues !== 'function') return false;
+    try {
+      return (await timings.track('authorize', Promise.resolve().then(() => client.canDeleteIssues(pk)))) === true;
+    } catch {
+      return false;
+    }
+  }
+
   /**
-   * Delete the demo: ONLY issues that are recorded in demo:<pk> AND still carry the drift-ledger-demo
-   * label (checked live) are deleted, as the calling user. Then demo:, ledger chunks, ledgermeta:,
-   * reqcache:, reqhist: of the project are cleared (config: is kept). Requires confirm === 'RESET'.
-   * Issues whose deletion failed stay recorded in demo:<pk> so a retry can remove them.
+   * Delete the demo. Requires confirm === 'RESET', Browse projects AND Delete issues in the project.
+   * Nothing is touched (no Jira call beyond the permission checks, no KVS write) when no demo is recorded
+   * or the caller cannot delete issues. Otherwise, for each issue recorded in demo:<pk> (4 at a time):
+   *  - GET it live; it is deleted only if the LIVE key equals the recorded key (Jira resolves the old key
+   *    of a moved issue to the issue under its new key: such an issue is kept, reason 'moved'), it is in
+   *    project pk and it still carries the drift-ledger-demo label;
+   *  - 404 counts as already gone.
+   * The project's Drift Ledger data (demo:, ledger chunks, ledgermeta:, reqcache:, reqhist:*) is cleared
+   * ONLY if no recorded, still-labelled issue failed to delete. Otherwise the ledger is kept and demo:<pk>
+   * keeps the failed issues (resetPending) so Reset demo can be retried. config: is always kept.
    */
   async function resetDemo({ projectKey, confirm }) {
     if (confirm !== RESET_CONFIRM) throw new Error(`Type ${RESET_CONFIRM} to confirm: this deletes the demo issues and clears the Drift Ledger data of the project.`);
     const pk = await authorize(projectKey);
     const { DEMO_LABEL } = demoLoader();
-    const demo = (await store.getDemo(pk)) || {};
-    const recorded = [...new Set(Object.values(demo.items || {}).map(String))];
-    const deleted = [];
-    const kept = [];
-    const missing = [];
-    const failed = [];
-    const reasons = {};
-    for (const key of recorded) {
-      if (projectKeyOf(key) !== pk) {
-        kept.push(key);
-        reasons[key] = 'not in this project';
-        continue;
-      }
-      let item;
-      try {
-        item = await jira().getWorkItem(key);
-      } catch (e) {
-        if (e && e.status === 404) {
-          missing.push(key);
-          continue;
-        }
-        kept.push(key);
-        failed.push(key);
-        reasons[key] = sanitizeMessage(e);
-        continue;
-      }
-      if (!(item.labels || []).includes(DEMO_LABEL)) {
-        kept.push(key);
-        reasons[key] = `label ${DEMO_LABEL} was removed`;
-        continue;
-      }
-      try {
-        const r = await jira().deleteIssue(key);
-        if (r === 'deleted') deleted.push(key);
-        else if (r === 'missing') missing.push(key);
-        else {
-          kept.push(key);
-          failed.push(key);
-          reasons[key] = 'no permission to delete issues';
-        }
-      } catch (e) {
-        kept.push(key);
-        failed.push(key);
-        reasons[key] = sanitizeMessage(e);
-      }
+    const demo = await store.getDemo(pk);
+    const recorded = [...new Set(Object.values((demo && demo.items) || {}).map(String))];
+    const untouched = { deleted: [], kept: [], missing: [], reasons: {}, kvsCleared: [] };
+    if (!recorded.length) {
+      return { ok: false, ...untouched, error: 'No demo loaded in this project: nothing was deleted and no Drift Ledger data was cleared.' };
     }
-    const kvsCleared = await store.clearProjectData(pk);
-    if (failed.length) {
-      const items = Object.fromEntries(Object.entries(demo.items || {}).filter(([, k]) => failed.includes(k)));
-      await store.setDemo(pk, { items, scenarios: {}, requirements: [], resetPending: true });
+    if (!(await canDeleteIssues(pk))) {
+      return { ok: false, ...untouched, error: `You need the Delete issues permission in ${pk} to reset the demo: nothing was deleted and no Drift Ledger data was cleared.` };
+    }
+    const client = jira();
+    const outcomes = await timings.track(
+      'jira',
+      mapLimit(recorded, RESET_CONCURRENCY, async (key) => {
+        if (projectKeyOf(key) !== pk) return { key, kind: 'kept', reason: 'not in this project' };
+        let item;
+        try {
+          item = await client.getWorkItem(key);
+        } catch (e) {
+          if (e && e.status === 404) return { key, kind: 'missing' };
+          return { key, kind: 'failed', reason: sanitizeMessage(e) };
+        }
+        if (!item || item.key !== key || projectKeyOf(item.key) !== pk) return { key, kind: 'kept', reason: 'moved' };
+        if (!(item.labels || []).includes(DEMO_LABEL)) return { key, kind: 'kept', reason: `label ${DEMO_LABEL} was removed` };
+        try {
+          const r = await client.deleteIssue(key);
+          if (r === 'deleted') return { key, kind: 'deleted' };
+          if (r === 'missing') return { key, kind: 'missing' };
+          return { key, kind: 'failed', reason: 'no permission to delete issues' };
+        } catch (e) {
+          return { key, kind: 'failed', reason: sanitizeMessage(e) };
+        }
+      }),
+    );
+    const of = (kind) => outcomes.filter((o) => o.kind === kind).map((o) => o.key);
+    const deleted = of('deleted');
+    const missing = of('missing');
+    const failed = of('failed');
+    const kept = outcomes.filter((o) => o.kind === 'kept' || o.kind === 'failed').map((o) => o.key);
+    const reasons = Object.fromEntries(outcomes.filter((o) => o.reason).map((o) => [o.key, o.reason]));
+    let kvsCleared = [];
+    if (!failed.length) {
+      kvsCleared = await store.clearProjectData(pk);
+    } else {
+      const keep = (obj) => Object.fromEntries(Object.entries(obj || {}).filter(([id]) => failed.includes(String((demo.items || {})[id]))));
+      await store.setDemo(pk, { ...demo, items: keep(demo.items), linked: keep(demo.linked), resetPending: true });
     }
     const result = { ok: failed.length === 0, deleted, kept, missing, reasons, kvsCleared };
     if (failed.length) {
-      result.error = sanitizeMessage(`Could not delete ${failed.map((k) => `${k} (${reasons[k]})`).join(', ')}; they stay recorded so Reset demo can be retried.`);
+      result.error = sanitizeMessage(
+        `Could not delete ${failed.map((k) => `${k} (${reasons[k]})`).join(', ')}; they stay recorded and the Drift Ledger history was kept, so Reset demo can be retried.`,
+      );
     }
     return result;
   }
@@ -592,4 +691,4 @@ function createService(deps = {}) {
   };
 }
 
-module.exports = { createService, normalizeConfig, assertFindingId, ProjectAccessError, AdminRequiredError, FINDING_ID_RE, DEFAULT_CONFIG, ALL_PACK_KEYS, RESET_CONFIRM, redact };
+module.exports = { createService, normalizeConfig, assertFindingId, ProjectAccessError, AdminRequiredError, FINDING_ID_RE, DEFAULT_CONFIG, ALL_PACK_KEYS, RESET_CONFIRM, redact, fitReqCache, MAX_TRACKED_REQS, DEMO_TIME_BUDGET_MS };
