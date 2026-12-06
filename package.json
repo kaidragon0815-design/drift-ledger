@@ -1,0 +1,23 @@
+{
+  "name": "drift-ledger",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Drift Ledger - deterministic requirement drift ledger for Jira business teams (Codegeist 2026). Created 2026-12-06.",
+  "license": "UNLICENSED",
+  "type": "commonjs",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test test/",
+    "lint": "eslint src test",
+    "forge:lint": "forge lint"
+  },
+  "dependencies": {
+    "@forge/api": "^8.5.1",
+    "@forge/bridge": "^7.4.0",
+    "@forge/kvs": "^2.1.3",
+    "@forge/react": "^12.6.0",
+    "@forge/resolver": "^2.0.2",
+    "react": "^18.3.1"
+  },
+  "devDependencies": {}
+}
