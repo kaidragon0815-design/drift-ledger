@@ -27,6 +27,7 @@ const RULE_IDS = Object.freeze({
   R4: 'ORPHAN_WORK_ITEM',
   R5: 'UNCOVERED_REQUIREMENT',
   R6: 'ACCEPTANCE_CHANGED',
+  R7: 'DANGLING_LINK',
 });
 
 /** Short, stable hex hash (sha1, truncated). */
@@ -46,10 +47,18 @@ function normalizeValue(value) {
     return JSON.stringify(Object.keys(value).sort().map((k) => [k, normalizeValue(value[k])]));
   }
   const s = String(value).replace(/\s+/g, ' ').trim();
-  if (/^-?\d+(\.\d+)?%?$/.test(s)) {
-    return String(Number(s.replace('%', '')));
-  }
+  // Strings are never coerced to Number: "2026.1" and "2026.10" (or "001" and "1") are different
+  // versions/identifiers. Only a trailing "%" on a canonical number is dropped ("20%" == 20).
+  const pct = /^(-?\d+(?:\.\d+)?)%$/.exec(s);
+  if (pct && isCanonicalNumber(pct[1])) return pct[1];
   return s;
+}
+
+/** True when the string is exactly how JS prints that number ("12.5" yes; "12.50", "007", "1e3" no). */
+function isCanonicalNumber(s) {
+  if (!/^-?\d+(\.\d+)?$/.test(s)) return false;
+  const n = Number(s);
+  return Number.isFinite(n) && String(n) === s;
 }
 
 function valuesEqual(a, b) {
@@ -185,6 +194,7 @@ module.exports = {
   RULE_IDS,
   stableHash,
   normalizeValue,
+  isCanonicalNumber,
   valuesEqual,
   displayValue,
   hashAcceptance,

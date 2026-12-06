@@ -49,7 +49,7 @@ test('R2 KEY_FIELD_MISMATCH flags differing key fields, dueDate and owner', () =
   assert.equal(color.evidence[0].actual, 'red');
 
   const ownerPack = { key: 'core', keyFields: null, ownerField: 'owner', severityOverrides: {}, extraRules: [] };
-  const own = run(rules.keyFieldMismatch, [v1], [item({ assignee: 'bob' }, v1)], [ownerPack]);
+  const own = run(rules.keyFieldMismatch, [v1], [item({ assignee: 'bob', dueDate: '2026-12-01' }, v1)], [ownerPack]);
   assert.equal(own.length, 1);
   assert.equal(own[0].evidence[0].field, 'assignee');
   assert.equal(own[0].evidence[0].expected, 'alice');

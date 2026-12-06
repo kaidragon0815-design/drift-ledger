@@ -9,17 +9,25 @@ const { forgeApi, ensureOk } = require('./forge');
 
 const LINK_PROPERTY = 'drift-ledger.link';
 const SEARCH_FIELDS = ['summary', 'status', 'assignee', 'duedate', 'labels', 'statuscategorychangedate', 'created'];
-const PROJECT_KEY_RE = /^[A-Z][A-Z0-9_]{0,9}$/;
-const ISSUE_KEY_RE = /^[A-Z][A-Z0-9_]{0,9}-\d{1,9}$/;
+const PROJECT_KEY_RE = /^[A-Z][A-Z0-9_]{1,9}$/;
+const ISSUE_KEY_RE = /^[A-Z][A-Z0-9_]+-\d+$/;
 
 function assertProjectKey(projectKey) {
-  if (!PROJECT_KEY_RE.test(String(projectKey || ''))) throw new Error(`Invalid project key "${projectKey}"`);
+  if (!PROJECT_KEY_RE.test(String(projectKey || ''))) throw new Error(`Invalid project key "${clip(projectKey)}"`);
   return String(projectKey);
 }
 
 function assertIssueKey(issueKey) {
-  if (!ISSUE_KEY_RE.test(String(issueKey || ''))) throw new Error(`Invalid issue key "${issueKey}"`);
-  return String(issueKey);
+  const s = String(issueKey || '');
+  // The project part must itself be a valid project key; cap the number part to keep keys bounded.
+  const m = ISSUE_KEY_RE.test(s) ? /^(.+)-(\d+)$/.exec(s) : null;
+  if (!m || !PROJECT_KEY_RE.test(m[1]) || m[2].length > 9) throw new Error(`Invalid issue key "${clip(issueKey)}"`);
+  return s;
+}
+
+/** Bounded rendering of untrusted input inside error messages. */
+function clip(v) {
+  return String(v == null ? '' : v).replace(/[^\x20-\x7E]/g, '?').slice(0, 40);
 }
 
 function projectKeyOf(issueKey) {
@@ -128,8 +136,21 @@ function createJiraClient({ forge = forgeApi } = {}) {
     return (json && (json.issueTypes || json.values)) || [];
   }
 
-  /** Create an issue and return its key. */
-  async function createIssue({ projectKey, summary, descriptionText, labels = [] }) {
+  /**
+   * True if the current user can browse the project. GET /project/{key} requires BROWSE_PROJECTS
+   * for the calling user (asUser) and returns 404 otherwise; no extra scope beyond read:jira-work.
+   */
+  async function canBrowseProject(projectKey) {
+    const key = assertProjectKey(projectKey);
+    const res = await asUser().requestJira(route`/rest/api/3/project/${key}`, { method: 'GET', headers: { Accept: 'application/json' } });
+    if (res && res.ok) return true;
+    if (res && (res.status === 401 || res.status === 403 || res.status === 404)) return false;
+    await ensureOk(res, `Jira project ${key}`);
+    return false;
+  }
+
+  /** Create an issue and return its key. Optional dueDate (YYYY-MM-DD) is sent as fields.duedate. */
+  async function createIssue({ projectKey, summary, descriptionText, labels = [], dueDate = null }) {
     const key = assertProjectKey(projectKey);
     const type = pickIssueType(await getIssueTypes(key));
     if (!type) throw new Error(`No usable issue type in project ${key}`);
@@ -144,6 +165,7 @@ function createJiraClient({ forge = forgeApi } = {}) {
             summary: String(summary).slice(0, 250),
             description: textToAdf(descriptionText),
             labels: labels.map((l) => String(l).replace(/\s+/g, '-')),
+            ...(dueDate && /^\d{4}-\d{2}-\d{2}$/.test(String(dueDate)) ? { duedate: String(dueDate) } : {}),
           },
         }),
       },
@@ -162,7 +184,7 @@ function createJiraClient({ forge = forgeApi } = {}) {
     return true;
   }
 
-  return { searchProjectIssues, getWorkItem, getLink, setLink, createIssue, transitionToCategory, getIssueTypes };
+  return { searchProjectIssues, getWorkItem, getLink, setLink, createIssue, transitionToCategory, getIssueTypes, canBrowseProject };
 }
 
 module.exports = {
@@ -174,4 +196,6 @@ module.exports = {
   assertProjectKey,
   assertIssueKey,
   projectKeyOf,
+  PROJECT_KEY_RE,
+  ISSUE_KEY_RE,
 };

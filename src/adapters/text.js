@@ -4,6 +4,8 @@
  */
 'use strict';
 
+const { isCanonicalNumber } = require('../engine/model');
+
 const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', ndash: '–', mdash: '—', plusmn: '±', deg: '°' };
 
 function decodeEntities(s) {
@@ -38,7 +40,16 @@ const SPECIAL = {
   acceptance: 'acceptance', acceptanceCriteria: 'acceptance',
 };
 
-/** Coerce a cell to number / list / string. */
+/** Fields that hold versions / revisions / identifiers: always kept as strings. */
+const STRING_FIELDS = new Set(['termsVersion', 'approvedProofVersion', 'drawingRev', 'dieline', 'ecoNumber']);
+function isStringField(fieldKey) {
+  return STRING_FIELDS.has(fieldKey) || /(Version|Rev|Revision|Number|Code|Id)$/.test(fieldKey);
+}
+
+/**
+ * Coerce a cell to number / list / string. A cell becomes a Number only when it is not a
+ * version-like field and its text round-trips exactly (so "2026.10", "1.0" and "007" stay strings).
+ */
 function coerceCell(fieldKey, value) {
   if (Array.isArray(value)) {
     const list = value.map((v) => String(v).trim()).filter(Boolean);
@@ -48,7 +59,9 @@ function coerceCell(fieldKey, value) {
   if (LIST_FIELDS.has(fieldKey) || /List$/.test(fieldKey)) {
     return s ? s.split(/\s*[,;]\s*/).filter(Boolean) : [];
   }
-  if (/^-?\d+(\.\d+)?$/.test(s.replace(/,/g, '')) && !/^0\d/.test(s)) return Number(s.replace(/,/g, ''));
+  if (isStringField(fieldKey)) return s;
+  const plain = /^-?\d{1,3}(,\d{3})+(\.\d+)?$/.test(s) ? s.replace(/,/g, '') : s;
+  if (isCanonicalNumber(plain)) return Number(plain);
   return s;
 }
 
@@ -100,4 +113,4 @@ function rowsToRequirements(header, rows, base) {
   return out;
 }
 
-module.exports = { decodeEntities, toFieldKey, coerceCell, rowsToRequirements, LIST_FIELDS };
+module.exports = { decodeEntities, toFieldKey, coerceCell, rowsToRequirements, LIST_FIELDS, STRING_FIELDS };

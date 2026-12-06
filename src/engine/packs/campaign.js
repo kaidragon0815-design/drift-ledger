@@ -18,9 +18,12 @@ function campaignCreativeStale(ctx) {
     const snap = (item.snapshot && item.snapshot.fields) || {};
     const evidence = [];
     for (const f of OFFER_FIELDS) {
-      if (!(f in req.fields) || !(f in snap)) continue;
-      if (!valuesEqual(req.fields[f], snap[f])) {
-        evidence.push({ field: f, expected: req.fields[f], actual: snap[f], source: req.source, ...fieldChange(req, f) });
+      // Skip only when absent on both sides: an added or removed offer/claim field is also stale.
+      if (!(f in req.fields) && !(f in snap)) continue;
+      const expected = f in req.fields ? req.fields[f] : null;
+      const actual = f in snap ? snap[f] : null;
+      if (!valuesEqual(expected, actual)) {
+        evidence.push({ field: f, expected, actual, source: req.source, ...fieldChange(req, f) });
       }
     }
     if (!evidence.length) continue;

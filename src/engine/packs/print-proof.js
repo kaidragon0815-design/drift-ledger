@@ -39,10 +39,10 @@ function unapprovedProofInProduction(ctx) {
 module.exports = {
   key: 'print-proof',
   label: 'Print & packaging approved proof',
-  keyFields: ['approvedProofVersion', 'pantone', 'dieline', 'quantity'],
+  keyFields: ['approvedProofVersion', 'spotColor', 'dieline', 'quantity'],
   ownerField: null,
   severityOverrides: {
-    'KEY_FIELD_MISMATCH:pantone': 'high',
+    'KEY_FIELD_MISMATCH:spotColor': 'high',
     'KEY_FIELD_MISMATCH:dieline': 'high',
   },
   extraRules: [unapprovedProofInProduction],

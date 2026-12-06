@@ -25,12 +25,13 @@ function summarize(findings) {
 
 /**
  * Run all core rules plus the extra rules of every enabled pack.
- * @param {{requirements:object[], workItems:object[], packs?:Array<string|object>, now?:string}} input
+ * @param {{requirements:object[], workItems:object[], packs?:Array<string|object>, now?:string, sourcesComplete?:boolean}} input
+ *   sourcesComplete=false (some requirement source failed to load) suppresses DANGLING_LINK.
  * @returns {{findings:object[], summary:object}}
  */
-function scan({ requirements = [], workItems = [], packs, now } = {}) {
+function scan({ requirements = [], workItems = [], packs, now, sourcesComplete = true } = {}) {
   const registry = resolvePacks(packs);
-  const ctx = buildContext({ requirements, workItems, packs: registry, now });
+  const ctx = buildContext({ requirements, workItems, packs: registry, now, sourcesComplete });
   const rules = [...CORE_RULES];
   for (const pack of registry.values()) for (const r of pack.extraRules || []) rules.push(r);
   const byId = new Map();

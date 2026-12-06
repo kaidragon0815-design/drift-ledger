@@ -66,7 +66,7 @@ test('function handlers exist in src/index.js', () => {
 
 test('every source file has a Created 2026-12-06 header; engine has no Forge imports; no Forge LLM', () => {
   const files = [
-    ...walk(path.join(ROOT, 'src')).filter((f) => !f.includes(`${path.sep}frontend${path.sep}`)),
+    ...walk(path.join(ROOT, 'src')),
     ...walk(path.join(ROOT, 'test')),
     ...walk(path.join(ROOT, 'scripts')),
     ...walk(path.join(ROOT, 'resource')),

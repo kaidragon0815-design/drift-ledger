@@ -11,13 +11,20 @@ function makeClock(start = '2026-12-06T00:00:00.000Z', stepMs = 60000) {
   };
 }
 
-function createFakeJira(clock) {
+/** `denied`: project keys the fake current user cannot browse. */
+function createFakeJira(clock, { denied = [] } = {}) {
   const issues = new Map();
   const counters = {};
   const calls = [];
+  const deniedSet = new Set(denied);
   return {
     issues,
     calls,
+    deniedSet,
+    async canBrowseProject(pk) {
+      calls.push(['browse', pk]);
+      return !deniedSet.has(pk);
+    },
     async searchProjectIssues(pk) {
       calls.push(['search', pk]);
       return [...issues.values()].filter((w) => w.key.startsWith(pk + '-')).map((w) => structuredClone(w));
@@ -34,11 +41,11 @@ function createFakeJira(clock) {
       w.snapshot = value.snapshot;
       return true;
     },
-    async createIssue({ projectKey, summary, labels = [] }) {
+    async createIssue({ projectKey, summary, labels = [], dueDate = null }) {
       counters[projectKey] = (counters[projectKey] || 0) + 1;
       const key = `${projectKey}-${counters[projectKey]}`;
       calls.push(['create', key, summary]);
-      issues.set(key, { key, summary, status: 'To Do', statusCategory: 'new', statusChangedAt: clock(), assignee: null, dueDate: null, requirementId: null, snapshot: null, labels });
+      issues.set(key, { key, summary, status: 'To Do', statusCategory: 'new', statusChangedAt: clock(), assignee: null, dueDate: dueDate || null, requirementId: null, snapshot: null, labels });
       return key;
     },
     async transitionToCategory(key, cat) {

@@ -12,7 +12,9 @@ const { NOW, req, item } = require('./helpers/build');
 
 test('explain produces deterministic text with evidence and a suggested fix for every rule', () => {
   const data = buildDemoDataset({ scenario: 'all', phase: 2 });
-  const { findings } = scan({ ...data, now: NOW });
+  // The demo never links to a missing requirement, so add one dangling link to exercise DANGLING_LINK.
+  const dangling = { key: 'DEMO-99', summary: 'Linked to a deleted requirement', statusCategory: 'new', requirementId: 'REQ-GONE', labels: [] };
+  const { findings } = scan({ ...data, workItems: [...data.workItems, dangling], now: NOW });
   const seen = new Set();
   for (const f of findings) {
     const text = explain(f);

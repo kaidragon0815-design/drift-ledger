@@ -118,12 +118,20 @@ async function loadDemoIntoJira({ jira, store, projectKey, scenario = 'all', pha
       continue;
     }
     const req = it.requirementId ? v1Requirement(it.scenario, it.requirementId) : null;
-    const issueKey = await jira.createIssue({
+    const issueSpec = {
       projectKey,
       summary: `[Demo] ${it.summary}`,
       descriptionText: `Drift Ledger demo item (${fixtures[it.scenario].title}). Fictional data.`,
       labels: [DEMO_LABEL, ...(it.labels || [])],
-    });
+    };
+    let issueKey;
+    try {
+      issueKey = await jira.createIssue({ ...issueSpec, dueDate: it.dueDate || null });
+    } catch (e) {
+      // Some project create screens do not include "Due date"; retry without it rather than failing the demo.
+      if (!it.dueDate) throw e;
+      issueKey = await jira.createIssue(issueSpec);
+    }
     if (req) {
       await jira.setLink(issueKey, { requirementId: req.id, snapshot: buildSnapshot(req, at), demoId: it.id });
     }

@@ -25,12 +25,13 @@ Drift Ledger keeps an append-only, evidence-backed ledger of where Jira work ite
 - R4 ORPHAN_WORK_ITEM: item has no requirementId (exclude labels `no-req`).
 - R5 UNCOVERED_REQUIREMENT: active requirement with zero linked items.
 - R6 ACCEPTANCE_CHANGED: hash(requirement.acceptance) != snapshot.acceptanceHash.
+- R7 DANGLING_LINK (added 2026-12-06 after review): item.requirementId set but absent from every configured source → medium; suppressed when any source failed to load.
 Each finding must carry evidence (old/new value, time, who).
 
 ## Rule packs (src/engine/packs/*.js) — {key, label, keyFields:[...], severityOverrides, extraRules:[fn]}
 - campaign (6B, cosmetics e-commerce campaign brief): keyFields offerPrice, discountPct, launchDate, skuList, channels, claimCopy. extra rule CAMPAIGN_CREATIVE_STALE: creative/asset item done while offerPrice/discountPct/claimCopy changed → high.
 - mold-eco (7B, precision mold drawing revision / ECO): keyFields drawingRev, ecoNumber, material, tolerance. extra rule SUPERSEDED_REVISION: item snapshot drawingRev != current effective drawingRev → high ("machining against Rev C while Rev D is effective").
-- print-proof (8B, print & packaging approved proof): keyFields approvedProofVersion, pantone, dieline, quantity. extra rule UNAPPROVED_PROOF_IN_PRODUCTION: item in production/done references proof version not equal approvedProofVersion → high.
+- print-proof (8B, print & packaging approved proof): keyFields approvedProofVersion, spotColor, dieline, quantity. extra rule UNAPPROVED_PROOF_IN_PRODUCTION: item in production/done references proof version not equal approvedProofVersion → high.
 - insurance (2B, broker effective policy terms): keyFields termsVersion, effectiveDate, coverageLimit, deductible. extra rule TERMS_NOT_EFFECTIVE: case item's termsVersion effective date > case date or superseded → high.
 
 ## Engine API (src/engine/index.js)
@@ -85,7 +86,7 @@ rovo:agent `drift-ledger-agent` name "Drift Ledger" prompt from resource `resour
 ## Demo fixtures (src/demo/fixtures.js) — 4 scenarios, each v1 and v2 requirement states + work items, fully fictional
 - campaign: "Lumina Skin 12.12 Serum Launch" brief: discountPct 20→25, claimCopy change, launchDate shift; items: banner design (done), product page copy (in progress), ad set (todo), one orphan task.
 - mold-eco: "Kestrel Molds housing cavity" Rev C→Rev D via ECO-0417; items: CNC machining (in progress, snapshot Rev C), EDM (done Rev C), QA first article (todo).
-- print-proof: "Inkwell Print gift box" approved proof v3→v4 (pantone change); items: plate making (done with v3), die cutting (in progress).
+- print-proof: "Inkwell Print gift box" approved proof v3→v4 (brand spot colour change); items: plate making (done with v3), die cutting (in progress).
 - insurance: "Harbor Mutual SME property terms" termsVersion 2026.1→2026.2 effective 2026-12-01, deductible change; items: quote document (done, 2026.1), renewal case (in progress).
 Expected: dryRun all phase 2 produces ≥1 finding for each of R1..R6 and each pack extra rule. Tests must assert this.
 

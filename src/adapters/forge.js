@@ -4,6 +4,8 @@
  */
 'use strict';
 
+const { httpError } = require('../errors');
+
 let cached = null;
 
 function forgeApi() {
@@ -14,18 +16,13 @@ function forgeApi() {
   return cached;
 }
 
-/** Throw a readable error for non-2xx responses. */
+/**
+ * Throw a readable error for non-2xx responses. The response body is deliberately NOT included:
+ * it may carry internal API details or attacker-controlled text that would end up in KVS / Rovo.
+ */
 async function ensureOk(res, what) {
   if (res && res.ok) return res;
-  let body;
-  try {
-    body = await res.text();
-  } catch {
-    body = '';
-  }
-  const err = new Error(`${what} failed: HTTP ${res ? res.status : '?'} ${body.slice(0, 300)}`);
-  err.status = res ? res.status : 0;
-  throw err;
+  throw httpError(what, res ? res.status : undefined);
 }
 
 module.exports = { forgeApi, ensureOk };

@@ -55,26 +55,35 @@ function reqChangedAfterStart(ctx) {
   return out;
 }
 
+function isSet(v) {
+  return !(v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0));
+}
+
 /** R2 KEY_FIELD_MISMATCH: a pack key field (or dueDate / owner) differs from what the item was built against. */
 function keyFieldMismatch(ctx) {
   const ruleId = RULE_IDS.R2;
   const out = [];
   for (const { item, req, pack } of linkedPairs(ctx)) {
     const snapFields = (item.snapshot && item.snapshot.fields) || {};
-    const keyFields = Array.isArray(pack.keyFields) ? pack.keyFields : Object.keys(req.fields);
+    // Core pack: every field on either side, so fields added to or removed from the requirement count too.
+    const keyFields = Array.isArray(pack.keyFields) ? pack.keyFields : [...new Set([...Object.keys(req.fields), ...Object.keys(snapFields)])];
     const checks = [];
     for (const field of keyFields) {
       if (field === 'dueDate' || field === (pack.ownerField || '')) continue;
-      if (!(field in req.fields) || !(field in snapFields)) continue;
-      if (!valuesEqual(req.fields[field], snapFields[field])) {
-        checks.push({ field, expected: req.fields[field], actual: snapFields[field], source: req.source, ...fieldChange(req, field) });
+      // Skip only when the field is absent on BOTH sides; a missing side compares as null (added/removed field).
+      if (!(field in req.fields) && !(field in snapFields)) continue;
+      const expected = field in req.fields ? req.fields[field] : null;
+      const actual = field in snapFields ? snapFields[field] : null;
+      if (!valuesEqual(expected, actual)) {
+        checks.push({ field, expected, actual, source: req.source, ...fieldChange(req, field) });
       }
     }
-    if (req.fields.dueDate && item.dueDate && !valuesEqual(req.fields.dueDate, item.dueDate)) {
-      checks.push({ field: 'dueDate', expected: req.fields.dueDate, actual: item.dueDate, source: 'jira', ...fieldChange(req, 'dueDate') });
+    // A requirement-mandated due date / owner must be set on the Jira item; an empty Jira field is a mismatch.
+    if (isSet(req.fields.dueDate) && !valuesEqual(req.fields.dueDate, item.dueDate)) {
+      checks.push({ field: 'dueDate', expected: req.fields.dueDate, actual: item.dueDate || null, source: 'jira', ...fieldChange(req, 'dueDate') });
     }
-    if (pack.ownerField && req.fields[pack.ownerField] && item.assignee && !valuesEqual(req.fields[pack.ownerField], item.assignee)) {
-      checks.push({ field: 'assignee', expected: req.fields[pack.ownerField], actual: item.assignee, source: 'jira', ...fieldChange(req, pack.ownerField) });
+    if (pack.ownerField && isSet(req.fields[pack.ownerField]) && !valuesEqual(req.fields[pack.ownerField], item.assignee)) {
+      checks.push({ field: 'assignee', expected: req.fields[pack.ownerField], actual: item.assignee || null, source: 'jira', ...fieldChange(req, pack.ownerField) });
     }
     for (const c of checks) {
       out.push(
@@ -211,6 +220,44 @@ function acceptanceChanged(ctx) {
   return out;
 }
 
+/**
+ * R7 DANGLING_LINK: item links to a requirementId that no configured source returns any more
+ * (deleted row/page, or wrong id). Skipped when sources were only partially loaded (ctx.sourcesComplete
+ * === false), so a transient Confluence/Notion outage does not flag every linked item.
+ */
+function danglingLink(ctx) {
+  const ruleId = RULE_IDS.R7;
+  if (ctx.sourcesComplete === false) return [];
+  const out = [];
+  for (const item of ctx.workItems) {
+    if (!item.requirementId || ctx.reqById.has(item.requirementId)) continue;
+    const core = packFor(ctx, null);
+    out.push(
+      makeFinding({
+        ruleId,
+        severity: severityFor(core, ruleId, null, 'medium'),
+        requirementId: item.requirementId,
+        workItemKey: item.key,
+        pack: 'core',
+        title: `${item.key} links to ${item.requirementId}, which no configured source contains`,
+        evidenceKey: 'dangling',
+        detectedAt: ctx.now,
+        evidence: [
+          {
+            field: 'requirementId',
+            expected: 'a requirement present in a configured source',
+            actual: item.requirementId,
+            changedAt: item.snapshot ? item.snapshot.capturedAt : null,
+            changedBy: null,
+            source: 'jira',
+          },
+        ],
+      }),
+    );
+  }
+  return out;
+}
+
 const CORE_RULES = Object.freeze([
   reqChangedAfterStart,
   keyFieldMismatch,
@@ -218,6 +265,7 @@ const CORE_RULES = Object.freeze([
   orphanWorkItem,
   uncoveredRequirement,
   acceptanceChanged,
+  danglingLink,
 ]);
 
 module.exports = {
@@ -228,4 +276,5 @@ module.exports = {
   orphanWorkItem,
   uncoveredRequirement,
   acceptanceChanged,
+  danglingLink,
 };

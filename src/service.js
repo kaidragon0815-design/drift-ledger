@@ -13,6 +13,25 @@ const { createJiraClient, assertProjectKey, assertIssueKey, projectKeyOf } = req
 const confluenceAdapter = require('./adapters/confluence');
 const notionAdapter = require('./adapters/notion');
 const { buildDemoDataset, loadDemoIntoJira, resolveScenarios, normalizePhase } = require('./demo/loader');
+const { sanitizeMessage } = require('./errors');
+
+const FINDING_ID_RE = /^F-[0-9a-f]{12}$/;
+
+/** Finding ids are `F-` + 12 hex chars (see makeFinding). Anything else is rejected before use. */
+function assertFindingId(findingId) {
+  const s = String(findingId == null ? '' : findingId).trim();
+  if (!FINDING_ID_RE.test(s)) throw new Error('Invalid finding id (expected F- followed by 12 hex characters)');
+  return s;
+}
+
+/** Thrown when the calling user cannot browse the project; message carries no project data. */
+class ProjectAccessError extends Error {
+  constructor(projectKey) {
+    super(`You do not have permission to browse project ${projectKey} (or it does not exist).`);
+    this.name = 'ProjectAccessError';
+    this.code = 'FORBIDDEN';
+  }
+}
 
 const ALL_PACK_KEYS = [...PACKS_BY_KEY.keys()];
 const DEFAULT_CONFIG = Object.freeze({ confluencePageIds: [], notionDatabaseId: null, packs: ALL_PACK_KEYS });
@@ -55,6 +74,30 @@ function createService(deps = {}) {
   const notion = deps.notion || notionAdapter;
   const clock = deps.clock || (() => new Date().toISOString());
 
+  // Per-invocation cache (a service instance is created per resolver / action call).
+  const access = new Map();
+  /**
+   * Verify via api.asUser() that the caller can browse `projectKey` BEFORE any KVS read/write keyed by
+   * that project. KVS is app-scoped, so without this a caller could read/modify another project's ledger.
+   */
+  async function authorize(projectKey) {
+    const pk = assertProjectKey(projectKey);
+    if (!access.has(pk)) {
+      const client = jira();
+      if (typeof client.canBrowseProject !== 'function') throw new Error('Project permission check unavailable');
+      access.set(pk, Promise.resolve(client.canBrowseProject(pk)).then(Boolean));
+    }
+    let ok;
+    try {
+      ok = await access.get(pk);
+    } catch (e) {
+      access.delete(pk);
+      throw e;
+    }
+    if (!ok) throw new ProjectAccessError(pk);
+    return pk;
+  }
+
   async function getConfig(projectKey) {
     const saved = await store.getConfig(projectKey);
     return saved ? { ...DEFAULT_CONFIG, ...saved } : { ...DEFAULT_CONFIG, packs: [...DEFAULT_CONFIG.packs] };
@@ -65,15 +108,18 @@ function createService(deps = {}) {
     return demo && Array.isArray(demo.requirements) ? demo.requirements : [];
   }
 
-  /** Fetch requirements from all configured sources (errors are collected, not thrown). */
-  async function loadRequirements(projectKey, config) {
+  /**
+   * Fetch requirements from all configured sources (errors are collected, not thrown).
+   * persist=false keeps the call read-only (used by GET actions); warnings are sanitised either way.
+   */
+  async function loadRequirements(projectKey, config, { persist = true } = {}) {
     const requirements = [];
     const warnings = [];
     for (const pageId of config.confluencePageIds || []) {
       try {
         requirements.push(...(await confluence.fetchRequirementsFromPage(pageId)));
       } catch (e) {
-        warnings.push(`Confluence page ${pageId}: ${e.message}`);
+        warnings.push(`Confluence page ${pageId}: ${sanitizeMessage(e)}`);
       }
     }
     if (config.notionDatabaseId) {
@@ -81,24 +127,25 @@ function createService(deps = {}) {
         try {
           requirements.push(...(await notion.fetchNotionRequirements(config.notionDatabaseId)));
         } catch (e) {
-          warnings.push(`Notion database: ${e.message}`);
+          warnings.push(`Notion database: ${sanitizeMessage(e)}`);
         }
       } else {
         warnings.push('Notion database configured but NOTION_TOKEN is not set; skipped.');
       }
     }
-    await store.setReqCache(projectKey, { at: clock(), requirements, warnings });
+    if (persist) await store.setReqCache(projectKey, { at: clock(), requirements, warnings });
     return { requirements: [...requirements, ...(await demoRequirements(projectKey))], warnings };
   }
 
+  /** Cached requirements, else a live fetch. Never writes KVS (safe for GET actions). */
   async function cachedRequirements(projectKey) {
     const cache = await store.getReqCache(projectKey);
-    if (!cache) return (await loadRequirements(projectKey, await getConfig(projectKey))).requirements;
-    return [...(cache.requirements || []), ...(await demoRequirements(projectKey))];
+    if (!cache) return loadRequirements(projectKey, await getConfig(projectKey), { persist: false });
+    return { requirements: [...(cache.requirements || []), ...(await demoRequirements(projectKey))], warnings: cache.warnings || [] };
   }
 
   async function getOverview({ projectKey }, extra = {}) {
-    const pk = assertProjectKey(projectKey);
+    const pk = await authorize(projectKey);
     const [config, entries, demo] = await Promise.all([getConfig(pk), store.readLedger(pk), store.getDemo(pk)]);
     const state = engine.replay(entries);
     const findings = [...state.values()]
@@ -116,12 +163,12 @@ function createService(deps = {}) {
   }
 
   async function runScan({ projectKey }, { by } = {}) {
-    const pk = assertProjectKey(projectKey);
+    const pk = await authorize(projectKey);
     const config = await getConfig(pk);
     const { requirements, warnings } = await loadRequirements(pk, config);
     const workItems = await jira().searchProjectIssues(pk);
     const now = clock();
-    const { findings } = engine.scan({ requirements, workItems, packs: config.packs, now });
+    const { findings } = engine.scan({ requirements, workItems, packs: config.packs, now, sourcesComplete: warnings.length === 0 });
     const entries = await store.readLedger(pk);
     const newEntries = engine.applyScan(entries, findings, { by: by || 'drift-ledger', now });
     await store.appendLedger(pk, newEntries, entries);
@@ -130,10 +177,11 @@ function createService(deps = {}) {
 
   async function getIssueTrace({ issueKey }) {
     const key = assertIssueKey(issueKey);
-    const pk = projectKeyOf(key);
+    const pk = await authorize(projectKeyOf(key));
     const [item, config, entries] = await Promise.all([jira().getWorkItem(key), getConfig(pk), store.readLedger(pk)]);
-    const requirements = await cachedRequirements(pk);
-    const t = engine.trace(key, { workItems: [item], requirements, packs: config.packs, now: clock() });
+    const { requirements, warnings } = await cachedRequirements(pk);
+    const scanFn = (input) => engine.scan({ ...input, sourcesComplete: warnings.length === 0 });
+    const t = engine.trace(key, { workItems: [item], requirements, packs: config.packs, now: clock(), scanFn });
     const state = engine.replay(entries);
     const findings = t.findings
       .filter((f) => f.ruleId !== 'UNCOVERED_REQUIREMENT')
@@ -145,17 +193,18 @@ function createService(deps = {}) {
   }
 
   async function acknowledgeFinding({ projectKey, findingId, note }, { by } = {}) {
-    const pk = assertProjectKey(projectKey);
+    const fid = assertFindingId(findingId);
+    const pk = await authorize(projectKey);
     const entries = await store.readLedger(pk);
-    const add = engine.acknowledge(entries, String(findingId || ''), { by, note, now: clock() });
+    const add = engine.acknowledge(entries, fid, { by, note: note == null ? note : String(note).slice(0, 500), now: clock() });
     if (!add.length) return { ok: false, error: 'Finding not found or already resolved' };
     await store.appendLedger(pk, add, entries);
     return { ok: true };
   }
 
   async function saveConfig({ projectKey, confluencePageIds, notionDatabaseId, packs }) {
-    const pk = assertProjectKey(projectKey);
     const config = normalizeConfig({ confluencePageIds, notionDatabaseId, packs });
+    const pk = await authorize(projectKey);
     await store.setConfig(pk, config);
     return { ok: true, config };
   }
@@ -168,7 +217,7 @@ function createService(deps = {}) {
       const { findings, summary } = engine.scan({ ...data, now: DEMO_DRY_RUN_NOW });
       return { created: [], skipped: [], dryRun: true, findingsPreview: { summary, findings } };
     }
-    const pk = assertProjectKey(projectKey);
+    const pk = await authorize(projectKey);
     const { created, skipped } = await loadDemoIntoJira({ jira: jira(), store, projectKey: pk, scenario, phase: ph, now: clock() });
     const overview = await runScan({ projectKey: pk }, { by });
     return { created, skipped, dryRun: false, findingsPreview: { summary: overview.summary, findings: overview.findings } };
@@ -177,9 +226,9 @@ function createService(deps = {}) {
   async function linkRequirement({ issueKey, requirementId }, { by } = {}) {
     const key = assertIssueKey(issueKey);
     const reqId = String(requirementId || '').trim().toUpperCase();
-    if (!/^REQ-[A-Z0-9_-]+$/.test(reqId)) throw new Error(`Invalid requirement id "${requirementId}"`);
-    const pk = projectKeyOf(key);
-    let req = (await cachedRequirements(pk)).filter((r) => r.id === reqId).sort((a, b) => b.version - a.version)[0];
+    if (!/^REQ-[A-Z0-9_-]{1,40}$/.test(reqId)) throw new Error('Invalid requirement id (expected REQ-...)');
+    const pk = await authorize(projectKeyOf(key));
+    let req = (await cachedRequirements(pk)).requirements.filter((r) => r.id === reqId).sort((a, b) => b.version - a.version)[0];
     if (!req) {
       const fresh = await loadRequirements(pk, await getConfig(pk));
       req = fresh.requirements.filter((r) => r.id === reqId).sort((a, b) => b.version - a.version)[0];
@@ -191,15 +240,16 @@ function createService(deps = {}) {
   }
 
   async function findFinding(projectKey, findingId) {
-    const pk = assertProjectKey(projectKey);
+    const fid = assertFindingId(findingId);
+    const pk = await authorize(projectKey);
     const entries = await store.readLedger(pk);
-    const s = engine.replay(entries).get(String(findingId || ''));
-    return { pk, entries, state: s && s.finding ? s : null };
+    const s = engine.replay(entries).get(fid);
+    return { pk, fid, entries, state: s && s.finding ? s : null };
   }
 
   async function createFixTask({ projectKey, findingId }, { by } = {}) {
-    const { pk, entries, state } = await findFinding(projectKey, findingId);
-    if (!state) throw new Error(`Finding ${findingId} not found in project ${pk}`);
+    const { pk, fid, entries, state } = await findFinding(projectKey, findingId);
+    if (!state) throw new Error(`Finding ${fid} not found in project ${pk}`);
     const f = state.finding;
     const issueKey = await jira().createIssue({
       projectKey: pk,
@@ -213,17 +263,30 @@ function createService(deps = {}) {
     return { issueKey };
   }
 
-  /** Rovo: list current drift (scans first if the project has never been scanned). */
-  async function listDrift({ projectKey, severity }, { by } = {}) {
-    const pk = assertProjectKey(projectKey);
+  /**
+   * Rovo/MCP (GET): list current drift. Strictly read-only: if the project has never been scanned,
+   * findings are computed in memory (preview) and nothing is written to KVS.
+   */
+  async function listDrift({ projectKey, severity }) {
     const sev = severity ? String(severity).toLowerCase() : null;
     if (sev && !SEVERITIES.includes(sev)) throw new Error(`severity must be one of ${SEVERITIES.join(', ')}`);
+    const pk = await authorize(projectKey);
     let ov = await getOverview({ projectKey: pk });
-    if (!ov.lastScanAt) ov = await runScan({ projectKey: pk }, { by });
+    let preview = false;
+    if (!ov.lastScanAt) {
+      const config = await getConfig(pk);
+      const { requirements, warnings } = await cachedRequirements(pk);
+      const workItems = await jira().searchProjectIssues(pk);
+      const { findings, summary } = engine.scan({ requirements, workItems, packs: config.packs, now: clock(), sourcesComplete: warnings.length === 0 });
+      ov = { ...ov, findings, summary, warnings };
+      preview = true;
+    }
     const findings = ov.findings.filter((f) => !sev || f.severity === sev);
     return {
       projectKey: pk,
       lastScanAt: ov.lastScanAt,
+      preview,
+      ...(preview ? { message: 'No scan recorded yet: these findings were computed in memory and not saved. Run a scan from the Drift Ledger project page to record them.' } : {}),
       summary: ov.summary,
       count: findings.length,
       findings: findings.slice(0, 50).map((f) => ({
@@ -241,9 +304,9 @@ function createService(deps = {}) {
   }
 
   async function explainDrift({ projectKey, findingId }) {
-    const { state } = await findFinding(projectKey, findingId);
-    if (!state) return { findingId, found: false, explanation: `No finding ${findingId} exists in the ledger of ${projectKey}.` };
-    return { findingId, found: true, status: state.status, explanation: engine.explain(state.finding), suggestedFix: engine.suggestFix(state.finding) };
+    const { pk, fid, state } = await findFinding(projectKey, findingId);
+    if (!state) return { findingId: fid, found: false, explanation: `No finding ${fid} exists in the ledger of ${pk}.` };
+    return { findingId: fid, found: true, status: state.status, explanation: engine.explain(state.finding), suggestedFix: engine.suggestFix(state.finding) };
   }
 
   return {
@@ -262,4 +325,4 @@ function createService(deps = {}) {
   };
 }
 
-module.exports = { createService, normalizeConfig, DEFAULT_CONFIG, ALL_PACK_KEYS };
+module.exports = { createService, normalizeConfig, assertFindingId, ProjectAccessError, FINDING_ID_RE, DEFAULT_CONFIG, ALL_PACK_KEYS };

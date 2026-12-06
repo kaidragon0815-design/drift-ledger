@@ -142,7 +142,7 @@ forge variables set -e development --encrypt NOTION_TOKEN
 forge deploy -e development
 ```
 
-*(Note: `scripts/deploy-after-login.sh` also accepts an optional second argument for `NOTION_TOKEN`, though setting it interactively via `forge variables set` avoids exposing the token in shell history.)*
+*(Note: `scripts/deploy-after-login.sh` never takes the token as an argument; it asks whether to store one and then runs `forge variables set` without a value, so the Forge CLI prompts for it and the token stays out of shell history and `ps`.)*
 
 ---
 
@@ -181,6 +181,7 @@ Judges can evaluate Drift Ledger in under 3 minutes without creating Confluence 
 | **R4** | `ORPHAN_WORK_ITEM` | `low` | Work item has no `requirementId` (excludes labels `no-req` and `drift-ledger-fix`). |
 | **R5** | `UNCOVERED_REQUIREMENT` | `medium` | Active requirement has zero linked work items. |
 | **R6** | `ACCEPTANCE_CHANGED` | `medium` (`high` if Done) | Order/whitespace-insensitive hash of `requirement.acceptance` differs from `snapshot.acceptanceHash`. |
+| **R7** | `DANGLING_LINK` | `medium` | Work item links to a `requirementId` that no configured source contains any more (skipped when a source failed to load). |
 
 ### Industry Rule Packs (`src/engine/packs/`)
 
@@ -188,7 +189,7 @@ Judges can evaluate Drift Ledger in under 3 minutes without creating Confluence 
 |---|---|---|---|---|
 | `campaign` | Campaign brief (cosmetics e-commerce) | `offerPrice`, `discountPct`, `launchDate`, `skuList`, `channels`, `claimCopy` (`ownerField: owner`) | `KEY_FIELD_MISMATCH` on `discountPct`, `offerPrice`, `claimCopy` → `high` | **`CAMPAIGN_CREATIVE_STALE`**: Creative/asset item is `done` while `offerPrice`, `discountPct`, or `claimCopy` changed. |
 | `mold-eco` | Mold drawing revision / ECO | `drawingRev`, `ecoNumber`, `material`, `tolerance` | `REQ_CHANGED_AFTER_START`, `KEY_FIELD_MISMATCH` on `tolerance`, `material` → `high` | **`SUPERSEDED_REVISION`**: Item snapshot `drawingRev` differs from currently effective `drawingRev` (respects future `revEffectiveDate`). |
-| `print-proof` | Print & packaging approved proof | `approvedProofVersion`, `pantone`, `dieline`, `quantity` | `KEY_FIELD_MISMATCH` on `pantone`, `dieline` → `high` | **`UNAPPROVED_PROOF_IN_PRODUCTION`**: Item in production (`indeterminate`) or `done` references a proof version different from `approvedProofVersion`. |
+| `print-proof` | Print & packaging approved proof | `approvedProofVersion`, `spotColor`, `dieline`, `quantity` | `KEY_FIELD_MISMATCH` on `spotColor`, `dieline` → `high` | **`UNAPPROVED_PROOF_IN_PRODUCTION`**: Item in production (`indeterminate`) or `done` references a proof version different from `approvedProofVersion`. |
 | `insurance` | Broker effective policy terms | `termsVersion`, `effectiveDate`, `coverageLimit`, `deductible` | `ACCEPTANCE_CHANGED`, `KEY_FIELD_MISMATCH` on `coverageLimit`, `deductible` → `high` | **`TERMS_NOT_EFFECTIVE`**: Case uses superseded terms after `effectiveDate`, or uses terms prematurely before `effectiveDate`. |
 
 ---
@@ -199,10 +200,13 @@ Judges can evaluate Drift Ledger in under 3 minutes without creating Confluence 
 - **Minimal Forge Scopes:** `manifest.yml` requests only `read:jira-work`, `write:jira-work`, `storage:app`, and `read:page:confluence`.
 - **Strict Egress Boundary:** External backend fetch is restricted solely to `https://api.notion.com` and is completely inactive unless an admin sets `NOTION_TOKEN`.
 - **No Forge LLM / No External AI Calls:** All drift detection and explanations are deterministic JavaScript; customer issue and requirement data are never sent to third-party AI APIs.
-- **Input Validation & JQL Safety:** Project keys (`/^[A-Z][A-Z0-9_]{0,9}$/`), issue keys, requirement IDs, Confluence page IDs, and Notion database IDs are validated before use; JQL queries accept only validated project keys.
+- **Trusted Context First:** Resolvers take the project / issue from the Forge `context.extension`, Rovo actions from `payload.context.jira`; an LLM- or payload-supplied key that disagrees with the page context is rejected.
+- **Project Authorization Before Storage:** Before any KVS read or write keyed by a project, the backend checks (once per invocation) that the calling user can browse that project via `api.asUser()` `GET /rest/api/3/project/{key}`.
+- **Input Validation & JQL Safety:** Project keys (`/^[A-Z][A-Z0-9_]{1,9}$/`), issue keys (`/^[A-Z][A-Z0-9_]+-\d+$/`), finding IDs (`/^F-[0-9a-f]{12}$/`), requirement IDs, Confluence page IDs, and Notion database IDs are validated before use; JQL queries accept only validated project keys.
+- **Sanitised Errors:** Upstream HTTP response bodies are never stored or returned; errors are reduced to `<what> failed: HTTP <status>`, single-line printable text, max 200 characters.
 - **No Secrets in Repo & No PII Logging:** Zero hardcoded credentials and zero `console.*` logging statements in backend source files.
-- **Confirmation Gates:** UI write flows require explicit confirmation modals (including typing `CONFIRM` for live demo creation). The Rovo agent prompt mandates describing every write and waiting for user confirmation before calling `link-requirement` or `create-fix-task`.
-- **Read-Only MCP Surface:** `rovo:mcp` exposes only `GET` actions (`list-drift`, `explain-drift`, `trace-issue`).
+- **Confirmation Gates:** UI write flows require explicit confirmation modals (including typing `CONFIRM` for live demo creation). The Rovo write actions `link-requirement` and `create-fix-task` write only when the boolean input `confirmed` is exactly `true`; otherwise they return a confirmation request and write nothing. The agent prompt additionally mandates describing every write and waiting for the user's explicit "yes".
+- **Read-Only MCP Surface:** `rovo:mcp` exposes only `GET` actions (`list-drift`, `explain-drift`, `trace-issue`), and these never write KVS: on a never-scanned project `list-drift` computes findings in memory and marks them `preview: true`.
 - **Independent Review:** See [`docs/review-backend-by-antigravity.md`](docs/review-backend-by-antigravity.md) for a full security, correctness, and compliance audit with prioritized remediation items.
 
 ---
@@ -213,7 +217,7 @@ Judges can evaluate Drift Ledger in under 3 minutes without creating Confluence 
 - **KVS Concurrency:** Forge KVS is not transactional; simultaneous scans or acknowledgements on the same project can race on the trailing ledger chunk.
 - **Confluence Table Parser:** Supports Confluence storage XHTML and ADF flat tables starting with `REQ-ID`; nested HTML `<table>` elements are not supported.
 - **Manifest `app.rovo` Block:** Commented out in `manifest.yml` because Forge CLI `16.0.0` rejects `app.rovo` in schema validation (`additionalProperties: false`); must be uncommented once the CLI supports it (required for `rovo:mcp` starting 2027-01-05).
-- **Live Demo Parity:** Live demo issue creation relies on available project workflow transitions to move items to *In Progress* / *Done* and does not populate Jira `duedate`, so live-mode insurance dates fall back to status change / scan timestamps (unlike deterministic dry-run mode).
+- **Live Demo Parity:** Live demo issue creation relies on available project workflow transitions to move items to *In Progress* / *Done*. Jira `duedate` is set when the project's create screen allows it; otherwise the item is created without it and live-mode insurance dates fall back to status change / scan timestamps.
 - **Shared Notion Integration Token:** If enabled, `NOTION_TOKEN` is stored as a single app-level encrypted Forge variable across projects; administrators should scope the Notion integration strictly to approved requirement databases.
 
 ---

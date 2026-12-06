@@ -8,9 +8,9 @@ const { normalizeRequirement, normalizeWorkItem, valuesEqual, SEVERITIES } = req
 
 /**
  * Build the evaluation context shared by all rules.
- * @param {{requirements:object[], workItems:object[], packs:Map<string,object>, now?:string}} input
+ * @param {{requirements:object[], workItems:object[], packs:Map<string,object>, now?:string, sourcesComplete?:boolean}} input
  */
-function buildContext({ requirements = [], workItems = [], packs, now } = {}) {
+function buildContext({ requirements = [], workItems = [], packs, now, sourcesComplete = true } = {}) {
   const reqs = requirements.map(normalizeRequirement).filter((r) => r.id);
   const items = workItems.map(normalizeWorkItem).filter((w) => w.key);
   const reqById = new Map();
@@ -34,6 +34,7 @@ function buildContext({ requirements = [], workItems = [], packs, now } = {}) {
     itemsByReq,
     packs: packMap,
     now: nowIso,
+    sourcesComplete: sourcesComplete !== false,
   };
 }
 

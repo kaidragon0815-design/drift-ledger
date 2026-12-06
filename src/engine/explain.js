@@ -45,6 +45,10 @@ const TEMPLATES = {
     what: (f) => `The acceptance criteria of requirement ${f.requirementId} changed after work item ${f.workItemKey} was linked.`,
     fix: (f) => `Re-check ${f.workItemKey} against the new acceptance criteria and re-link to capture the new snapshot.`,
   },
+  DANGLING_LINK: {
+    what: (f) => `Work item ${f.workItemKey} is linked to requirement ${f.requirementId}, but no configured source contains that requirement any more, so its drift cannot be checked.`,
+    fix: (f) => `Restore ${f.requirementId} in its Confluence page / Notion database, or re-link ${f.workItemKey} to the requirement that replaced it.`,
+  },
   CAMPAIGN_CREATIVE_STALE: {
     what: (f) => `Creative/asset item ${f.workItemKey} is marked done, but the offer or claim copy in campaign brief ${f.requirementId} changed afterwards, so the published creative shows outdated terms.`,
     fix: (f) => `Pull or update the creative from ${f.workItemKey} before launch and get the new claim copy re-approved.`,

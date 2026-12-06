@@ -6,17 +6,43 @@
 
 const ResolverModule = require('@forge/resolver');
 const { createService } = require('../service');
+const { assertProjectKey, assertIssueKey, projectKeyOf } = require('../adapters/jira');
 
 const Resolver = ResolverModule.default || ResolverModule;
 
+/**
+ * Trusted context first: the Forge resolver `context.extension` is set by the platform and cannot be
+ * forged by the frontend. A payload key is only used when the extension has none, and a payload key
+ * that disagrees with the extension is rejected. The service still verifies BROWSE permission (asUser).
+ */
 function projectKeyFrom(payload, context) {
   const ext = (context && context.extension) || {};
-  return (payload && payload.projectKey) || (ext.project && ext.project.key) || null;
+  const ctxKey = (ext.project && ext.project.key) || projectKeyOf(ext.issue && ext.issue.key) || null;
+  const given = payload && payload.projectKey ? String(payload.projectKey) : null;
+  if (ctxKey) {
+    if (given && given !== ctxKey) throw new Error(`projectKey ${clipKey(given)} does not match the current project ${ctxKey}`);
+    return assertProjectKey(ctxKey);
+  }
+  return given ? assertProjectKey(given) : null;
 }
 
 function issueKeyFrom(payload, context) {
   const ext = (context && context.extension) || {};
-  return (payload && payload.issueKey) || (ext.issue && ext.issue.key) || null;
+  const ctxIssue = (ext.issue && ext.issue.key) || null;
+  const ctxProject = (ext.project && ext.project.key) || null;
+  const given = payload && payload.issueKey ? String(payload.issueKey) : null;
+  if (ctxIssue) {
+    if (given && given !== ctxIssue) throw new Error(`issueKey ${clipKey(given)} does not match the current issue ${ctxIssue}`);
+    return assertIssueKey(ctxIssue);
+  }
+  if (!given) return null;
+  const key = assertIssueKey(given);
+  if (ctxProject && projectKeyOf(key) !== ctxProject) throw new Error(`issueKey ${key} is not in the current project ${ctxProject}`);
+  return key;
+}
+
+function clipKey(v) {
+  return String(v).replace(/[^A-Za-z0-9_-]/g, '?').slice(0, 24);
 }
 
 /**
@@ -27,19 +53,19 @@ function buildHandlers(serviceFactory = () => createService()) {
   const svc = () => serviceFactory();
   const who = (context) => ({ by: (context && context.accountId) || null });
   return {
-    getOverview: ({ payload, context }) => svc().getOverview({ projectKey: projectKeyFrom(payload, context) }),
-    runScan: ({ payload, context }) => svc().runScan({ projectKey: projectKeyFrom(payload, context) }, who(context)),
-    getIssueTrace: ({ payload, context }) => svc().getIssueTrace({ issueKey: issueKeyFrom(payload, context) }),
-    acknowledgeFinding: ({ payload, context }) =>
+    getOverview: async ({ payload, context }) => svc().getOverview({ projectKey: projectKeyFrom(payload, context) }),
+    runScan: async ({ payload, context }) => svc().runScan({ projectKey: projectKeyFrom(payload, context) }, who(context)),
+    getIssueTrace: async ({ payload, context }) => svc().getIssueTrace({ issueKey: issueKeyFrom(payload, context) }),
+    acknowledgeFinding: async ({ payload, context }) =>
       svc().acknowledgeFinding({ projectKey: projectKeyFrom(payload, context), findingId: payload && payload.findingId, note: payload && payload.note }, who(context)),
-    saveConfig: ({ payload, context }) =>
+    saveConfig: async ({ payload, context }) =>
       svc().saveConfig({
         projectKey: projectKeyFrom(payload, context),
         confluencePageIds: payload && payload.confluencePageIds,
         notionDatabaseId: payload && payload.notionDatabaseId,
         packs: payload && payload.packs,
       }),
-    loadDemo: ({ payload, context }) =>
+    loadDemo: async ({ payload, context }) =>
       svc().loadDemo(
         {
           projectKey: projectKeyFrom(payload, context),
@@ -49,9 +75,9 @@ function buildHandlers(serviceFactory = () => createService()) {
         },
         who(context),
       ),
-    linkRequirement: ({ payload, context }) =>
+    linkRequirement: async ({ payload, context }) =>
       svc().linkRequirement({ issueKey: issueKeyFrom(payload, context), requirementId: payload && payload.requirementId }, who(context)),
-    createFixTask: ({ payload, context }) =>
+    createFixTask: async ({ payload, context }) =>
       svc().createFixTask({ projectKey: projectKeyFrom(payload, context), findingId: payload && payload.findingId }, who(context)),
   };
 }

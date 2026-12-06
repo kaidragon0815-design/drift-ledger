@@ -11,6 +11,8 @@ const { createService, normalizeConfig } = require('../src/service');
 const { createMemoryKvs } = require('../src/storage');
 const { createFakeJira, makeClock } = require('./helpers/fakeJira');
 
+const FID = 'F-0123456789ab';
+
 function recordingService() {
   const calls = [];
   const rec = (name, result) => async (...args) => {
@@ -41,8 +43,8 @@ test('actions fall back to payload.context for projectKey / issueKey', async (t)
   await actions.listDrift({ severity: 'high', context: { jira: { projectKey: 'DL' } } });
   assert.deepEqual(svc.calls.at(-1)[1], { projectKey: 'DL', severity: 'high' });
 
-  await actions.listDrift({ projectKey: 'KM', context: { jira: { projectKey: 'DL' } } });
-  assert.equal(svc.calls.at(-1)[1].projectKey, 'KM', 'explicit input wins');
+  await actions.listDrift({ projectKey: 'KM' });
+  assert.equal(svc.calls.at(-1)[1].projectKey, 'KM', 'input used when there is no page context');
 
   await actions.listDrift({ context: { jira: { issueKey: 'PP-7' } } });
   assert.equal(svc.calls.at(-1)[1].projectKey, 'PP', 'derived from context issue');
@@ -50,13 +52,13 @@ test('actions fall back to payload.context for projectKey / issueKey', async (t)
   await actions.traceIssue({ context: { jira: { issueKey: 'DL-3' } } });
   assert.deepEqual(svc.calls.at(-1)[1], { issueKey: 'DL-3' });
 
-  await actions.explainDrift({ findingId: 'F-1', context: { jira: { issueKey: 'DL-3' } } });
-  assert.deepEqual(svc.calls.at(-1)[1], { projectKey: 'DL', findingId: 'F-1' });
+  await actions.explainDrift({ findingId: FID, context: { jira: { issueKey: 'DL-3' } } });
+  assert.deepEqual(svc.calls.at(-1)[1], { projectKey: 'DL', findingId: FID });
 
-  await actions.createFixTask({ findingId: 'F-1', context: { jira: { projectKey: 'DL' }, accountId: 'acc-7' } });
-  assert.deepEqual(svc.calls.at(-1).slice(1), [{ projectKey: 'DL', findingId: 'F-1' }, { by: 'acc-7' }]);
+  await actions.createFixTask({ findingId: FID, confirmed: true, context: { jira: { projectKey: 'DL' }, accountId: 'acc-7' } });
+  assert.deepEqual(svc.calls.at(-1).slice(1), [{ projectKey: 'DL', findingId: FID }, { by: 'acc-7' }]);
 
-  await actions.linkRequirement({ requirementId: 'REQ-1', context: { jira: { issueKey: 'DL-4' } } });
+  await actions.linkRequirement({ requirementId: 'REQ-1', confirmed: true, context: { jira: { issueKey: 'DL-4' } } });
   assert.deepEqual(svc.calls.at(-1)[1], { issueKey: 'DL-4', requirementId: 'REQ-1' });
 });
 
@@ -154,7 +156,8 @@ test('service end-to-end with memory KVS + fake Jira + fake Confluence', async (
 
   const fid = ov.findings[0].id;
   assert.deepEqual(await svc.acknowledgeFinding({ projectKey: 'DL', findingId: fid, note: 'seen' }, { by: 'acc' }), { ok: true });
-  assert.equal((await svc.acknowledgeFinding({ projectKey: 'DL', findingId: 'F-nope' })).ok, false);
+  assert.equal((await svc.acknowledgeFinding({ projectKey: 'DL', findingId: 'F-000000000000' })).ok, false);
+  await assert.rejects(() => svc.acknowledgeFinding({ projectKey: 'DL', findingId: 'F-nope' }), /Invalid finding id/);
 
   const explained = await svc.explainDrift({ projectKey: 'DL', findingId: fid });
   assert.equal(explained.found, true);
@@ -167,7 +170,7 @@ test('service end-to-end with memory KVS + fake Jira + fake Confluence', async (
   const fix = await svc.createFixTask({ projectKey: 'DL', findingId: ov.findings[1].id }, { by: 'acc' });
   assert.match(fix.issueKey, /^DL-\d+$/);
   assert.ok(jira.issues.get(fix.issueKey).labels.includes('drift-ledger-fix'));
-  await assert.rejects(() => svc.createFixTask({ projectKey: 'DL', findingId: 'F-nope' }), /not found/);
+  await assert.rejects(() => svc.createFixTask({ projectKey: 'DL', findingId: 'F-000000000000' }), /not found/);
 
   // Re-link to v2 → drift resolves on next scan. Fix task is not reported as an orphan.
   await svc.linkRequirement({ issueKey: key, requirementId: 'REQ-X1' });

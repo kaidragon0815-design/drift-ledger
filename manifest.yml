@@ -104,7 +104,7 @@ modules:
       name: Link requirement
       function: link-requirement-fn
       actionVerb: UPDATE
-      description: Links a Jira work item to a requirement and captures a snapshot of the current requirement version. Ask the user to confirm first.
+      description: Links a Jira work item to a requirement and captures a snapshot of the current requirement version. Writes only when confirmed is true; ask the user to confirm first.
       inputs:
         issueKey:
           title: Issue key
@@ -116,11 +116,16 @@ modules:
           type: string
           required: true
           description: Requirement id from the requirement table, e.g. REQ-C01.
+        confirmed:
+          title: Confirmed by user
+          type: boolean
+          required: false
+          description: Set to true ONLY after the user explicitly said yes to this exact write in the current conversation. Without true, nothing is written and a confirmation request is returned.
     - key: create-fix-task
       name: Create fix task
       function: create-fix-task-fn
       actionVerb: CREATE
-      description: Creates a Jira task to fix one drift finding, with the explanation and evidence in the description. Ask the user to confirm first.
+      description: Creates a Jira task to fix one drift finding, with the explanation and evidence in the description. Writes only when confirmed is true; ask the user to confirm first.
       inputs:
         findingId:
           title: Finding ID
@@ -132,6 +137,11 @@ modules:
           type: string
           required: false
           description: Jira project key to create the task in. Defaults to the project in context.
+        confirmed:
+          title: Confirmed by user
+          type: boolean
+          required: false
+          description: Set to true ONLY after the user explicitly said yes to this exact write in the current conversation. Without true, nothing is written and a confirmation request is returned.
   function:
     - key: resolver
       handler: index.handler
