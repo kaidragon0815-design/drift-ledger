@@ -11,7 +11,7 @@ app:
   runtime:
     name: nodejs24.x
     architecture: arm64
-    memoryMB: 256
+    memoryMB: 512
   compatibility:
     jira:
       required: true

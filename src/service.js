@@ -11,9 +11,12 @@ const { PACKS_BY_KEY } = require('./engine/packs');
 const { createStore, createMemoKvs } = require('./storage');
 const { createTimings } = require('./timing');
 const { createJiraClient, assertProjectKey, assertIssueKey, projectKeyOf } = require('./adapters/jira');
-const confluenceAdapter = require('./adapters/confluence');
-const notionAdapter = require('./adapters/notion');
-const { buildDemoDataset, loadDemoIntoJira, resolveScenarios, normalizePhase } = require('./demo/loader');
+// Lazy requires: the Confluence / Notion adapters and the demo loader (with its fixtures) are only needed
+// by scans, config sources and demo loading. Requiring them on first use keeps module evaluation during a
+// cold start (e.g. the latency-critical issue panel) smaller. Node caches the module after the first call.
+const confluenceAdapter = () => require('./adapters/confluence');
+const notionAdapter = () => require('./adapters/notion');
+const demoLoader = () => require('./demo/loader');
 const { sanitizeMessage } = require('./errors');
 
 const FINDING_ID_RE = /^F-[0-9a-f]{12}$/;
@@ -76,8 +79,8 @@ function createService(deps = {}) {
     createStore(createMemoKvs(() => deps.kvs || require('@forge/kvs').kvs, { track: (p) => timings.track('kvs', p) }));
   let jiraClient = deps.jira || null;
   const jira = () => jiraClient || (jiraClient = createJiraClient());
-  const confluence = deps.confluence || confluenceAdapter;
-  const notion = deps.notion || notionAdapter;
+  const confluence = () => deps.confluence || confluenceAdapter();
+  const notion = () => deps.notion || notionAdapter();
   const clock = deps.clock || (() => new Date().toISOString());
 
   // Per-invocation cache (a service instance is created per resolver / action call).
@@ -123,12 +126,12 @@ function createService(deps = {}) {
     const warnings = [];
     // All sources are fetched in parallel; results and warnings keep the configured order.
     const pageIds = config.confluencePageIds || [];
-    const notionWanted = Boolean(config.notionDatabaseId) && notion.isEnabled();
+    const notionWanted = Boolean(config.notionDatabaseId) && notion().isEnabled();
     const settled = await timings.track(
       'sources',
       Promise.allSettled([
-        ...pageIds.map((pageId) => Promise.resolve().then(() => confluence.fetchRequirementsFromPage(pageId))),
-        ...(notionWanted ? [Promise.resolve().then(() => notion.fetchNotionRequirements(config.notionDatabaseId))] : []),
+        ...pageIds.map((pageId) => Promise.resolve().then(() => confluence().fetchRequirementsFromPage(pageId))),
+        ...(notionWanted ? [Promise.resolve().then(() => notion().fetchNotionRequirements(config.notionDatabaseId))] : []),
       ]),
     );
     pageIds.forEach((pageId, i) => {
@@ -199,17 +202,25 @@ function createService(deps = {}) {
    * ledger chunks, requirement cache, demo). Nothing is returned (and nothing is written) unless the
    * permission check succeeded: the speculative results are discarded and the permission error is thrown.
    * Serial awaited round-trips: max(authorize, workItem, KVS wave(s)) instead of authorize → reads → cache.
+   * If authorize fails, the ledger read is cancelled: KVS gets already in flight may finish (their results
+   * are discarded), but no further ledger chunk reads are started.
    */
   async function getIssueTrace({ issueKey }) {
     const key = assertIssueKey(issueKey);
     const pk = assertProjectKey(projectKeyOf(key));
     const authP = authorize(pk);
     const itemP = timings.track('workItem', Promise.resolve().then(() => jira().getWorkItem(key)));
-    const kvsP = Promise.all([getConfig(pk), store.readLedger(pk), store.getReqCache(pk), store.getDemo(pk)]);
+    const cancel = new AbortController();
+    const kvsP = Promise.all([getConfig(pk), store.readLedger(pk, { signal: cancel.signal }), store.getReqCache(pk), store.getDemo(pk)]);
     // Speculative reads must never surface as unhandled rejections when authorization fails first.
     itemP.catch(() => {});
     kvsP.catch(() => {});
-    await authP; // throws ProjectAccessError → speculative results are dropped
+    try {
+      await authP;
+    } catch (e) {
+      cancel.abort(); // stop starting further ledger chunk reads; the error drops all speculative results
+      throw e;
+    }
     const [item, [config, entries, cache, demo]] = await Promise.all([itemP, kvsP]);
     const { requirements, warnings } = cache ? requirementsFrom(cache, demo) : await loadRequirements(pk, config, { persist: false });
     const result = timings.sync('engine', () => {
@@ -245,6 +256,7 @@ function createService(deps = {}) {
   }
 
   async function loadDemo({ projectKey, scenario = 'all', phase = 1, dryRun = true }, { by } = {}) {
+    const { buildDemoDataset, loadDemoIntoJira, resolveScenarios, normalizePhase } = demoLoader();
     resolveScenarios(scenario);
     const ph = normalizePhase(phase);
     if (dryRun !== false) {

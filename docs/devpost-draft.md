@@ -60,7 +60,7 @@ Business teams rarely fail because nobody wrote the requirement down. They fail 
 7. **Rovo agent:** open Rovo Chat in the project and pick the **Drift Ledger** agent. Try *"Show high severity drift in this project"*, *"Explain finding F-…"*, *"Trace DL-5 to its requirement"*. Then try *"Create a fix task for F-…"*: the agent should describe the write and wait for your explicit "yes".
 8. **MCP (optional):** an MCP-compatible client can call the read-only tools `list-drift`, `explain-drift` and `trace-issue` exposed by `drift-ledger-mcp`.
 
-**Important note on Rovo.** The Rovo agent, the five Rovo actions and the `rovo:mcp` module were validated by offline Forge manifest validation, ESLint and unit tests (input handling, confirmation gate, read-only MCP surface). They have **not** yet been exercised live: Rovo Chat is not available on our free developer site. According to the organizer, judges' test sites include Rovo ([TODO: confirm exact wording on https://codegeist2026.devpost.com/ rules; the page could not be fetched automatically]). Steps 7–8 are therefore untested by us on a live site.
+**Important note on Rovo.** The Rovo agent, the five Rovo actions and the `rovo:mcp` module were validated by offline Forge manifest validation, ESLint and unit tests (input handling, confirmation gate, read-only MCP surface). They have **not** yet been exercised live: Rovo Chat is not available on our free developer site (it is only offered there via a Teamwork Collection Premium trial). Per an organizer forum reply by Janet Fang, judges' test sites have Rovo, the Teamwork Graph API and Forge LLM ([Will judges' test environments have Rovo enabled?](https://codegeist2026.devpost.com/forum_topics/45901-will-judges-test-environments-have-rovo-enabled)). Steps 7–8 can therefore be tested on the judges' sites, but have not been live-tested by us.
 
 ### Live test results so far (owner, 2026-12-06)
 
@@ -68,7 +68,7 @@ Site `https://driftledger417.atlassian.net`, team-managed Scrum project `DL`:
 - ✅ Project page loads; Load demo **preview**; **write mode with `CONFIRM`**.
 - ✅ Demo phase 1 + 2 produced **55 findings**; issues **DL-1 … DL-12** were created.
 - ✅ **Run scan**; **8-column findings table**; **issue panel**; **link requirement confirmation**.
-- ⏳ Not yet live-tested: Rovo agent / actions / MCP (no Rovo Chat on the free site). The issue-context module, the evidence "Show more" toggle and the latency fix were built after this test [TODO: re-test after redeploy].
+- ⏳ Not yet live-tested: Rovo agent / actions / MCP (no Rovo Chat on the free site; see the organizer forum reply linked above). The issue-context module, evidence collapse, and panel skeleton were retested on development version 2.1.0 (2026-12-06, Taipei): sidebar issue context, evidence Show more/less, and skeleton-first render all passed. First issue-panel open still took ~8 s end-to-end (resolver itself 0.3–1.5 s; the rest is Forge UI Kit iframe / function cold start — see README).
 
 ## Built with
 atlassian-forge · jira · confluence · rovo · mcp · ui-kit · javascript · node.js · forge-kvs · notion-api (optional)

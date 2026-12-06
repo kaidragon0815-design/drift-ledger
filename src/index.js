@@ -4,6 +4,8 @@
  */
 'use strict';
 
+// Required first so its module-load timestamp marks the start of bundle evaluation (cold-start metric).
+require('./timing');
 const { handler } = require('./resolvers');
 const actions = require('./actions');
 

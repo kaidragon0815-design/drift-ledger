@@ -7,8 +7,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createService } = require('../src/service');
-const { createStore, createMemoryKvs, createMemoKvs } = require('../src/storage');
-const { createTimings, timingLine, withTiming, setTimingSink } = require('../src/timing');
+const { createStore, createMemoryKvs, createMemoKvs, LedgerReadCancelled } = require('../src/storage');
+const { ProjectAccessError } = require('../src/service');
+const { createTimings, timingLine, withTiming, setTimingSink, takeColdStart, resetColdStart } = require('../src/timing');
 const { buildHandlers } = require('../src/resolvers');
 const { createFakeJira, makeClock } = require('./helpers/fakeJira');
 const { req, item } = require('./helpers/build');
@@ -218,4 +219,93 @@ test('each resolver call logs exactly one timing line, also on failure', async (
   } finally {
     setTimingSink(() => {});
   }
+});
+
+test('timing line: cold/startup only when cold, still whitelisted and one line', () => {
+  const warm = JSON.parse(timingLine('getIssueTrace', { ok: true, totalMs: 5, steps: {}, cold: false, startup: 999 }));
+  assert.ok(!('cold' in warm) && !('startup' in warm), 'warm lines keep the original shape');
+  const cold = timingLine('getIssueTrace', { ok: true, totalMs: 5.2, steps: { kvs: 1 }, cold: true, startup: 812.6 });
+  assert.ok(!cold.includes('\n'));
+  assert.deepEqual(JSON.parse(cold), { tag: 'drift-ledger.timing', fn: 'getIssueTrace', ok: true, totalMs: 5, steps: { kvs: 1 }, cold: true, startup: 813 });
+  for (const bad of [NaN, -3, 'DL-1', undefined]) assert.equal(JSON.parse(timingLine('x', { cold: true, startup: bad })).startup, 0, String(bad));
+  assert.ok(!('cold' in JSON.parse(timingLine('x', { cold: 'yes' }))), 'only a literal true counts');
+});
+
+test('takeColdStart: cold exactly once per container, startup measured from module load', () => {
+  resetColdStart(performance.now() - 250);
+  const first = takeColdStart();
+  assert.equal(first.cold, true);
+  assert.ok(first.startup >= 250 && first.startup < 5000, String(first.startup));
+  assert.deepEqual(takeColdStart(), { cold: false });
+  assert.deepEqual(takeColdStart(), { cold: false });
+});
+
+test('withTiming: only the first invocation logs cold + startup', async () => {
+  const lines = [];
+  setTimingSink((l) => lines.push(l));
+  try {
+    resetColdStart(performance.now() - 100);
+    await withTiming('getIssueTrace', () => ({}), async () => ({ ok: true }));
+    await withTiming('getIssueTrace', () => ({}), async () => ({ ok: true }));
+    await assert.rejects(() => withTiming('listDrift', () => ({}), async () => Promise.reject(new Error('x'))));
+    const [a, b, c] = lines.map((l) => JSON.parse(l));
+    assert.equal(a.cold, true);
+    assert.ok(a.startup >= 100, String(a.startup));
+    for (const w of [b, c]) assert.ok(!('cold' in w) && !('startup' in w));
+    assert.equal(c.ok, false);
+  } finally {
+    setTimingSink(() => {});
+  }
+});
+
+/** KVS that counts every started get per key; chunk 0/1 reads are slow so authorize can fail first. */
+function countingKvs(slowMs) {
+  const kvs = createMemoryKvs();
+  const started = new Map();
+  const get = kvs.get;
+  kvs.get = async (k) => {
+    started.set(k, (started.get(k) || 0) + 1);
+    if (k.startsWith('ledger')) await sleep(slowMs);
+    return get(k);
+  };
+  return { kvs, started };
+}
+
+test('readLedger: a cancelled signal stops further chunk reads (in-flight reads may finish)', async () => {
+  const { kvs, started } = countingKvs(20);
+  await createStore(kvs).appendLedger('DL', ledgerEntries(950)); // 5 chunks + hint
+  started.clear();
+  const ac = new AbortController();
+  const p = createStore(kvs).readLedger('DL', { signal: ac.signal });
+  ac.abort();
+  await assert.rejects(p, LedgerReadCancelled);
+  await sleep(60);
+  assert.deepEqual([...started.keys()].sort(), ['ledger:DL', 'ledger:DL:1', 'ledgermeta:DL'], 'only wave 1 was started');
+  // a plain {cancelled:true} flag works too, and nothing at all is read
+  started.clear();
+  await assert.rejects(createStore(kvs).readLedger('DL', { signal: { cancelled: true } }), LedgerReadCancelled);
+  assert.equal(started.size, 0);
+  // without a signal everything is read
+  assert.equal((await createStore(kvs).readLedger('DL')).length, 950);
+});
+
+test('getIssueTrace: when authorize rejects, later ledger chunk reads are never started', async () => {
+  const { kvs, started } = countingKvs(30);
+  await createStore(kvs).appendLedger('DL', ledgerEntries(950)); // chunks 0..4, hint 5
+  started.clear();
+  const jira = createFakeJira(makeClock());
+  jira.issues.set('DL-1', item({ key: 'DL-1' }));
+  jira.canBrowseProject = async () => (await sleep(5), false); // denied before wave 1 (30 ms) completes
+  const svc = createService({ kvs, jira, confluence: { fetchRequirementsFromPage: async () => [] }, notion: { isEnabled: () => false }, clock: makeClock() });
+  await assert.rejects(() => svc.getIssueTrace({ issueKey: 'DL-1' }), ProjectAccessError);
+  await sleep(100); // let in-flight wave-1 reads finish; a non-cancelled read would now start chunks 2..4
+  for (const n of [2, 3, 4]) assert.equal(started.get(`ledger:DL:${n}`) || 0, 0, `chunk ${n} not read`);
+  assert.equal(started.get('ledger:DL'), 1, 'speculative wave-1 read was started (intended)');
+  // also when authorize throws (not just returns false)
+  started.clear();
+  jira.canBrowseProject = async () => (await sleep(5), Promise.reject(new Error('jira down')));
+  const svc2 = createService({ kvs, jira, clock: makeClock() });
+  await assert.rejects(() => svc2.getIssueTrace({ issueKey: 'DL-1' }), /jira down/);
+  await sleep(100);
+  for (const n of [2, 3, 4]) assert.equal(started.get(`ledger:DL:${n}`) || 0, 0, `chunk ${n} not read`);
 });

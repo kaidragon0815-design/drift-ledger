@@ -230,7 +230,12 @@ The issue panel used to take ~10–15 s to show on the live dev site. Profiling 
 - A per-invocation KVS memo means no key is read twice in one call, and Confluence/Notion sources are fetched in parallel.
 - The frontend renders a skeleton immediately, then makes exactly one `getIssueTrace` call per issue key. In-flight calls are de-duplicated, so React StrictMode double effects do not cause a second call.
 - Each call logs one timing line. Run `forge logs -e development` after opening an issue to see where the time goes. `getIssueTrace` also returns `timings`.
-- Caveat: removing four serial round trips saves roughly 4 × (KVS/Jira latency), which is well under a second. It cannot by itself explain 10–15 s. Function cold start, the UI Kit bundle and iframe load, and a requirement-cache miss (which forces live Confluence fetches) are other likely contributors. The timing line separates backend time (`totalMs`, `steps`) from everything else. Not measured live after this change yet: [TODO: record the timing line from the next live open].
+- **Live timings (development 2.1.0, 2026-12-06 15:36–15:39 Taipei, `forge logs -e development`):**
+  - Opening DL-1 (panel expanded 15:37:03): user saw skeleton ~0.8 s, full content ~8 s. Resolver invocations: 15:36:32 `getIssueTrace` 1477 ms (likely the new issue-context module when the issue first opened: `kvs` 997, `authorize` 1000, `workItem` 1096, `engine` 380); 15:37:08 panel 901 ms (`kvs` 844, `authorize` 843, `workItem` 900, `engine` 1); 15:37:43 another 515 ms.
+  - Opening DL-2 at 15:38:33: skeleton ~2.6 s, full ~4.6 s; resolver 15:38:38 307 ms (`kvs` 242, `workItem` 301, `authorize` 306, `engine` 1).
+  - No Confluence/Notion fetch appeared in the timing lines (demo requirements came from KVS). The engine step was only expensive on the first invocation (380 ms), then 1 ms.
+  - **Conclusion:** our resolver is 0.3–1.5 s and already parallel. The remaining 3–7 s of what the user waits is **outside** the function body: Forge function cold start (not included in `totalMs`) plus the UI Kit iframe/bundle. A short-lived result cache would not cut wall time safely, because we must still `GET` the issue as the current user (issue security); that Jira call is already the long pole and runs in parallel with KVS.
+  - Runtime memory was subsequently raised from 256 MB to 512 MB (Forge default) so the function has more CPU during cold start, and the first invocation now also logs a `startup` step (ms from module load to handler entry) and `cold: true` to make the next log read clearer.
 
 ---
 
@@ -240,7 +245,7 @@ The issue panel used to take ~10–15 s to show on the live dev site. Profiling 
 - **Can't find the issue panel:** open it via **View app actions** next to the issue title → **Drift Ledger**. The compact summary is in the right-hand context area. Per the module reference, only users who can edit the issue see the panel's button.
 - **Issue panel slow:** check the `drift-ledger.timing` lines in `forge logs -e development` (`authorize`, `workItem`, `kvs`, `engine`, `sources` in ms).
 - **Browser console shows a 400 on `/rest/internal/2/log/safe/error`:** this is a Jira-internal error-logging endpoint, not called by our code. We reviewed our UI Kit usage (component props and values against `@forge/react` 12.6 types, list keys, updates after unmount) and found no cause in the app. If it persists, capture the request payload in DevTools to see which component reports it.
-- **Rovo agent missing:** Rovo must be enabled on the site. Our free dev site does not offer Rovo Chat, so the agent has not been exercised live by us yet (see status below).
+- **Rovo agent missing:** Rovo must be enabled on the site. Our free dev site does not offer Rovo Chat, so the agent has not been exercised live by us yet (see status below). Judges' test sites have Rovo, per the organizer forum reply linked in that section.
 
 ---
 
@@ -249,8 +254,8 @@ The issue panel used to take ~10–15 s to show on the live dev site. Profiling 
 Verified live on `https://driftledger417.atlassian.net` (team-managed Scrum project, key `DL`) by the owner:
 - The project page loads; Load demo **preview** works; **write mode with `CONFIRM`** works; demo phase 1 + 2 produced **55 findings** and created issues **DL-1 … DL-12**.
 - **Run scan** works; the **8-column findings table** renders; the **issue panel** works; the **link requirement confirmation** works.
-- **Not yet exercised live:** the Rovo agent, the Rovo actions and `rovo:mcp`. Rovo Chat is not available on our free dev site. These were validated only by offline manifest validation (`scripts/validate-manifest-offline.js`), ESLint and unit tests.
-- Not yet verified live: the new `jira:issueContext` module, the evidence "Show more" toggle and the latency improvements above (deployed after this test).
+- **Retested on development 2.1.0** (2026-12-06 15:37–15:39 Taipei): issue-context sidebar (**Drift Ledger DEV**, HIGH/MEDIUM/LOW counts + versions behind) passed; evidence collapse passed on the project page and the issue panel; skeleton-first render passed; no app JavaScript errors in the console (a 404 then 201 on Jira's own panel-state property is benign). First panel open was still ~8 s end-to-end; see [Performance](#performance-issue-panel).
+- **Not yet exercised live:** the Rovo agent, the Rovo actions and `rovo:mcp`. Rovo Chat is not available on our free dev site (only via a Teamwork Collection Premium trial). These were validated only by offline manifest validation, ESLint and unit tests. Per an organizer forum reply by Janet Fang, judges' test sites have Rovo, the Teamwork Graph API and Forge LLM: https://codegeist2026.devpost.com/forum_topics/45901-will-judges-test-environments-have-rovo-enabled
 
 ---
 

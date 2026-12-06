@@ -41,6 +41,15 @@ function metaKey(projectKey) {
 
 const MAX_CHUNKS = 10000;
 
+/** Rejection of a ledger read cancelled through its signal (e.g. after a failed permission check). */
+class LedgerReadCancelled extends Error {
+  constructor() {
+    super('Ledger read cancelled');
+    this.name = 'LedgerReadCancelled';
+    this.code = 'CANCELLED';
+  }
+}
+
 /**
  * Per-invocation memo over a KVS client: the same key is never read twice in one invocation (concurrent
  * readers share one in-flight promise). Writes go through and refresh the memo. Callers receive clones,
@@ -82,8 +91,15 @@ function createStore(kvsArg) {
    * there are more, the rest are fetched in one parallel wave. The sequential loop below then validates the
    * prefetched chunks with the original stop rules (empty or partial chunk ends the ledger), and keeps
    * reading sequentially if the hint is missing (legacy data) or stale, so a hint can never truncate data.
+   *
+   * `signal` (optional AbortSignal, or any object with `aborted` / `cancelled`): once set, no further chunk
+   * reads are started and the read rejects with a LedgerReadCancelled error. Gets already in flight finish.
    */
-  async function readLedger(projectKey) {
+  async function readLedger(projectKey, { signal } = {}) {
+    const checkCancelled = () => {
+      if (signal && (signal.aborted || signal.cancelled)) throw new LedgerReadCancelled();
+    };
+    checkCancelled();
     const [meta, c0, c1] = await Promise.all([kvs().get(metaKey(projectKey)), kvs().get(chunkKey(projectKey, 0)), kvs().get(chunkKey(projectKey, 1))]);
     const known = new Map([
       [0, c0],
@@ -91,12 +107,14 @@ function createStore(kvsArg) {
     ]);
     const hint = meta && Number.isInteger(meta.chunks) ? Math.min(Math.max(meta.chunks, 0), MAX_CHUNKS) : 0;
     const fullStart = Array.isArray(c0) && c0.length === CHUNK_SIZE && Array.isArray(c1) && c1.length === CHUNK_SIZE;
+    checkCancelled();
     if (hint > 2 && fullStart) {
       const rest = await Promise.all(Array.from({ length: hint - 2 }, (_, i) => kvs().get(chunkKey(projectKey, i + 2))));
       rest.forEach((c, i) => known.set(i + 2, c));
     }
     const entries = [];
     for (let n = 0; n < MAX_CHUNKS; n++) {
+      if (!known.has(n)) checkCancelled();
       const chunk = known.has(n) ? known.get(n) : await kvs().get(chunkKey(projectKey, n));
       if (!Array.isArray(chunk) || chunk.length === 0) break;
       entries.push(...chunk);
@@ -147,4 +165,4 @@ function createStore(kvsArg) {
   };
 }
 
-module.exports = { createStore, createMemoryKvs, createMemoKvs, chunkKey, metaKey };
+module.exports = { createStore, createMemoryKvs, createMemoKvs, chunkKey, metaKey, LedgerReadCancelled };

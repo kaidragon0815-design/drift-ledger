@@ -25,7 +25,7 @@ test('manifest declares the required app settings', () => {
     'id: ari:cloud:ecosystem::app/',
     'name: nodejs24.x',
     'architecture: arm64',
-    'memoryMB: 256',
+    'memoryMB: 512',
     'compatibility:',
   ]) assert.ok(manifest.includes(s), s);
   assert.match(manifest, /jira:\n\s+required: true/);

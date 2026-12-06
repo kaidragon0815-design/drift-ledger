@@ -4,10 +4,34 @@
  *   {"tag":"drift-ledger.timing","fn":"getIssueTrace","ok":true,"totalMs":412,"steps":{"authorize":180,"workItem":210,"kvs":95,"engine":4}}
  * so `forge logs -e development` shows where the time goes.
  * Created 2026-12-06.
+ *
+ * The first invocation in a container also carries `"cold":true,"startup":<ms from module load to handler
+ * entry>`, separating module start-up cost from the resolver's own work.
  */
 'use strict';
 
 const defaultNow = () => (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now());
+
+// Recorded at require-time. src/index.js requires this module first, so this is ≈ when the bundle started
+// evaluating in this container.
+let moduleLoadedAt = defaultNow();
+let invoked = false;
+
+/**
+ * Call once at handler entry. Returns `{ cold: true, startup }` for the first invocation in this
+ * container (startup = ms from module load to now) and `{ cold: false }` afterwards.
+ */
+function takeColdStart(now = defaultNow) {
+  if (invoked) return { cold: false };
+  invoked = true;
+  return { cold: true, startup: Math.max(0, now() - moduleLoadedAt) };
+}
+
+/** Test hook: make the next invocation cold again (optionally with a new module-load time). */
+function resetColdStart(loadedAt = defaultNow()) {
+  invoked = false;
+  moduleLoadedAt = loadedAt;
+}
 
 /**
  * Collects wall-clock spans per step category. A category's value is the span from the first start to
@@ -51,11 +75,19 @@ function createTimings(now = defaultNow) {
   return { track, sync, snapshot, mark };
 }
 
-/** Only whitelisted, non-identifying fields are logged. */
-function timingLine(fn, { ok = true, totalMs = 0, steps = {} } = {}) {
+/**
+ * Only whitelisted, non-identifying fields are logged. `cold` / `startup` are emitted only when
+ * `cold === true` (warm invocations keep the original line shape).
+ */
+function timingLine(fn, { ok = true, totalMs = 0, steps = {}, cold = false, startup = 0 } = {}) {
   const safeSteps = {};
   for (const [k, v] of Object.entries(steps || {})) if (/^[a-zA-Z]{1,20}$/.test(k) && Number.isFinite(v)) safeSteps[k] = Math.round(v);
-  return JSON.stringify({ tag: 'drift-ledger.timing', fn: String(fn).replace(/[^A-Za-z-]/g, '').slice(0, 40), ok: Boolean(ok), totalMs: Math.round(totalMs) || 0, steps: safeSteps });
+  const line = { tag: 'drift-ledger.timing', fn: String(fn).replace(/[^A-Za-z-]/g, '').slice(0, 40), ok: Boolean(ok), totalMs: Math.round(totalMs) || 0, steps: safeSteps };
+  if (cold === true) {
+    line.cold = true;
+    line.startup = Number.isFinite(startup) && startup > 0 ? Math.round(startup) : 0;
+  }
+  return JSON.stringify(line);
 }
 
 /** Logger used by resolvers / actions; replaceable in tests. */
@@ -76,6 +108,7 @@ function logTiming(fn, data) {
  * The service's own step timings are used when it exposes `timings()`.
  */
 async function withTiming(fn, serviceFactory, body, now = defaultNow) {
+  const coldInfo = takeColdStart(); // module-load time was taken with defaultNow, so compare on that clock
   const start = now();
   let svc = null;
   let ok = true;
@@ -89,8 +122,8 @@ async function withTiming(fn, serviceFactory, body, now = defaultNow) {
     throw e;
   } finally {
     const steps = svc && typeof svc.timings === 'function' ? svc.timings().steps : {};
-    logTiming(fn, { ok, totalMs: now() - start, steps });
+    logTiming(fn, { ok, totalMs: now() - start, steps, ...coldInfo });
   }
 }
 
-module.exports = { createTimings, timingLine, logTiming, setTimingSink, withTiming };
+module.exports = { createTimings, timingLine, logTiming, setTimingSink, withTiming, takeColdStart, resetColdStart };

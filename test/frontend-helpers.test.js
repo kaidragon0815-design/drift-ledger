@@ -108,3 +108,43 @@ test('issue panel and issue context: one getIssueTrace call on load, no other re
   assert.deepEqual([...panel.matchAll(/invoke\('([A-Za-z]+)'/g)].map((m) => m[1]), ['linkRequirement'], 'panel only invokes linkRequirement (on user action)');
   assert.match(panel, /useIssueTrace\(issueKey\)/);
 });
+
+test('evidence helpers ignore invalid elements instead of throwing or printing "undefined"', async () => {
+  const { formatEvidenceLines, evidenceView, isEvidenceItem } = await helpers();
+  const mixed = [null, undefined, 'oops', 42, [], {}, { foo: 1 }, ev('price', 100, 120), { expected: 'a', actual: 'b' }];
+  const lines = formatEvidenceLines(mixed);
+  assert.equal(lines.length, 2);
+  assert.ok(lines[0].startsWith('price: 100 -> 120'));
+  assert.equal(lines[1], 'a -> b (unknown time, unknown author)');
+  for (const l of lines) assert.ok(!l.includes('undefined'), l);
+  assert.deepEqual(formatEvidenceLines([null, 'x', {}]), ['No evidence recorded']);
+  assert.deepEqual(formatEvidenceLines('not an array'), ['No evidence recorded']);
+  const v = evidenceView([null, 'x', ev('color', 'red', 'blue')]);
+  assert.equal(v.lines.length, 1);
+  assert.equal(v.hiddenCount, 0);
+  assert.equal(v.canToggle, false);
+  assert.equal(isEvidenceItem({ field: 'f' }), true);
+  assert.equal(formatEvidenceLines([{ field: 7, expected: 1, actual: 2, changedBy: {} }])[0], '1 -> 2 (unknown time, unknown author)', 'non-string field/author ignored');
+});
+
+test('truncateText: max < 2 returns just the ellipsis; short text is untouched', async () => {
+  const { truncateText } = await helpers();
+  assert.equal(truncateText('abcdef', 1), '…');
+  assert.equal(truncateText('abcdef', 0), '…');
+  assert.equal(truncateText('abcdef', -5), '…');
+  assert.equal(truncateText('abcdef', 2), 'a…');
+  assert.equal(truncateText('a', 1), 'a', 'fits, so not truncated');
+  assert.equal(truncateText('', 0), '');
+});
+
+test('truncateText: grapheme-safe for ZWJ family emoji and flags (when Intl.Segmenter exists)', { skip: typeof Intl.Segmenter !== 'function' }, async () => {
+  const { truncateText, textUnits } = await helpers();
+  const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u200D\u{1F466}'; // 👨‍👩‍👧‍👦 = 7 code points, 1 grapheme
+  assert.equal(textUnits(family).length, 1);
+  assert.equal(truncateText(family, 1), family, 'one grapheme fits in max=1');
+  const s = family.repeat(5) + '🇹🇼'.repeat(5);
+  const t = truncateText(s, 4);
+  assert.equal(t, family.repeat(3) + '…');
+  assert.equal(textUnits(t).length, 4);
+  assert.equal(truncateText('🇹🇼🇹🇼🇹🇼', 2), '🇹🇼…', 'flag not split into regional indicators');
+});

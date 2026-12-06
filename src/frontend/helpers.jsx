@@ -79,18 +79,28 @@ export function formatTimestamp(iso) {
  * or `<expected> -> <actual> (<changedAt>, <changedBy>)` when no field name is present.
  */
 export function formatEvidenceItem(ev) {
-  if (!ev || typeof ev !== 'object') return '';
+  if (!isEvidenceItem(ev)) return '';
   const expected = displayValue(ev.expected);
   const actual = displayValue(ev.actual);
   const changedAt = formatTimestamp(ev.changedAt) || 'unknown time';
-  const changedBy = ev.changedBy || 'unknown author';
-  const prefix = ev.field ? `${ev.field}: ` : '';
+  const changedBy = typeof ev.changedBy === 'string' && ev.changedBy ? ev.changedBy : 'unknown author';
+  const prefix = typeof ev.field === 'string' && ev.field ? `${ev.field}: ` : '';
   return `${prefix}${expected} -> ${actual} (${changedAt}, ${changedBy})`;
 }
 
+/**
+ * A renderable evidence element is a plain (non-array) object with at least one of field / expected /
+ * actual present. null, strings, numbers, arrays and empty objects are ignored instead of rendering
+ * "undefined" or throwing.
+ */
+export function isEvidenceItem(ev) {
+  if (!ev || typeof ev !== 'object' || Array.isArray(ev)) return false;
+  return ['field', 'expected', 'actual'].some((k) => ev[k] !== undefined);
+}
+
 export function formatEvidenceLines(evidence) {
-  if (!Array.isArray(evidence) || evidence.length === 0) return ['No evidence recorded'];
-  return evidence.map(formatEvidenceItem).filter(Boolean);
+  const lines = Array.isArray(evidence) ? evidence.filter(isEvidenceItem).map(formatEvidenceItem).filter(Boolean) : [];
+  return lines.length ? lines : ['No evidence recorded'];
 }
 
 export function parseConfluenceIds(raw) {
@@ -112,11 +122,24 @@ export function errorMessage(err, fallback = 'Unexpected error occurred.') {
 export const EVIDENCE_MAX_CHARS = 90;
 export const EVIDENCE_COLLAPSED_LINES = 2;
 
-/** Truncate to at most `max` characters (code points, so CJK/emoji are never split), ending with "…". */
+/**
+ * Split into user-perceived characters: grapheme clusters via Intl.Segmenter when available (so a ZWJ family
+ * emoji or a flag is never split), else code points (CJK / surrogate pairs are never split).
+ */
+export function textUnits(text) {
+  const s = String(text == null ? '' : text);
+  if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+    return Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(s), (x) => x.segment);
+  }
+  return Array.from(s);
+}
+
+/** Truncate to at most `max` characters (graphemes, see textUnits), ending with "…". max < 2 → "…". */
 export function truncateText(text, max = EVIDENCE_MAX_CHARS) {
-  const chars = Array.from(String(text == null ? '' : text));
-  if (chars.length <= max) return chars.join('');
-  return chars.slice(0, Math.max(1, max - 1)).join('').trimEnd() + '…';
+  const units = textUnits(text);
+  if (units.length <= max) return units.join('');
+  if (!(max >= 2)) return '…';
+  return units.slice(0, max - 1).join('').trimEnd() + '…';
 }
 
 /**
@@ -126,7 +149,7 @@ export function truncateText(text, max = EVIDENCE_MAX_CHARS) {
  */
 export function evidenceView(evidence, { expanded = false, max = EVIDENCE_MAX_CHARS, collapsedLines = EVIDENCE_COLLAPSED_LINES } = {}) {
   const all = formatEvidenceLines(evidence);
-  const canToggle = all.length > collapsedLines || all.some((l) => Array.from(l).length > max);
+  const canToggle = all.length > collapsedLines || all.some((l) => textUnits(l).length > max);
   if (expanded) return { lines: all, hiddenCount: 0, canToggle, expanded: true };
   return {
     lines: all.slice(0, collapsedLines).map((l) => truncateText(l, max)),
