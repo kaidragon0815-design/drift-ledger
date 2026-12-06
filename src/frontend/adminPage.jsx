@@ -25,7 +25,7 @@ import ForgeReconciler, {
   xcss,
 } from '@forge/react';
 import { invoke } from '@forge/bridge';
-import { errorMessage, formatTimestamp } from './helpers.jsx';
+import { errorMessage, formatTimestamp, notionTestSummary } from './helpers.jsx';
 
 const pageStyle = xcss({
   padding: 'space.300',
@@ -50,8 +50,8 @@ const subSectionStyle = xcss({
 });
 
 function tokenSourceLabel(source) {
-  if (source === 'secret') return 'Stored secret (Forge KVS)';
-  if (source === 'env') return 'Environment variable (NOTION_TOKEN)';
+  if (source === 'secret') return 'Saved here (encrypted)';
+  if (source === 'env') return 'Set by the app developer (NOTION_TOKEN)';
   return 'Not configured';
 }
 
@@ -141,7 +141,7 @@ function AdminPageApp() {
       setBanner({
         appearance: 'success',
         title: 'Notion token saved',
-        body: 'The Notion internal integration token was saved to encrypted Forge secret storage.',
+        body: 'The Notion token was saved (encrypted). Use Test connection below to check a database.',
       });
       await loadSettings({ silent: true });
     } catch (err) {
@@ -179,7 +179,7 @@ function AdminPageApp() {
       setBanner({
         appearance: 'information',
         title: 'Stored Notion token cleared',
-        body: 'Removed the stored Notion token from Forge secret storage.',
+        body: 'Drift Ledger will skip Notion databases until a new token is saved.',
       });
       await loadSettings({ silent: true });
     } catch (err) {
@@ -223,7 +223,7 @@ function AdminPageApp() {
               <Lozenge appearance="inprogress">Admin</Lozenge>
             </Inline>
             <Text size="small" color="color.text.subtle">
-              Manage global requirement source connections for Drift Ledger across Jira projects.
+              Connect Drift Ledger to Notion so project teams can check Jira work against Notion requirement databases.
             </Text>
           </Stack>
           <Button appearance="subtle" isDisabled={loading} onClick={() => loadSettings()}>
@@ -269,7 +269,7 @@ function AdminPageApp() {
                         Status:
                       </Text>
                       <Lozenge appearance={notion.configured ? 'success' : 'default'}>
-                        {notion.configured ? 'Connected token available' : 'No token stored'}
+                        {notion.configured ? 'Token saved' : 'No token saved'}
                       </Lozenge>
                       <Text size="small" weight="semibold">
                         Source:
@@ -291,9 +291,9 @@ function AdminPageApp() {
 
                 <SectionMessage appearance="information" title="How to connect Notion">
                   <Text>
-                    Create a Notion internal integration in Notion settings, share your requirements database with that
-                    integration (Connect to integration), and paste the integration token below. The token is stored in
-                    Forge encrypted secret storage and is never shown back in the UI.
+                    1. In Notion, create an internal integration and copy its token. 2. Open your requirements database
+                    in Notion and add the integration under … → Connections. 3. Paste the token below and save. The
+                    token is stored encrypted and is never shown again; only its last 4 characters are displayed.
                   </Text>
                 </SectionMessage>
               </Stack>
@@ -322,7 +322,7 @@ function AdminPageApp() {
                       }}
                     />
                     <Text size="small" color="color.text.subtle">
-                      Never prefilled; the field clears immediately after saving. Expected format starts with ntn_ or
+                      For security this field is always empty and clears after saving. Notion tokens start with ntn_ or
                       secret_.
                     </Text>
                   </Stack>
@@ -334,7 +334,7 @@ function AdminPageApp() {
                       </Button>
                       <Button
                         appearance="danger"
-                        isDisabled={savingToken || clearingToken || !notion.configured}
+                        isDisabled={savingToken || clearingToken || notion.source !== 'secret'}
                         onClick={openClearModal}
                       >
                         Clear token
@@ -351,8 +351,8 @@ function AdminPageApp() {
                   <Stack space="space.050">
                     <Heading size="small">Test connection</Heading>
                     <Text size="small" color="color.text.subtle">
-                      Run a read-only query (up to 10 rows) against a shared Notion database to verify credentials and
-                      schema before scanning a project.
+                      Reads up to 10 rows from a Notion database (nothing is changed) to check that the token works and
+                      the database is shared with it. A successful test also suggests this database ID to projects.
                     </Text>
                   </Stack>
 
@@ -391,14 +391,15 @@ function AdminPageApp() {
                         title={testResult.ok ? 'Connection succeeded' : 'Connection failed'}
                       >
                         <Stack space="space.075">
-                          <Text>
-                            Database: {testResult.databaseTitle || '(untitled database)'} | Rows checked:{' '}
-                            {testResult.rowCount ?? 0}
-                          </Text>
-                          {sampleIds.length > 0 ? (
+                          {testResult.ok ? (
+                            <Text>{notionTestSummary(testResult)}</Text>
+                          ) : (
+                            <Text>{testResult.error || 'Notion did not accept the request.'}</Text>
+                          )}
+                          {!testResult.ok ? null : sampleIds.length > 0 ? (
                             <Inline space="space.075" alignBlock="center" shouldWrap>
                               <Text size="small" weight="semibold">
-                                Sample REQ IDs:
+                                Requirement IDs found:
                               </Text>
                               {sampleIds.map((reqId, idx) => (
                                 <Lozenge key={`sample-req-${idx}`} appearance="inprogress">
@@ -408,10 +409,9 @@ function AdminPageApp() {
                             </Inline>
                           ) : (
                             <Text size="small" color="color.text.subtle">
-                              Sample REQ IDs: none detected in checked rows.
+                              No requirement IDs (REQ-…) found in the rows read. Check the database has a REQ-ID column.
                             </Text>
                           )}
-                          {!testResult.ok && testResult.error ? <Text>{testResult.error}</Text> : null}
                         </Stack>
                       </SectionMessage>
 
@@ -452,9 +452,8 @@ function AdminPageApp() {
 
                 <SectionMessage appearance="warning" title="Confirm token removal">
                   <Text>
-                    This removes the Notion token saved in Forge secret storage. Projects relying on Notion databases
-                    will skip Notion during scans until a new token is saved (unless a NOTION_TOKEN environment
-                    variable is set).
+                    This removes the saved Notion token. Drift Ledger scans will skip Notion databases until a new
+                    token is saved.
                   </Text>
                 </SectionMessage>
               </Stack>

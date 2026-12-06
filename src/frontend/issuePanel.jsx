@@ -12,6 +12,7 @@ import ForgeReconciler, {
   Form,
   Heading,
   Inline,
+  Link,
   Lozenge,
   Modal,
   ModalBody,
@@ -28,9 +29,12 @@ import ForgeReconciler, {
 } from '@forge/react';
 import { invoke } from '@forge/bridge';
 import {
+  EVIDENCE_COLUMN_LABEL,
   errorMessage,
   findingStatusAppearance,
+  findingStatusLabel,
   formatTimestamp,
+  notionPageUrl,
   packLabel,
   severityAppearance,
   severityLabel,
@@ -56,7 +60,7 @@ const ISSUE_FINDINGS_HEAD = {
   cells: [
     { key: 'severity', content: 'Severity' },
     { key: 'rule', content: 'Rule' },
-    { key: 'evidence', content: 'Evidence (expected -> actual)' },
+    { key: 'evidence', content: EVIDENCE_COLUMN_LABEL },
     { key: 'status', content: 'Status' },
   ],
 };
@@ -195,7 +199,7 @@ function IssuePanelApp() {
           key: `${f.id}-status`,
           content: (
             <Stack space="space.025">
-              <Lozenge appearance={findingStatusAppearance(statusVal)}>{statusVal}</Lozenge>
+              <Lozenge appearance={findingStatusAppearance(statusVal)}>{findingStatusLabel(statusVal)}</Lozenge>
               {f.note ? <Text size="small">Note: {f.note}</Text> : null}
             </Stack>
           ),
@@ -254,8 +258,16 @@ function IssuePanelApp() {
                       <Lozenge appearance="default">{packLabel(requirement.pack)}</Lozenge>
                     </Inline>
                     <Text size="small">
-                      Current version: v{requirement.version} | Snapshot version:{' '}
-                      {snapshotVersion !== null ? `v${snapshotVersion}` : 'none'} | Source: {requirement.source}
+                      Built against: {snapshotVersion !== null ? `v${snapshotVersion}` : 'not recorded'} | Now required: v
+                      {requirement.version} | Source: {requirement.source}
+                      {notionPageUrl(requirement.url) ? (
+                        <>
+                          {' · '}
+                          <Link href={notionPageUrl(requirement.url)} openNewTab>
+                            Open in Notion
+                          </Link>
+                        </>
+                      ) : null}
                     </Text>
                     {requirement.updatedAt || requirement.updatedBy ? (
                       <Text size="small">

@@ -77,18 +77,23 @@ export function formatTimestamp(iso) {
 }
 
 /**
- * Format one evidence item as:
- *   `<field>: <expected> -> <actual> (<changedAt>, <changedBy>)`
- * or `<expected> -> <actual> (<changedAt>, <changedBy>)` when no field name is present.
+ * Evidence orientation (backend contract, see docs/UPGRADE-NOTES.md deviation 1):
+ *   `expected` = what the requirement says NOW, `actual` = what the work item was built against.
+ * The UI therefore reads old → new as `actual → expected`, labelled "Built against → Now required":
+ *   `<field>: built against <actual> → now required <expected> (changed <changedAt> by <changedBy>)`
+ * The field prefix is omitted when absent; unknown time / author are simply left out.
  */
+export const EVIDENCE_COLUMN_LABEL = 'Evidence (built against → now required)';
+
 export function formatEvidenceItem(ev) {
   if (!isEvidenceItem(ev)) return '';
-  const expected = displayValue(ev.expected);
-  const actual = displayValue(ev.actual);
-  const changedAt = formatTimestamp(ev.changedAt) || 'unknown time';
-  const changedBy = typeof ev.changedBy === 'string' && ev.changedBy ? ev.changedBy : 'unknown author';
+  const nowRequired = displayValue(ev.expected);
+  const builtAgainst = displayValue(ev.actual);
+  const changedAt = formatTimestamp(ev.changedAt);
+  const changedBy = typeof ev.changedBy === 'string' && ev.changedBy ? ev.changedBy : null;
+  const when = changedAt && changedBy ? ` (changed ${changedAt} by ${changedBy})` : changedAt ? ` (changed ${changedAt})` : changedBy ? ` (changed by ${changedBy})` : '';
   const prefix = typeof ev.field === 'string' && ev.field ? `${ev.field}: ` : '';
-  return `${prefix}${expected} -> ${actual} (${changedAt}, ${changedBy})`;
+  return `${prefix}built against ${builtAgainst} → now required ${nowRequired}${when}`;
 }
 
 /**
@@ -146,17 +151,22 @@ export function truncateText(text, max = EVIDENCE_MAX_CHARS) {
 }
 
 /**
- * Extract a safe external link from an evidence item when `url` is an http(s) URL.
- * Notion evidence items (source === 'notion' or notion.so/notion.site URL) label the link "Open in Notion".
+ * Only Notion page URLs produced by the backend (`https://www.notion.so/<page id>`) become clickable links.
+ * Anything else (other hosts, http:, notion.site, javascript:, query strings, whitespace) is not linked.
  */
+const NOTION_PAGE_URL_RE = /^https:\/\/www\.notion\.so\/[A-Za-z0-9-]{1,200}$/;
+
+/** The trimmed URL when it is a backend-style Notion page URL, else null. */
+export function notionPageUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const url = raw.trim();
+  return NOTION_PAGE_URL_RE.test(url) ? url : null;
+}
+
 export function evidenceLink(ev) {
-  if (!isEvidenceItem(ev) || typeof ev.url !== 'string') return null;
-  const url = ev.url.trim();
-  if (!/^https?:\/\/\S+$/i.test(url)) return null;
-  const isNotion = ev.source === 'notion' || /^https?:\/\/([^/]*\.)?notion\.(so|site)(\/|$)/i.test(url);
-  if (isNotion) return { url, label: 'Open in Notion' };
-  if (ev.source === 'confluence') return { url, label: 'Open in Confluence' };
-  return { url, label: 'Open source' };
+  if (!isEvidenceItem(ev)) return null;
+  const url = notionPageUrl(ev.url);
+  return url ? { url, label: 'Open in Notion' } : null;
 }
 
 /**
@@ -299,4 +309,52 @@ export function trendText(trend) {
   const delta = Math.trunc(deltaNum);
   const deltaStr = delta > 0 ? `+${delta}` : String(delta);
   return `${base} (score ${deltaStr})`;
+}
+
+/** Business-readable finding status. */
+export function findingStatusLabel(status) {
+  if (status === 'acknowledged') return 'Acknowledged';
+  if (status === 'resolved') return 'Resolved';
+  return 'Open';
+}
+
+function keyList(keys) {
+  return Array.isArray(keys) ? keys.filter((k) => typeof k === 'string' && k) : [];
+}
+
+/**
+ * Banner for a resetDemo response `{ok, deleted, kept, missing, reasons, kvsCleared, error?}`.
+ * ok:false is a PARTIAL reset (the backend already deleted what it could and cleared the stored data),
+ * so the caller must still close the dialog and reload; the failed issues stay recorded for a retry.
+ */
+export function resetResultView(res, projectKey) {
+  const r = res && typeof res === 'object' ? res : {};
+  const deleted = keyList(r.deleted);
+  const kept = keyList(r.kept);
+  const missing = keyList(r.missing);
+  const reasons = r.reasons && typeof r.reasons === 'object' ? r.reasons : {};
+  const parts = [];
+  parts.push(deleted.length ? `Deleted ${deleted.length} demo work item(s): ${deleted.join(', ')}.` : 'No demo work items needed deleting.');
+  if (missing.length) parts.push(`Already gone: ${missing.join(', ')}.`);
+  if (kept.length) {
+    parts.push(`Kept: ${kept.map((k) => (typeof reasons[k] === 'string' && reasons[k] ? `${k} (${reasons[k]})` : k)).join(', ')}.`);
+  }
+  parts.push('Drift Ledger history for this project was cleared; project settings were kept.');
+  if (r.ok === false) {
+    return {
+      appearance: 'warning',
+      title: `Demo partly reset in ${projectKey}`,
+      body: `${parts.join(' ')} ${typeof r.error === 'string' && r.error ? r.error : 'Some work items could not be deleted.'} You can run Reset demo again.`,
+    };
+  }
+  return { appearance: 'success', title: `Demo reset in ${projectKey}`, body: parts.join(' ') };
+}
+
+/** One-line summary of a testNotionConnection response `{ok, databaseTitle, rowCount, hasMore, ...}`. */
+export function notionTestSummary(res) {
+  const r = res && typeof res === 'object' ? res : {};
+  const n = Number.isFinite(Number(r.rowCount)) ? Math.max(0, Math.trunc(Number(r.rowCount))) : 0;
+  const title = typeof r.databaseTitle === 'string' && r.databaseTitle ? r.databaseTitle : '(untitled database)';
+  const rows = r.hasMore ? `read a sample of ${n} row(s); the database has more` : `read ${n} row(s)`;
+  return `Database "${title}": ${rows}.`;
 }

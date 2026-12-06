@@ -114,8 +114,8 @@ test('evidence helpers ignore invalid elements instead of throwing or printing "
   const mixed = [null, undefined, 'oops', 42, [], {}, { foo: 1 }, ev('price', 100, 120), { expected: 'a', actual: 'b' }];
   const lines = formatEvidenceLines(mixed);
   assert.equal(lines.length, 2);
-  assert.ok(lines[0].startsWith('price: 100 -> 120'));
-  assert.equal(lines[1], 'a -> b (unknown time, unknown author)');
+  assert.equal(lines[0], 'price: built against 120 → now required 100 (changed 2026-12-01 10:00 UTC by pm)');
+  assert.equal(lines[1], 'built against b → now required a');
   for (const l of lines) assert.ok(!l.includes('undefined'), l);
   assert.deepEqual(formatEvidenceLines([null, 'x', {}]), ['No evidence recorded']);
   assert.deepEqual(formatEvidenceLines('not an array'), ['No evidence recorded']);
@@ -124,7 +124,7 @@ test('evidence helpers ignore invalid elements instead of throwing or printing "
   assert.equal(v.hiddenCount, 0);
   assert.equal(v.canToggle, false);
   assert.equal(isEvidenceItem({ field: 'f' }), true);
-  assert.equal(formatEvidenceLines([{ field: 7, expected: 1, actual: 2, changedBy: {} }])[0], '1 -> 2 (unknown time, unknown author)', 'non-string field/author ignored');
+  assert.equal(formatEvidenceLines([{ field: 7, expected: 1, actual: 2, changedBy: {} }])[0], 'built against 2 → now required 1', 'non-string field/author ignored');
 });
 
 test('truncateText: max < 2 returns just the ellipsis; short text is untouched', async () => {
@@ -250,7 +250,7 @@ test('trendText: formats new/resolved counts, timestamp, and optional score delt
   );
 });
 
-test('evidenceLink and evidenceView: preserve safe Notion URLs and reject non-http(s) schemes', async () => {
+test('evidenceLink and evidenceView: link only https://www.notion.so/ page URLs', async () => {
   const { evidenceLink, evidenceView } = await helpers();
 
   const notionEv = {
@@ -267,14 +267,20 @@ test('evidenceLink and evidenceView: preserve safe Notion URLs and reject non-ht
     label: 'Open in Notion',
   });
 
-  // Notion domain without explicit source still labels as Open in Notion
-  assert.deepEqual(
-    evidenceLink({ field: 'status', expected: 'a', actual: 'b', url: 'https://notion.so/page123' }),
-    { url: 'https://notion.so/page123', label: 'Open in Notion' },
-  );
-
-  // Rejects javascript: or malformed URLs
-  assert.equal(evidenceLink({ field: 'x', expected: 1, actual: 2, source: 'notion', url: 'javascript:alert(1)' }), null);
+  // Only https://www.notion.so/<page id> is linked (the only URL shape the backend produces).
+  for (const url of [
+    'https://notion.so/page123',
+    'http://www.notion.so/abc',
+    'https://evil.notion.site/abc',
+    'https://www.notion.so.evil.com/abc',
+    'https://www.notion.so/abc?x=1',
+    'https://www.notion.so/abc def',
+    'https://example.com/abc',
+    'javascript:alert(1)',
+  ]) {
+    assert.equal(evidenceLink({ field: 'x', expected: 1, actual: 2, source: 'notion', url }), null, url);
+  }
+  assert.equal(evidenceLink({ field: 'x', expected: 1, actual: 2, source: 'confluence', url: 'https://x.atlassian.net/wiki/1' }), null);
   assert.equal(evidenceLink({ field: 'x', expected: 1, actual: 2 }), null);
 
   const view = evidenceView([notionEv, ev('discountPct', '10%', '15%')]);
@@ -283,4 +289,118 @@ test('evidenceLink and evidenceView: preserve safe Notion URLs and reject non-ht
   assert.equal(view.items[0].linkLabel, 'Open in Notion');
   assert.equal(view.items[1].url, null);
   assert.equal(view.items[1].linkLabel, null);
+});
+
+test('evidence orientation: expected = now required, actual = built against (old → new reading)', async () => {
+  const { formatEvidenceItem, EVIDENCE_COLUMN_LABEL } = await helpers();
+  assert.equal(EVIDENCE_COLUMN_LABEL, 'Evidence (built against → now required)');
+  const line = formatEvidenceItem({ field: 'offerPrice', expected: 899, actual: 999, changedAt: '2026-12-06T09:00:00.000Z', changedBy: 'alice' });
+  assert.equal(line, 'offerPrice: built against 999 → now required 899 (changed 2026-12-06 09:00 UTC by alice)');
+  assert.equal(formatEvidenceItem({ field: 'f', expected: 'new', actual: 'old', changedBy: 'bob' }), 'f: built against old → now required new (changed by bob)');
+});
+
+test('notionPageUrl: trims and accepts only backend Notion page URLs', async () => {
+  const { notionPageUrl } = await helpers();
+  assert.equal(notionPageUrl(' https://www.notion.so/abcdef0123456789abcdef0123456789 '), 'https://www.notion.so/abcdef0123456789abcdef0123456789');
+  assert.equal(notionPageUrl('https://www.notion.so/'), null);
+  assert.equal(notionPageUrl(null), null);
+  assert.equal(notionPageUrl('https://notion.so/x'), null);
+});
+
+test('findingStatusLabel: business-readable status text', async () => {
+  const { findingStatusLabel } = await helpers();
+  assert.equal(findingStatusLabel('open'), 'Open');
+  assert.equal(findingStatusLabel(undefined), 'Open');
+  assert.equal(findingStatusLabel('acknowledged'), 'Acknowledged');
+  assert.equal(findingStatusLabel('resolved'), 'Resolved');
+});
+
+test('resetResultView: full success, partial reset (ok:false with missing/reasons/error) and junk input', async () => {
+  const { resetResultView } = await helpers();
+  const ok = resetResultView({ ok: true, deleted: ['DL-1', 'DL-2'], kept: [], missing: ['DL-3'], reasons: {}, kvsCleared: 5 }, 'DL');
+  assert.equal(ok.appearance, 'success');
+  assert.match(ok.title, /DL/);
+  assert.match(ok.body, /Deleted 2 demo work item\(s\): DL-1, DL-2\./);
+  assert.match(ok.body, /Already gone: DL-3\./);
+  assert.match(ok.body, /settings were kept/);
+
+  const partial = resetResultView(
+    {
+      ok: false,
+      deleted: ['DL-1'],
+      kept: ['DL-4', 'DL-5'],
+      missing: [],
+      reasons: { 'DL-4': 'no permission to delete issues', 'DL-5': 'label drift-ledger-demo was removed' },
+      error: 'Could not delete DL-4 (no permission to delete issues); they stay recorded so Reset demo can be retried.',
+    },
+    'DL',
+  );
+  assert.equal(partial.appearance, 'warning');
+  assert.match(partial.title, /partly reset/);
+  assert.match(partial.body, /DL-4 \(no permission to delete issues\)/);
+  assert.match(partial.body, /DL-5 \(label drift-ledger-demo was removed\)/);
+  assert.match(partial.body, /Could not delete DL-4/);
+  assert.match(partial.body, /run Reset demo again/);
+
+  for (const junk of [null, undefined, 'x', { deleted: 'nope', kept: [null, 3] }]) {
+    const v = resetResultView(junk, 'DL');
+    assert.equal(v.appearance, 'success');
+    assert.ok(!/undefined|null/.test(v.body), v.body);
+  }
+  const noErr = resetResultView({ ok: false, deleted: [], kept: ['DL-9'], reasons: {} }, 'DL');
+  assert.match(noErr.body, /Kept: DL-9\./);
+  assert.match(noErr.body, /Some work items could not be deleted/);
+});
+
+test('notionTestSummary: shows hasMore and tolerates missing fields', async () => {
+  const { notionTestSummary } = await helpers();
+  assert.equal(notionTestSummary({ ok: true, databaseTitle: 'Requirements', rowCount: 10, hasMore: true }), 'Database "Requirements": read a sample of 10 row(s); the database has more.');
+  assert.equal(notionTestSummary({ ok: true, databaseTitle: 'R', rowCount: 3, hasMore: false }), 'Database "R": read 3 row(s).');
+  assert.equal(notionTestSummary({}), 'Database "(untitled database)": read 0 row(s).');
+});
+
+test('frontend wiring: every invoke() name exists in the resolver, with the expected payload keys', () => {
+  const { buildHandlers } = require('../src/resolvers/index.js');
+  const names = new Set(Object.keys(buildHandlers(() => ({}))));
+  const dir = path.join(__dirname, '..', 'src', 'frontend');
+  const used = new Set();
+  for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.jsx'))) {
+    for (const m of fs.readFileSync(path.join(dir, f), 'utf8').matchAll(/invoke\('([A-Za-z]+)'/g)) used.add(m[1]);
+  }
+  for (const n of used) assert.ok(names.has(n), `resolver ${n} is defined`);
+  for (const n of ['getOverview', 'runScan', 'loadDemo', 'resetDemo', 'acknowledgeFinding', 'createFixTask', 'saveConfig', 'getAdminSettings', 'saveNotionToken', 'clearNotionToken', 'testNotionConnection', 'getIssueTrace', 'linkRequirement']) {
+    assert.ok(used.has(n), `frontend calls ${n}`);
+  }
+  const page = fs.readFileSync(path.join(dir, 'projectPage.jsx'), 'utf8');
+  assert.match(page, /invoke\('resetDemo', \{\s*projectKey,\s*confirm: RESET_DEMO_CONFIRM_PHRASE,?\s*\}\)/);
+  assert.match(page, /isDisabled=\{resetSubmitting \|\| resetConfirmBlocked\}/, 'Reset button disabled until RESET is typed');
+  assert.match(page, /resetResultView\(res, projectKey\)/, 'ok:false partial reset is reported, not swallowed');
+  assert.match(page, /res\?\.noop/, 'loadDemo noop is reported');
+  const admin = fs.readFileSync(path.join(dir, 'adminPage.jsx'), 'utf8');
+  assert.match(admin, /invoke\('saveNotionToken', \{ token: trimmed \}\)/);
+  assert.match(admin, /invoke\('testNotionConnection', \{ databaseId: dbId \}\)/);
+  assert.match(admin, /notionTestSummary\(testResult\)/, 'hasMore is shown');
+});
+
+test('admin page: the password Textfield is never prefilled from the server and is cleared after save', () => {
+  const admin = fs.readFileSync(path.join(__dirname, '..', 'src', 'frontend', 'adminPage.jsx'), 'utf8');
+  const field = admin.match(/<Textfield\s+name="notionToken"[\s\S]*?\/>/);
+  assert.ok(field, 'token field exists');
+  assert.match(field[0], /type="password"/);
+  assert.match(field[0], /value=\{tokenInput\}/);
+  assert.ok(!/defaultValue/.test(field[0]));
+  assert.match(admin, /useState\(''\);\n\s*const \[savingToken/, 'tokenInput starts empty');
+  const setters = [...admin.matchAll(/setTokenInput\(([^)]*)\)/g)].map((m) => m[1]);
+  assert.deepEqual([...new Set(setters)].sort(), ["''", 'e.target.value'].sort(), 'only cleared or set from user typing');
+});
+
+test('UI copy: product name is always "Drift Ledger" and engineer-only jargon is gone', () => {
+  const dir = path.join(__dirname, '..', 'src', 'frontend');
+  for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.jsx'))) {
+    const src = fs.readFileSync(path.join(dir, f), 'utf8');
+    assert.ok(!/Drift ?ledger|DriftLedger|drift Ledger/.test(src.replace(/Drift Ledger|drift-ledger/g, '')), `${f}: product name spelled "Drift Ledger"`);
+    for (const bad of ['expected -> actual', 'deterministic rule engine', 'append-only ledger', 'Forge KVS']) {
+      assert.ok(!src.includes(bad), `${f}: no "${bad}" in UI copy`);
+    }
+  }
 });

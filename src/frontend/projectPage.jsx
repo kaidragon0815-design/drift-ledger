@@ -36,6 +36,7 @@ import { invoke } from '@forge/bridge';
 import {
   DEMO_PHASE_OPTIONS,
   DEMO_SCENARIO_OPTIONS,
+  EVIDENCE_COLUMN_LABEL,
   JIRA_WRITE_CONFIRM_PHRASE,
   PACK_OPTIONS,
   RESET_DEMO_CONFIRM_PHRASE,
@@ -43,9 +44,11 @@ import {
   errorMessage,
   evidenceView,
   findingStatusAppearance,
+  findingStatusLabel,
   formatTimestamp,
   packLabel,
   parseConfluenceIds,
+  resetResultView,
   scoreView,
   severityAppearance,
   severityLabel,
@@ -100,11 +103,11 @@ const checklistBoxStyle = xcss({
 const FINDINGS_HEAD = {
   cells: [
     { key: 'severity', content: 'Severity', isSortable: true },
-    { key: 'rule', content: 'Rule', isSortable: true },
-    { key: 'pack', content: 'Pack', isSortable: true },
+    { key: 'rule', content: 'What drifted', isSortable: true },
+    { key: 'pack', content: 'Check', isSortable: true },
     { key: 'requirement', content: 'Requirement', isSortable: true },
     { key: 'workItem', content: 'Work item', isSortable: true },
-    { key: 'evidence', content: 'Evidence (expected -> actual)' },
+    { key: 'evidence', content: EVIDENCE_COLUMN_LABEL },
     { key: 'status', content: 'Status', isSortable: true },
     { key: 'actions', content: 'Actions' },
   ],
@@ -210,7 +213,7 @@ function ProjectPageApp() {
       setBanner({
         appearance: 'success',
         title: 'Scan completed',
-        body: `Found ${res?.summary?.total ?? 0} active drift finding(s) in project ${projectKey}.`,
+        body: `Drift Ledger found ${res?.summary?.total ?? 0} open or acknowledged drift finding(s) in ${projectKey}.`,
       });
     } catch (err) {
       setError(errorMessage(err, 'Failed to run drift scan.'));
@@ -279,11 +282,19 @@ function ProjectPageApp() {
         const skippedCount = Array.isArray(res?.skipped) ? res.skipped.length : 0;
         const createdList = createdCount > 0 ? ` Created: ${res.created.join(', ')}.` : '';
         const skippedList = skippedCount > 0 ? ` Reused existing: ${res.skipped.join(', ')}.` : '';
-        setBanner({
-          appearance: 'success',
-          title: `Demo loaded into ${projectKey} (phase ${phaseNum})`,
-          body: `Scenario "${scenarioKey}" applied.${createdList}${skippedList}`,
-        });
+        setBanner(
+          res?.noop
+            ? {
+                appearance: 'information',
+                title: `Demo already loaded in ${projectKey} (phase ${phaseNum})`,
+                body: 'Nothing changed: this demo step was already applied, so no work items were created and no new scan was recorded.',
+              }
+            : {
+                appearance: 'success',
+                title: `Demo loaded into ${projectKey} (phase ${phaseNum})`,
+                body: `Scenario "${scenarioKey}" applied and scanned.${createdList}${skippedList}`,
+              },
+        );
         await loadOverview({ silent: true });
       }
       setDemoModalOpen(false);
@@ -348,7 +359,7 @@ function ProjectPageApp() {
   const handleResetDemo = async () => {
     if (!projectKey || resetSubmitting) return;
     if (resetConfirmText.trim() !== RESET_DEMO_CONFIRM_PHRASE) {
-      setResetError(`Type ${RESET_DEMO_CONFIRM_PHRASE} to confirm resetting demo data.`);
+      setResetError(`Type ${RESET_DEMO_CONFIRM_PHRASE} (in capital letters) to confirm.`);
       return;
     }
     setResetSubmitting(true);
@@ -359,25 +370,13 @@ function ProjectPageApp() {
         projectKey,
         confirm: RESET_DEMO_CONFIRM_PHRASE,
       });
-      if (res && res.ok === false) {
-        setResetError(res.error || 'Could not reset demo data.');
-        return;
-      }
-      const deletedKeys = Array.isArray(res?.deleted) ? res.deleted : [];
-      const keptKeys = Array.isArray(res?.kept) ? res.kept : [];
-      const deletedMsg =
-        deletedKeys.length > 0
-          ? `Deleted demo issues: ${deletedKeys.join(', ')}.`
-          : 'No demo Jira issues needed deletion; demo state and ledger cache were cleared.';
-      const keptMsg = keptKeys.length > 0 ? ` Kept (label removed): ${keptKeys.join(', ')}.` : '';
+      // ok:false means a partial reset: the backend already deleted what it could and cleared the stored
+      // Drift Ledger data, so close the dialog, show what happened and reload either way.
       setResetModalOpen(false);
       setResetConfirmText('');
       setPreviewData(null);
-      setBanner({
-        appearance: 'success',
-        title: `Demo reset for ${projectKey}`,
-        body: `${deletedMsg}${keptMsg}`,
-      });
+      setExpandedEvidence({});
+      setBanner(resetResultView(res, projectKey));
       await loadOverview({ silent: true });
     } catch (err) {
       setResetError(errorMessage(err, 'Failed to reset demo data.'));
@@ -419,7 +418,7 @@ function ProjectPageApp() {
       setBanner({
         appearance: 'success',
         title: 'Finding acknowledged',
-        body: `Recorded acknowledgement for ${ackId} in the append-only ledger.`,
+        body: `Recorded acknowledgement for ${ackId} in the Drift Ledger history.`,
       });
       await loadOverview({ silent: true });
     } catch (err) {
@@ -458,7 +457,7 @@ function ProjectPageApp() {
       setBanner({
         appearance: 'success',
         title: `Fix task ${createdKey} created`,
-        body: `Created Jira task ${createdKey} for finding ${targetId} and recorded it in the ledger.`,
+        body: `Created Jira task ${createdKey} for finding ${targetId} and recorded it in Drift Ledger.`,
       });
       await loadOverview({ silent: true });
     } catch (err) {
@@ -543,7 +542,8 @@ function ProjectPageApp() {
     notionConfigured: Boolean(overview?.onboarding?.notionConfigured),
   };
 
-  const isEmptyState = !loading && !isPreviewMode && activeFindings.length === 0 && !onboarding.hasScan;
+  // The onboarding hero is only shown for a successfully loaded, never-scanned project (not after a load error).
+  const isEmptyState = !loading && Boolean(overview) && !isPreviewMode && activeFindings.length === 0 && !onboarding.hasScan;
 
   const rawScore = isPreviewMode
     ? previewData.score || computeFallbackScore(activeFindings)
@@ -571,14 +571,16 @@ function ProjectPageApp() {
           key: `${finding.ruleId || ''}-${finding.id}`,
           content: (
             <Stack space="space.025">
-              <Text weight="semibold">{finding.ruleId}</Text>
-              <Text size="small">{finding.title}</Text>
+              <Text>{finding.title || finding.ruleId}</Text>
+              <Text size="small" color="color.text.subtle">
+                {finding.ruleId}
+              </Text>
             </Stack>
           ),
         },
         {
           key: `${finding.pack || 'core'}-${finding.id}`,
-          content: <Lozenge appearance="default">{finding.pack || 'core'}</Lozenge>,
+          content: <Text size="small">{packLabel(finding.pack)}</Text>,
         },
         {
           key: `${finding.requirementId || ''}-${finding.id}`,
@@ -603,7 +605,7 @@ function ProjectPageApp() {
           key: `${statusValue}-${finding.id}`,
           content: (
             <Stack space="space.025">
-              <Lozenge appearance={findingStatusAppearance(statusValue)}>{statusValue}</Lozenge>
+              <Lozenge appearance={findingStatusAppearance(statusValue)}>{findingStatusLabel(statusValue)}</Lozenge>
               {finding.note ? <Text size="small">Note: {finding.note}</Text> : null}
             </Stack>
           ),
@@ -651,7 +653,7 @@ function ProjectPageApp() {
             <Text size="small" color="color.text.subtle">
               {overview?.lastScanAt
                 ? `Last scan: ${formatTimestamp(overview.lastScanAt)}`
-                : 'No scan recorded yet. Configure requirement sources or load a demo scenario.'}
+                : 'No scan yet. Connect a requirement source or try the demo to see Drift Ledger in action.'}
             </Text>
           </Stack>
           <ButtonGroup>
@@ -711,11 +713,11 @@ function ProjectPageApp() {
           <SectionMessage appearance="information" title="Viewing in-memory demo preview">
             <Stack space="space.100">
               <Text>
-                No Jira issues or ledger entries were written. Actions on individual rows are disabled in preview mode.
+                Nothing was written to Jira or Drift Ledger. Acknowledge and Create fix task are turned off in the preview.
               </Text>
               <Box>
                 <Button appearance="default" onClick={() => setPreviewData(null)}>
-                  Return to live ledger
+                  Back to this project's findings
                 </Button>
               </Box>
             </Stack>
@@ -739,8 +741,9 @@ function ProjectPageApp() {
                   <Stack space="space.100">
                     <Heading size="xlarge">See where work drifted from the brief</Heading>
                     <Text>
-                      Drift Ledger compares Jira work items against your Confluence pages and Notion requirement
-                      databases, surfacing evidence-backed drift before launch.
+                      Briefs, specs and approved terms change after work starts. Drift Ledger compares each Jira work
+                      item with the requirement it was built against (in Confluence or Notion) and shows what changed,
+                      who changed it and when, before it reaches launch.
                     </Text>
                     <Inline space="space.150" alignBlock="center" shouldWrap>
                       <Button
@@ -793,8 +796,8 @@ function ProjectPageApp() {
                             ) : null}
                           </Inline>
                           <Text size="small" color="color.text.subtle">
-                            Enter Confluence page IDs or a Notion database ID in Settings below. To connect Notion,
-                            Jira admins configure the token in{' '}
+                            Add Confluence page IDs or a Notion database ID under Settings below. To use Notion, a Jira
+                            admin first saves the Notion connection in{' '}
                             <Link href="/jira/settings/apps" openNewTab>
                               Jira settings &gt; Apps &gt; Drift Ledger settings
                             </Link>
@@ -818,7 +821,7 @@ function ProjectPageApp() {
                             </Lozenge>
                           </Inline>
                           <Text size="small" color="color.text.subtle">
-                            Click Run scan above to evaluate Jira work items against your requirement sources and record
+                            Click Run scan above. Drift Ledger checks every work item against its requirement and records
                             your first Drift Score.
                           </Text>
                         </Stack>
@@ -837,10 +840,10 @@ function ProjectPageApp() {
                         <Stack space="space.050">
                           <Inline space="space.100" alignBlock="center" shouldWrap>
                             <Text size="small" weight="semibold">
-                              Drift Score
+                              Drift Score (100 = no open drift)
                             </Text>
                             <Tooltip content={scoreInfo.formula}>
-                              <Lozenge appearance="default">Formula</Lozenge>
+                              <Lozenge appearance="default">How it is scored</Lozenge>
                             </Tooltip>
                           </Inline>
                           <Inline space="space.150" alignBlock="center" shouldWrap>
@@ -930,11 +933,11 @@ function ProjectPageApp() {
                     <Box xcss={cardStyle}>
                       <Inline space="space.150" alignBlock="center" shouldWrap>
                         <Text size="small" weight="semibold">
-                          By rule pack:
+                          By check:
                         </Text>
                         {packEntries.map(([packKey, count]) => (
                           <Inline key={`pack-stat-${packKey}`} space="space.075" alignBlock="center">
-                            <Lozenge appearance="default">{packKey}</Lozenge>
+                            <Text size="small">{packLabel(packKey)}</Text>
                             <Badge appearance="default" max={false}>
                               {count}
                             </Badge>
@@ -951,13 +954,13 @@ function ProjectPageApp() {
                     <Inline spread="space-between" alignBlock="center" shouldWrap>
                       <Heading size="medium">
                         {isPreviewMode
-                          ? `Preview findings (${previewData.scenario}, phase ${previewData.phase})`
-                          : 'Active drift findings'}
+                          ? `Demo preview findings (${previewData.scenario === 'all' ? 'all scenarios' : previewData.scenario}, phase ${previewData.phase})`
+                          : 'Drift findings'}
                       </Heading>
                       {scanning ? (
                         <Inline space="space.100" alignBlock="center">
                           <Spinner size="small" />
-                          <Text size="small">Running deterministic rule engine...</Text>
+                          <Text size="small">Checking work items against requirements...</Text>
                         </Inline>
                       ) : null}
                     </Inline>
@@ -970,10 +973,10 @@ function ProjectPageApp() {
                       emptyView={
                         <Box padding="space.300">
                           <Stack space="space.100" alignInline="center">
-                            <Text weight="semibold">No active drift findings</Text>
+                            <Text weight="semibold">No drift found</Text>
                             <Text size="small">
-                              All scanned work items match their linked requirements. Run scan again after updating
-                              sources or click Load demo to try built-in scenarios.
+                              Every scanned work item matches the current version of its requirement. Run scan again
+                              after a brief or spec changes.
                             </Text>
                           </Stack>
                         </Box>
@@ -984,13 +987,14 @@ function ProjectPageApp() {
               </>
             )}
 
-            {/* Settings section */}
+            {/* Settings section (only once the saved config is loaded, so defaults never overwrite it) */}
+            {overview ? (
             <Box xcss={cardStyle}>
               <Stack space="space.200">
                 <Stack space="space.050">
                   <Heading size="medium">Settings</Heading>
                   <Text size="small">
-                    Configure requirement sources and deterministic rule packs for project {projectKey}.
+                    Choose where the requirements for {projectKey} live and which industry checks Drift Ledger runs.
                   </Text>
                 </Stack>
 
@@ -1017,7 +1021,7 @@ function ProjectPageApp() {
                         onChange={(e) => setConfluenceIdsInput(e.target.value)}
                       />
                       <Text size="small">
-                        Numeric Confluence page IDs containing requirement tables (up to 20 pages).
+                        The number at the end of the page address, for pages with a requirements table (up to 20).
                       </Text>
                     </Stack>
 
@@ -1035,7 +1039,7 @@ function ProjectPageApp() {
                         onChange={(e) => setNotionDbInput(e.target.value)}
                       />
                       <Text size="small">
-                        Optional 32-36 character hex database ID. Jira admins configure the Notion integration token in{' '}
+                        The 32-character ID from the Notion database link. A Jira admin saves the Notion connection in{' '}
                         <Link href="/jira/settings/apps" openNewTab>
                           Jira settings &gt; Apps &gt; Drift Ledger settings
                         </Link>
@@ -1044,12 +1048,12 @@ function ProjectPageApp() {
                     </Stack>
 
                     <Stack space="space.075">
-                      <Text weight="semibold">Rule packs</Text>
+                      <Text weight="semibold">Industry checks</Text>
                       {PACK_OPTIONS.map((pack) => (
                         <Checkbox
                           key={pack.key}
                           name={`pack-${pack.key}`}
-                          label={`${pack.key} — ${pack.label}`}
+                          label={pack.label}
                           isChecked={selectedPacks.includes(pack.key)}
                           onChange={(e) => handleTogglePack(pack.key, Boolean(e.target.checked))}
                         />
@@ -1066,6 +1070,7 @@ function ProjectPageApp() {
                 </Form>
               </Stack>
             </Box>
+            ) : null}
           </>
         )}
       </Stack>
@@ -1122,14 +1127,14 @@ function ProjectPageApp() {
                 {demoDryRun ? (
                   <SectionMessage appearance="information" title="Preview mode enabled">
                     <Text>
-                      Runs deterministic rules on fictional in-memory fixtures without creating or modifying any Jira work items.
+                      Shows what Drift Ledger would find on fictional demo data. Nothing is created or changed in Jira.
                     </Text>
                   </SectionMessage>
                 ) : (
                   <Stack space="space.150">
                     <SectionMessage appearance="warning" title="Explicit confirmation required before Jira writes">
                       <Text>
-                        Disabling preview mode will create or update demo Jira issues labeled &quot;drift-ledger-demo&quot; in project {projectKey}, write requirement link properties, and run a live scan into the ledger.
+                        Turning off preview creates or updates demo work items labeled &quot;drift-ledger-demo&quot; in {projectKey}, links them to demo requirements and records a scan in Drift Ledger. Use Reset demo to remove them later.
                       </Text>
                     </SectionMessage>
                     <Stack space="space.050">
@@ -1197,6 +1202,7 @@ function ProjectPageApp() {
                   <Textfield
                     name="ackNote"
                     value={ackNote}
+                    maxLength={500}
                     placeholder="Add context or decision note (e.g. Approved exception until next sprint)"
                     onChange={(e) => setAckNote(e.target.value)}
                   />
@@ -1234,7 +1240,7 @@ function ProjectPageApp() {
                   <Text>
                     A new Jira work item titled &quot;Fix drift: {fixTarget.title}&quot; with label &quot;drift-ledger-fix&quot; will be created in project {projectKey}
                     {fixTarget.status === 'open' || !fixTarget.status
-                      ? `, and finding ${fixTarget.id} will be acknowledged in the ledger.`
+                      ? `, and finding ${fixTarget.id} will be marked as acknowledged in Drift Ledger.`
                       : '.'}
                   </Text>
                 </SectionMessage>
@@ -1306,15 +1312,15 @@ function ProjectPageApp() {
 
                 <SectionMessage appearance="warning" title="This action deletes demo Jira issues">
                   <Text>
-                    Resetting the demo deletes only Jira issues in {projectKey} that were created by Drift Ledger demo
-                    and still carry the &quot;drift-ledger-demo&quot; label, then clears demo state, ledger entries,
-                    and requirement caches for this project.
+                    This deletes only the demo work items Drift Ledger created in {projectKey} that still carry the
+                    &quot;drift-ledger-demo&quot; label. It then clears the Drift Ledger history (findings,
+                    acknowledgements, scans) for this project. Your settings are kept. This cannot be undone.
                   </Text>
                 </SectionMessage>
 
                 <Stack space="space.050">
                   <Text weight="semibold">
-                    Type {RESET_DEMO_CONFIRM_PHRASE} to confirm resetting demo data in project {projectKey}:
+                    Type {RESET_DEMO_CONFIRM_PHRASE} to confirm resetting the demo in {projectKey}:
                   </Text>
                   <Textfield
                     name="resetConfirmText"
