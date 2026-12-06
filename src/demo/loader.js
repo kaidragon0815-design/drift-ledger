@@ -97,9 +97,14 @@ function toWorkItem(it, key) {
 }
 
 /**
- * Live demo loader: creates Jira issues for fixture items (idempotent via KVS key map) and
- * stores demo requirements in KVS. Requires an injected `jira` client and `store`.
- * @returns {Promise<{created:string[], skipped:string[], requirements:object[]}>}
+ * Live demo loader: creates Jira issues for fixture items and stores demo requirements in KVS.
+ * Idempotent per scenario/phase:
+ *  - every created issue is recorded in demo.items immediately after creation, and marked in demo.linked
+ *    once its link + transition are done, so a run interrupted half-way repairs (never duplicates) on retry;
+ *  - re-running phase 1 after phase 2 creates nothing and keeps phase 2 (phases never go backwards);
+ *  - re-running an already-loaded scenario/phase is a no-op (`changed: false`, nothing written).
+ * Requires an injected `jira` client and `store`.
+ * @returns {Promise<{created:string[], skipped:string[], repaired:string[], requirements:object[], changed:boolean}>}
  */
 async function loadDemoIntoJira({ jira, store, projectKey, scenario = 'all', phase = 1, now }) {
   const scenarios = resolveScenarios(scenario);
@@ -108,29 +113,40 @@ async function loadDemoIntoJira({ jira, store, projectKey, scenario = 'all', pha
   const demo = (await store.getDemo(projectKey)) || { items: {}, scenarios: {}, requirements: [] };
   demo.items = demo.items || {};
   demo.scenarios = demo.scenarios || {};
+  // Records written before `linked` existed were only saved after linking, so they count as linked.
+  if (!demo.linked) demo.linked = Object.fromEntries(Object.keys(demo.items).map((id) => [id, true]));
+  const before = JSON.stringify({ scenarios: demo.scenarios, items: demo.items, linked: demo.linked });
   const created = [];
   const skipped = [];
+  const repaired = [];
 
   for (const it of fixtureItems(scenarios)) {
-    const existing = demo.items[it.id];
-    if (existing) {
-      skipped.push(existing);
+    let issueKey = demo.items[it.id];
+    if (issueKey && demo.linked[it.id]) {
+      skipped.push(issueKey);
       continue;
     }
     const req = it.requirementId ? v1Requirement(it.scenario, it.requirementId) : null;
-    const issueSpec = {
-      projectKey,
-      summary: `[Demo] ${it.summary}`,
-      descriptionText: `Drift Ledger demo item (${fixtures[it.scenario].title}). Fictional data.`,
-      labels: [DEMO_LABEL, ...(it.labels || [])],
-    };
-    let issueKey;
-    try {
-      issueKey = await jira.createIssue({ ...issueSpec, dueDate: it.dueDate || null });
-    } catch (e) {
-      // Some project create screens do not include "Due date"; retry without it rather than failing the demo.
-      if (!it.dueDate) throw e;
-      issueKey = await jira.createIssue(issueSpec);
+    if (!issueKey) {
+      const issueSpec = {
+        projectKey,
+        summary: `[Demo] ${it.summary}`,
+        descriptionText: `Drift Ledger demo item (${fixtures[it.scenario].title}). Fictional data.`,
+        labels: [DEMO_LABEL, ...(it.labels || [])],
+      };
+      try {
+        issueKey = await jira.createIssue({ ...issueSpec, dueDate: it.dueDate || null });
+      } catch (e) {
+        // Some project create screens do not include "Due date"; retry without it rather than failing the demo.
+        if (!it.dueDate) throw e;
+        issueKey = await jira.createIssue(issueSpec);
+      }
+      demo.items[it.id] = issueKey;
+      created.push(issueKey);
+      // Persist right after creation: a failure below must never lead to a second issue on retry.
+      await store.setDemo(projectKey, demo);
+    } else {
+      repaired.push(issueKey);
     }
     if (req) {
       await jira.setLink(issueKey, { requirementId: req.id, snapshot: buildSnapshot(req, at), demoId: it.id });
@@ -138,19 +154,20 @@ async function loadDemoIntoJira({ jira, store, projectKey, scenario = 'all', pha
     if (it.statusCategory !== 'new' && typeof jira.transitionToCategory === 'function') {
       await jira.transitionToCategory(issueKey, it.statusCategory);
     }
-    demo.items[it.id] = issueKey;
-    created.push(issueKey);
-    // Persist progress after each issue so a timeout mid-way stays idempotent.
+    demo.linked[it.id] = true;
     await store.setDemo(projectKey, demo);
   }
 
   // Phase-2 change must be later than any status change made while creating issues above.
-  const changeAt = created.length ? new Date(Math.max(Date.parse(at), Date.now()) + 1000).toISOString() : at;
+  const touched = created.length + repaired.length > 0;
+  const changeAt = touched ? new Date(Math.max(Date.parse(at), Date.now()) + 1000).toISOString() : at;
   for (const s of scenarios) {
     const prev = demo.scenarios[s] || {};
-    const phase2At = ph === 2 ? prev.phase2At || changeAt : null;
-    demo.scenarios[s] = { phase: Math.max(ph, prev.phase || 1), loadedAt: prev.loadedAt || at, phase2At: ph === 2 ? phase2At : prev.phase2At || null };
+    const nextPhase = Math.max(ph, prev.phase || 1);
+    const phase2At = nextPhase === 2 ? prev.phase2At || changeAt : null;
+    demo.scenarios[s] = { phase: nextPhase, loadedAt: prev.loadedAt || at, phase2At };
   }
+  const changed = JSON.stringify({ scenarios: demo.scenarios, items: demo.items, linked: demo.linked }) !== before;
   // Rebuild requirement set across every loaded scenario at its own phase.
   const reqs = [];
   for (const s of SCENARIOS) {
@@ -158,10 +175,12 @@ async function loadDemoIntoJira({ jira, store, projectKey, scenario = 'all', pha
     if (!st) continue;
     reqs.push(...buildRequirements({ scenarios: [s], phase: st.phase, phase2At: st.phase2At || undefined }));
   }
-  demo.requirements = reqs;
-  demo.updatedAt = at;
-  await store.setDemo(projectKey, demo);
-  return { created, skipped, requirements: reqs };
+  if (changed || !Array.isArray(demo.requirements) || !demo.requirements.length) {
+    demo.requirements = reqs;
+    demo.updatedAt = at;
+    await store.setDemo(projectKey, demo);
+  }
+  return { created, skipped, repaired, requirements: reqs, changed };
 }
 
 module.exports = {

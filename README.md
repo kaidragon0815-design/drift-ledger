@@ -29,7 +29,7 @@ Business teams rarely fail because nobody wrote the requirement down. They fail 
   1. **Jira UI Kit (`@forge/react`):** Project Page (summary cards, filterable findings table, settings, acknowledge/fix-task modals, demo loader), Issue Panel (linked requirement, versions behind, per-issue findings, link form) and a compact Issue Context summary (severity counts + versions behind in the issue view's right-hand context area).
   2. **Rovo Agent (`Drift Ledger`):** Answers drift questions strictly from action results (never invents findings) and requires explicit user confirmation before executing write actions (`link-requirement`, `create-fix-task`).
   3. **Atlassian MCP (`Drift Ledger MCP`):** Exposes **read-only (`GET`)** tools (`list-drift`, `explain-drift`, `trace-issue`) so external MCP-compatible agents can inspect drift safely.
-- **Zero-Setup Confluence Source + Optional Notion:** Reads standard requirement tables from Confluence pages via `api.asUser()`. Optionally queries a Notion database when an encrypted `NOTION_TOKEN` is configured.
+- **Zero-Setup Confluence Source + Optional Notion:** Reads standard requirement tables from Confluence pages via `api.asUser()`. Optionally queries a Notion database (Notion API `2025-09-03`, data sources). A Jira admin pastes the integration token on the **Drift Ledger settings** admin page, where it is stored in Forge encrypted secret storage. Notion rows get observed version history, and their evidence links to the Notion page.
 - **Judge-Friendly Dry-Run Demo Mode:** Built-in 4-scenario fictional dataset (`Lumina Skin`, `Kestrel Molds`, `Inkwell Print`, `Harbor Mutual`) defaults to **Preview only (`dryRun: true`)** — zero writes to Jira or KVS until explicitly confirmed.
 
 ---
@@ -134,7 +134,9 @@ Copy the numeric Confluence page ID into **Jira Project → Apps → Drift Ledge
 
 ### 4. Optional: Enable Notion Source
 
-To pull requirements from a Notion database, store an encrypted Forge environment variable (interactive prompt recommended so the token is not stored in shell history) and redeploy:
+**Preferred:** a Jira admin opens **Jira settings → Apps → Drift Ledger settings**, pastes the Notion internal integration token, and clicks **Test connection** with the database id. The token is stored with `kvs.setSecret` and is never shown again (only its last 4 characters are). Then set the database id in the project settings. Schema and demo rows: [docs/notion-demo-database.md](docs/notion-demo-database.md).
+
+**Fallback:** an encrypted Forge environment variable. The interactive prompt is recommended so the token stays out of shell history. Redeploy afterwards. A token saved on the admin page takes precedence.
 
 ```bash
 source ./env.sh
@@ -209,7 +211,7 @@ Judges can evaluate Drift Ledger in under 3 minutes without creating Confluence 
 
 - **User-Context API Access (`api.asUser()`):** All Jira and Confluence requests execute as the signed-in Atlassian user (`api.asUser()`). The app never uses `api.asApp()`.
 - **Minimal Forge Scopes:** `manifest.yml` requests only `read:jira-work`, `write:jira-work`, `storage:app`, and `read:page:confluence`.
-- **Strict Egress Boundary:** External backend fetch is restricted solely to `https://api.notion.com` and is completely inactive unless an admin sets `NOTION_TOKEN`.
+- **Strict Egress Boundary:** External backend fetch is restricted solely to `https://api.notion.com` and is completely inactive unless a Jira admin saves a Notion token (encrypted secret storage) or sets `NOTION_TOKEN`. Notion access is read-only.
 - **No Forge LLM / No External AI Calls:** All drift detection and explanations are deterministic JavaScript; customer issue and requirement data are never sent to third-party AI APIs.
 - **Trusted Context First:** Resolvers take the project / issue from the Forge `context.extension`, Rovo actions from `payload.context.jira`; an LLM- or payload-supplied key that disagrees with the page context is rejected.
 - **Project Authorization Before Data Leaves the Backend:** Every project-keyed call checks (once per invocation) that the calling user can browse that project via `api.asUser()` `GET /rest/api/3/project/{key}`. All writes, and all reads except one, happen only after that check. The exception is the latency-critical `getIssueTrace` (issue panel / issue context / `trace-issue`): it starts the permission check, the `asUser` issue GET and the KVS reads at the same time, and returns nothing until the check succeeds. On failure the speculative results are dropped and only the permission error is returned.
@@ -266,7 +268,7 @@ Verified live on `https://driftledger417.atlassian.net` (team-managed Scrum proj
 - **Confluence Table Parser:** Supports Confluence storage XHTML and ADF flat tables starting with `REQ-ID`; nested HTML `<table>` elements are not supported.
 - **Manifest `app.rovo` Block:** Commented out in `manifest.yml` because Forge CLI `16.0.0` rejects `app.rovo` in schema validation (`additionalProperties: false`); must be uncommented once the CLI supports it (required for `rovo:mcp` starting 2027-01-05).
 - **Live Demo Parity:** Live demo issue creation relies on available project workflow transitions to move items to *In Progress* / *Done*. Jira `duedate` is set when the project's create screen allows it; otherwise the item is created without it and live-mode insurance dates fall back to status change / scan timestamps.
-- **Shared Notion Integration Token:** If enabled, `NOTION_TOKEN` is stored as a single app-level encrypted Forge variable across projects; administrators should scope the Notion integration strictly to approved requirement databases.
+- **Shared Notion Integration Token:** If enabled, the token (admin-page secret or `NOTION_TOKEN`) is a single app-level credential shared by all projects; administrators should scope the Notion integration strictly to approved requirement databases.
 
 ---
 

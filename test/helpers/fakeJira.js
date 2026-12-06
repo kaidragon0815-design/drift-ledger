@@ -11,8 +11,11 @@ function makeClock(start = '2026-12-06T00:00:00.000Z', stepMs = 60000) {
   };
 }
 
-/** `denied`: project keys the fake current user cannot browse. */
-function createFakeJira(clock, { denied = [] } = {}) {
+/**
+ * `denied`: project keys the fake current user cannot browse. `admin`: result of the ADMINISTER check.
+ * `cannotDelete`: issue keys whose deletion is forbidden for the fake user.
+ */
+function createFakeJira(clock, { denied = [], admin = false, cannotDelete = [] } = {}) {
   const issues = new Map();
   const counters = {};
   const calls = [];
@@ -31,7 +34,7 @@ function createFakeJira(clock, { denied = [] } = {}) {
     },
     async getWorkItem(key) {
       calls.push(['get', key]);
-      if (!issues.has(key)) throw new Error(`Jira issue ${key} failed: HTTP 404`);
+      if (!issues.has(key)) throw Object.assign(new Error(`Jira issue ${key} failed: HTTP 404`), { status: 404 });
       return structuredClone(issues.get(key));
     },
     async setLink(key, value) {
@@ -47,6 +50,18 @@ function createFakeJira(clock, { denied = [] } = {}) {
       calls.push(['create', key, summary]);
       issues.set(key, { key, summary, status: 'To Do', statusCategory: 'new', statusChangedAt: clock(), assignee: null, dueDate: dueDate || null, requirementId: null, snapshot: null, labels });
       return key;
+    },
+    admin,
+    async isJiraAdmin() {
+      calls.push(['admin']);
+      return this.admin === true;
+    },
+    async deleteIssue(key) {
+      calls.push(['delete', key]);
+      if (cannotDelete.includes(key)) return 'forbidden';
+      if (!issues.has(key)) return 'missing';
+      issues.delete(key);
+      return 'deleted';
     },
     async transitionToCategory(key, cat) {
       calls.push(['transition', key, cat]);

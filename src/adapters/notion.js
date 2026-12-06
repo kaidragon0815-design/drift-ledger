@@ -1,14 +1,22 @@
 /**
- * Drift Ledger — optional Notion adapter (database rows → requirements). Disabled unless NOTION_TOKEN is set
- * (forge variables set --encrypt NOTION_TOKEN <token>).
+ * Drift Ledger — Notion adapter (database rows → requirements).
  * Created 2026-12-06.
+ *
+ * API: Notion-Version 2025-09-03 (databases contain data sources). A database id is resolved with
+ * GET /v1/databases/{id} → data_sources[].id, then each data source is read with
+ * POST /v1/data_sources/{id}/query. 2022-06-28's POST /v1/databases/{id}/query is deprecated and fails on
+ * multi-source databases, so it is not used. If the id is itself a data source id (database lookup 404),
+ * the data source is queried directly. The token is passed in by the caller (see src/notionAuth.js) and is
+ * only ever placed in the Authorization header, never in errors or logs.
  */
 'use strict';
 
 const { rowsToRequirements } = require('./text');
 const { forgeApi, ensureOk } = require('./forge');
 
-const NOTION_VERSION = '2022-06-28';
+const NOTION_VERSION = '2025-09-03';
+const NOTION_API = 'https://api.notion.com/v1';
+const ID_RE = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i;
 const SPECIAL_ORDER = ['REQ-ID', 'Title', 'Pack', 'Version', 'Status'];
 
 function richText(arr) {
@@ -71,39 +79,141 @@ function parseNotionRows(rows) {
       updatedAt: row.last_edited_time || null,
       updatedBy: (row.last_edited_by && row.last_edited_by.id) || null,
     });
-    for (const r of reqs) out.push({ ...r, sourceRef: row.id ? `notion:${row.id}` : r.sourceRef });
+    const pageId = row.id ? compactId(row.id) : null;
+    for (const r of reqs) {
+      out.push({
+        ...r,
+        sourceRef: row.id ? `notion:${row.id}` : r.sourceRef,
+        declaredVersion: r.version,
+        pageId,
+        url: pageId ? pageUrl(pageId) : null,
+        lastEditedTime: row.last_edited_time || null,
+        lastEditedBy: (row.last_edited_by && row.last_edited_by.id) || null,
+      });
+    }
   }
   return out;
 }
 
+/** Page / database id without dashes (lower-case hex), or null if it is not a Notion id. */
+function compactId(id) {
+  const s = String(id || '').trim();
+  return ID_RE.test(s) ? s.replace(/-/g, '').toLowerCase() : null;
+}
+
+function assertNotionId(id, what = 'Notion database id') {
+  const c = compactId(id);
+  if (!c) throw new Error(`Invalid ${what} (expected 32 hex characters)`);
+  return c;
+}
+
+/** Public link to a Notion page: https://www.notion.so/<pageId without dashes>. */
+function pageUrl(pageId) {
+  const c = compactId(pageId);
+  return c ? `https://www.notion.so/${c}` : null;
+}
+
+/** Legacy env check (NOTION_TOKEN). The service now resolves the token via notionAuth (secret first). */
 function isEnabled(env = process.env) {
   return Boolean(env.NOTION_TOKEN);
 }
 
-/** Query a Notion database (all pages) and parse rows. Returns [] if NOTION_TOKEN is not configured. */
-async function fetchNotionRequirements(databaseId, { env = process.env, maxPages = 10 } = {}) {
-  if (!isEnabled(env) || !databaseId) return [];
-  if (!/^[0-9a-f-]{32,36}$/i.test(String(databaseId))) throw new Error(`Invalid Notion database id "${databaseId}"`);
-  const { fetch } = forgeApi();
-  const rows = [];
-  let cursor;
-  for (let page = 0; page < maxPages; page++) {
-    const res = await fetch(`https://api.notion.com/v1/databases/${databaseId}/query`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${env.NOTION_TOKEN}`,
-        'Notion-Version': NOTION_VERSION,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(cursor ? { page_size: 100, start_cursor: cursor } : { page_size: 100 }),
-    });
-    await ensureOk(res, 'Notion database query');
+function createNotionClient({ token, fetchImpl } = {}) {
+  if (!token) throw new Error('Notion is not configured (no integration token)');
+  const doFetch = fetchImpl || ((...a) => forgeApi().fetch(...a));
+  const headers = { Authorization: `Bearer ${token}`, 'Notion-Version': NOTION_VERSION, 'Content-Type': 'application/json', Accept: 'application/json' };
+
+  /** GET /v1/databases/{id} → {title, dataSourceIds} or null when the id is not a database (404). */
+  async function retrieveDatabase(databaseId) {
+    const id = assertNotionId(databaseId);
+    const res = await doFetch(`${NOTION_API}/databases/${id}`, { method: 'GET', headers });
+    if (res && res.status === 404) return null;
+    await ensureOk(res, 'Notion database lookup');
     const json = await res.json();
-    rows.push(...(json.results || []));
-    if (!json.has_more || !json.next_cursor) break;
-    cursor = json.next_cursor;
+    return {
+      title: richText(json && json.title) || null,
+      dataSourceIds: ((json && json.data_sources) || []).map((d) => d && d.id).filter(Boolean),
+    };
   }
+
+  /** POST /v1/data_sources/{id}/query, following next_cursor up to maxPages. */
+  async function queryDataSource(dataSourceId, { pageSize = 100, maxPages = 10 } = {}) {
+    const id = assertNotionId(dataSourceId, 'Notion data source id');
+    const rows = [];
+    let cursor;
+    let hasMore = false;
+    for (let page = 0; page < maxPages; page++) {
+      const body = { page_size: Math.max(1, Math.min(100, pageSize)) };
+      if (cursor) body.start_cursor = cursor;
+      const res = await doFetch(`${NOTION_API}/data_sources/${id}/query`, { method: 'POST', headers, body: JSON.stringify(body) });
+      await ensureOk(res, 'Notion data source query');
+      const json = await res.json();
+      rows.push(...((json && json.results) || []).filter((r) => r && r.object !== 'data_source'));
+      hasMore = Boolean(json && json.has_more && json.next_cursor);
+      if (!hasMore) break;
+      cursor = json.next_cursor;
+    }
+    return { rows, hasMore };
+  }
+
+  /**
+   * Rows of a database (all of its data sources, max 5) or of a data source id given directly.
+   * @returns {{title:string|null, rows:object[], hasMore:boolean, warnings:string[]}}
+   */
+  async function fetchRows(databaseId, { pageSize = 100, maxPages = 10 } = {}) {
+    const db = await retrieveDatabase(databaseId);
+    const warnings = [];
+    let ids = db ? db.dataSourceIds : [assertNotionId(databaseId)];
+    if (db && !ids.length) throw new Error('Notion database has no data sources (is the integration connected to it?)');
+    if (ids.length > 5) {
+      warnings.push(`Notion database has ${ids.length} data sources; only the first 5 are read.`);
+      ids = ids.slice(0, 5);
+    }
+    const rows = [];
+    let hasMore = false;
+    for (const id of ids) {
+      const r = await queryDataSource(id, { pageSize, maxPages });
+      rows.push(...r.rows);
+      hasMore = hasMore || r.hasMore;
+    }
+    return { title: db ? db.title : null, rows, hasMore, warnings };
+  }
+
+  return { retrieveDatabase, queryDataSource, fetchRows };
+}
+
+/** Query a Notion database (all pages) and parse rows. Returns [] without a token. */
+async function fetchNotionRequirements(databaseId, { token, env = process.env, fetchImpl, maxPages = 10 } = {}) {
+  const t = token || (env && env.NOTION_TOKEN) || null;
+  if (!t || !databaseId) return [];
+  const { rows } = await createNotionClient({ token: t, fetchImpl }).fetchRows(databaseId, { maxPages });
   return parseNotionRows(rows);
 }
 
-module.exports = { parseNotionRows, propertyValue, isEnabled, fetchNotionRequirements };
+/**
+ * Read-only connection test: one query page of at most 10 rows.
+ * @returns {{ok:true, databaseTitle, rowCount, hasMore, sampleRequirementIds:string[], warnings:string[]}}
+ */
+async function testNotionConnection(databaseId, { token, fetchImpl } = {}) {
+  const client = createNotionClient({ token, fetchImpl });
+  const { title, rows, hasMore, warnings } = await client.fetchRows(databaseId, { pageSize: 10, maxPages: 1 });
+  const reqs = parseNotionRows(rows);
+  const out = [...warnings];
+  if (!rows.length) out.push('The database returned no rows. Is the integration connected to it (… menu → Connections)?');
+  else if (!reqs.length) out.push('No row has a REQ-ID like REQ-N01; check the property names (see docs/notion-demo-database.md).');
+  const unknownPack = reqs.filter((r) => !['campaign', 'mold-eco', 'print-proof', 'insurance', 'core'].includes(r.pack)).map((r) => r.id);
+  if (unknownPack.length) out.push(`Unknown Pack value on ${unknownPack.slice(0, 5).join(', ')}; core rules are used for them.`);
+  return { ok: true, databaseTitle: title, rowCount: rows.length, hasMore, sampleRequirementIds: reqs.map((r) => r.id).slice(0, 10), warnings: out };
+}
+
+module.exports = {
+  NOTION_VERSION,
+  parseNotionRows,
+  propertyValue,
+  isEnabled,
+  compactId,
+  pageUrl,
+  createNotionClient,
+  fetchNotionRequirements,
+  testNotionConnection,
+};

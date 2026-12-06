@@ -103,3 +103,15 @@ test('issue context module: UI Kit, same resolver function, required title + lab
   assert.match(block, /label: Drift Ledger\n/);
   assert.match(manifest, /- key: issueContext\n\s+path: src\/frontend\/issueContext.jsx/);
 });
+
+test('admin page module: UI Kit, resolver, title, resource; no new scopes', () => {
+  const block = manifest.split('jira:adminPage:')[1].split('rovo:agent:')[0];
+  assert.match(block, /- key: drift-ledger-admin-page\n/);
+  assert.match(block, /resource: adminPage\n/);
+  assert.match(block, /resolver:\n\s+function: resolver\n/);
+  assert.match(block, /render: native\n/);
+  assert.match(block, /title: Drift Ledger settings\n/);
+  assert.match(manifest, /- key: adminPage\n\s+path: src\/frontend\/adminPage.jsx/);
+  const scopes = [...manifest.split('scopes:')[1].split('external:')[0].matchAll(/- ([\w:-]+)/g)].map((m) => m[1]);
+  assert.deepEqual(scopes, ['read:jira-work', 'write:jira-work', 'storage:app', 'read:page:confluence']);
+});

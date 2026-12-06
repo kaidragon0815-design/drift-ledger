@@ -84,7 +84,21 @@ test('resolver handlers use extension context and default loadDemo to dryRun', a
   const h = buildHandlers(() => svc);
   assert.deepEqual(
     Object.keys(h).sort(),
-    ['acknowledgeFinding', 'createFixTask', 'getIssueTrace', 'getOverview', 'linkRequirement', 'loadDemo', 'runScan', 'saveConfig'].sort(),
+    [
+      'acknowledgeFinding',
+      'createFixTask',
+      'getIssueTrace',
+      'getOverview',
+      'linkRequirement',
+      'loadDemo',
+      'runScan',
+      'saveConfig',
+      'resetDemo',
+      'getAdminSettings',
+      'saveNotionToken',
+      'clearNotionToken',
+      'testNotionConnection',
+    ].sort(),
   );
   await h.getOverview({ payload: {}, context: { extension: { project: { key: 'DL' } } } });
   assert.deepEqual(svc.calls.at(-1)[1], { projectKey: 'DL' });
@@ -126,7 +140,7 @@ test('service end-to-end with memory KVS + fake Jira + fake Confluence', async (
   assert.equal(saved.ok, true);
 
   const empty = await svc.getOverview({ projectKey: 'DL' });
-  assert.deepEqual(Object.keys(empty).sort(), ['config', 'demoLoaded', 'findings', 'lastScanAt', 'summary', 'warnings']);
+  assert.deepEqual(Object.keys(empty).sort(), ['config', 'demoLoaded', 'findings', 'lastScanAt', 'onboarding', 'score', 'summary', 'trend', 'warnings']);
   assert.equal(empty.lastScanAt, null);
   assert.equal(empty.demoLoaded, false);
 

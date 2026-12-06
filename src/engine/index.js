@@ -11,6 +11,27 @@ const { resolvePacks, ALL_PACKS, PACK_RULE_IDS } = require('./packs');
 const ledger = require('./ledger');
 const { explain, suggestFix } = require('./explain');
 const traceMod = require('./trace');
+const health = require('./health');
+const history = require('./history');
+
+const NOTION_URL_RE = /^https:\/\/www\.notion\.so\/[0-9a-f]{32}$/;
+
+/**
+ * Attach the Notion page link to every Notion-sourced evidence entry of a finding whose requirement came
+ * from Notion. Only well-formed https://www.notion.so/<32 hex> links are used. Finding ids are unchanged.
+ */
+function attachSourceUrls(findings, requirements) {
+  const urls = new Map();
+  for (const r of requirements || []) {
+    if (r && r.source === 'notion' && typeof r.url === 'string' && NOTION_URL_RE.test(r.url)) urls.set(String(r.id).toUpperCase(), r.url);
+  }
+  if (!urls.size) return findings;
+  return findings.map((f) => {
+    const url = f.requirementId ? urls.get(f.requirementId) : null;
+    if (!url) return f;
+    return { ...f, evidence: f.evidence.map((e) => (e.source === 'notion' ? { ...e, url } : e)) };
+  });
+}
 
 function summarize(findings) {
   const summary = { total: findings.length, byRule: {}, bySeverity: { high: 0, medium: 0, low: 0 }, byPack: {} };
@@ -38,7 +59,7 @@ function scan({ requirements = [], workItems = [], packs, now, sourcesComplete =
   for (const rule of rules) {
     for (const f of rule(ctx)) if (!byId.has(f.id)) byId.set(f.id, f);
   }
-  const findings = [...byId.values()].sort(model.compareFindings);
+  const findings = attachSourceUrls([...byId.values()], requirements).sort(model.compareFindings);
   return { findings, summary: summarize(findings) };
 }
 
@@ -60,4 +81,9 @@ module.exports = {
   ALL_PACKS,
   PACK_RULE_IDS,
   model,
+  attachSourceUrls,
+  scoreFindings: health.scoreFindings,
+  trend: health.trend,
+  observeVersion: history.observeVersion,
+  withObservedVersion: history.withObservedVersion,
 };

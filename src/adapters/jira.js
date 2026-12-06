@@ -149,6 +149,38 @@ function createJiraClient({ forge = forgeApi } = {}) {
     return false;
   }
 
+  /**
+   * True only if the calling user holds the global ADMINISTER (Jira administrators) permission.
+   * GET /rest/api/3/mypermissions?permissions=ADMINISTER as the user; classic scope read:jira-work.
+   * Any failure (HTTP error, unexpected body) is treated as "not an admin".
+   */
+  async function isJiraAdmin() {
+    let res;
+    try {
+      res = await asUser().requestJira(route`/rest/api/3/mypermissions?permissions=ADMINISTER`, { method: 'GET', headers: { Accept: 'application/json' } });
+    } catch {
+      return false;
+    }
+    if (!res || !res.ok) return false;
+    const json = await res.json().catch(() => null);
+    const p = json && json.permissions && json.permissions.ADMINISTER;
+    return Boolean(p && p.havePermission === true);
+  }
+
+  /**
+   * Delete one issue as the calling user (needs the Delete issues project permission).
+   * DELETE /rest/api/3/issue/{key}; classic scope write:jira-work. Returns 'deleted' | 'missing' | 'forbidden'.
+   */
+  async function deleteIssue(issueKey) {
+    const key = assertIssueKey(issueKey);
+    const res = await asUser().requestJira(route`/rest/api/3/issue/${key}`, { method: 'DELETE', headers: { Accept: 'application/json' } });
+    if (res && (res.status === 204 || res.ok)) return 'deleted';
+    if (res && res.status === 404) return 'missing';
+    if (res && (res.status === 401 || res.status === 403)) return 'forbidden';
+    await ensureOk(res, `Delete ${key}`);
+    return 'deleted';
+  }
+
   /** Create an issue and return its key. Optional dueDate (YYYY-MM-DD) is sent as fields.duedate. */
   async function createIssue({ projectKey, summary, descriptionText, labels = [], dueDate = null }) {
     const key = assertProjectKey(projectKey);
@@ -184,7 +216,7 @@ function createJiraClient({ forge = forgeApi } = {}) {
     return true;
   }
 
-  return { searchProjectIssues, getWorkItem, getLink, setLink, createIssue, transitionToCategory, getIssueTypes, canBrowseProject };
+  return { searchProjectIssues, getWorkItem, getLink, setLink, createIssue, transitionToCategory, getIssueTypes, canBrowseProject, isJiraAdmin, deleteIssue };
 }
 
 module.exports = {

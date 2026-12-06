@@ -1,0 +1,102 @@
+{
+  "_comment": "Drift Ledger — Notion demo database seed (schema + rows). Created 2026-12-06. See docs/notion-demo-database.md. Property names must match exactly; REQ-IDs use the REQ-N prefix so they never collide with the built-in demo (REQ-C01...).",
+  "notionVersion": "2025-09-03",
+  "database": {
+    "title": "Drift Ledger demo requirements",
+    "properties": {
+      "REQ-ID": { "title": {} },
+      "Title": { "rich_text": {} },
+      "Pack": { "select": { "options": [{ "name": "campaign" }, { "name": "mold-eco" }, { "name": "print-proof" }, { "name": "insurance" }, { "name": "core" }] } },
+      "Version": { "number": { "format": "number" } },
+      "Status": { "select": { "options": [{ "name": "Active" }, { "name": "Deprecated" }] } },
+      "Acceptance": { "rich_text": {} },
+      "offerPrice": { "number": { "format": "number" } },
+      "discountPct": { "number": { "format": "number" } },
+      "launchDate": { "date": {} },
+      "skuList": { "multi_select": { "options": [{ "name": "LS-SER-30" }, { "name": "LS-SER-50" }, { "name": "LS-SAMPLE-2ML" }] } },
+      "channels": { "multi_select": { "options": [{ "name": "web" }, { "name": "app" }, { "name": "Messaging app" }] } },
+      "claimCopy": { "rich_text": {} },
+      "drawingRev": { "rich_text": {} },
+      "ecoNumber": { "rich_text": {} },
+      "material": { "rich_text": {} },
+      "tolerance": { "rich_text": {} },
+      "approvedProofVersion": { "rich_text": {} },
+      "spotColor": { "rich_text": {} },
+      "dieline": { "rich_text": {} },
+      "quantity": { "number": { "format": "number" } },
+      "termsVersion": { "rich_text": {} },
+      "effectiveDate": { "date": {} },
+      "coverageLimit": { "number": { "format": "number" } },
+      "deductible": { "number": { "format": "number" } }
+    }
+  },
+  "rows": [
+    {
+      "REQ-ID": "REQ-N01",
+      "Title": "Lumina Skin 12.12 Serum Launch brief",
+      "Pack": "campaign",
+      "Version": 1,
+      "Status": "Active",
+      "Acceptance": ["Banner shows the discount and offer price from the brief", "Claim copy matches the approved brief"],
+      "offerPrice": 1280,
+      "discountPct": 20,
+      "launchDate": "2026-12-12",
+      "skuList": ["LS-SER-30", "LS-SER-50"],
+      "channels": ["web", "app", "Messaging app"],
+      "claimCopy": "Visibly brighter skin in 14 days"
+    },
+    {
+      "REQ-ID": "REQ-N02",
+      "Title": "Free sample sachet bundle (gift with purchase)",
+      "Pack": "campaign",
+      "Version": 1,
+      "Status": "Active",
+      "Acceptance": ["Sachet artwork approved by brand"],
+      "skuList": ["LS-SAMPLE-2ML"],
+      "channels": ["web"]
+    },
+    {
+      "REQ-ID": "REQ-N03",
+      "Title": "Kestrel Molds housing cavity KM-HC-220",
+      "Pack": "mold-eco",
+      "Version": 1,
+      "Status": "Active",
+      "Acceptance": ["First article within drawing tolerance", "Material certificate attached"],
+      "drawingRev": "C",
+      "ecoNumber": "ECO-0388",
+      "material": "pre-hardened mold steel",
+      "tolerance": "±0.01 mm"
+    },
+    {
+      "REQ-ID": "REQ-N04",
+      "Title": "Inkwell Print gift box IP-GB-08",
+      "Pack": "print-proof",
+      "Version": 1,
+      "Status": "Active",
+      "Acceptance": ["Colour within Delta E 2.0 of the approved proof", "Dieline matches approved proof"],
+      "approvedProofVersion": "v3",
+      "spotColor": "Brand Teal v1",
+      "dieline": "DL-08-A",
+      "quantity": 5000
+    },
+    {
+      "REQ-ID": "REQ-N05",
+      "Title": "Harbor Mutual SME property policy terms",
+      "Pack": "insurance",
+      "Version": 1,
+      "Status": "Active",
+      "Acceptance": ["Quote states coverage limit and deductible", "Exclusions summary attached"],
+      "termsVersion": "2026.1",
+      "effectiveDate": "2026-01-01",
+      "coverageLimit": 20000000,
+      "deductible": 50000
+    }
+  ],
+  "driftEdits": [
+    { "REQ-ID": "REQ-N01", "set": { "offerPrice": 1200, "discountPct": 25, "launchDate": "2026-12-11", "claimCopy": "Visibly brighter-looking skin in 4 weeks*" }, "appendAcceptance": "Claim footnote \"*based on a consumer perception study\" is shown" },
+    { "REQ-ID": "REQ-N02", "set": { "Status": "Deprecated" } },
+    { "REQ-ID": "REQ-N03", "set": { "drawingRev": "D", "ecoNumber": "ECO-0417", "tolerance": "±0.005 mm" } },
+    { "REQ-ID": "REQ-N04", "set": { "approvedProofVersion": "v4", "spotColor": "Brand Teal v2" } },
+    { "REQ-ID": "REQ-N05", "set": { "termsVersion": "2026.2", "effectiveDate": "2026-12-01", "deductible": 80000 }, "appendAcceptance": "Flood exclusion clause disclosed" }
+  ]
+}

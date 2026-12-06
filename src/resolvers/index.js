@@ -79,6 +79,13 @@ function buildHandlers(serviceFactory = () => createService()) {
       svc().linkRequirement({ issueKey: issueKeyFrom(payload, context), requirementId: payload && payload.requirementId }, who(context)),
     createFixTask: async ({ payload, context, svc }) =>
       svc().createFixTask({ projectKey: projectKeyFrom(payload, context), findingId: payload && payload.findingId }, who(context)),
+    resetDemo: async ({ payload, context, svc }) => svc().resetDemo({ projectKey: projectKeyFrom(payload, context), confirm: payload && payload.confirm }),
+    // Admin page (Jira admins only; the service checks ADMINISTER as the calling user before anything else).
+    // The Notion token is accepted here but never returned, logged or echoed in an error.
+    getAdminSettings: async ({ svc }) => svc().getAdminSettings(),
+    saveNotionToken: async ({ payload, context, svc }) => svc().saveNotionToken({ token: payload && payload.token }, who(context)),
+    clearNotionToken: async ({ svc }) => svc().clearNotionToken(),
+    testNotionConnection: async ({ payload, svc }) => svc().testNotionConnection({ databaseId: payload && payload.databaseId }),
   };
   // One service per call; each call logs exactly one timing line ({fn, ok, totalMs, steps}) when it settles.
   return Object.fromEntries(

@@ -4,7 +4,10 @@
  *
  * Keys: ledger:<projectKey>[:<n>] (append-only entries, chunked by 200), ledgermeta:<projectKey>
  *       ({chunks: n}, a read hint so chunks can be fetched in parallel), reqcache:<projectKey>,
- *       config:<projectKey>, demo:<projectKey>
+ *       config:<projectKey>, demo:<projectKey>, reqhist:<projectKey>:<reqId> (observed Notion versions),
+ *       reqhistindex:<projectKey> (list of reqIds with a reqhist key, so resetDemo can clear them),
+ *       notionmeta (non-secret token metadata), admindefaults. The Notion token itself lives in the
+ *       encrypted secret store (kvs.setSecret('notion:token')), never in a plain key.
  */
 'use strict';
 
@@ -17,8 +20,19 @@ function defaultKvs() {
 /** Simple Map-backed KVS stand-in (get/set/delete) for unit tests and dry runs. */
 function createMemoryKvs() {
   const map = new Map();
+  const secrets = new Map();
   return {
     map,
+    secrets,
+    async getSecret(key) {
+      return secrets.has(key) ? structuredClone(secrets.get(key)) : undefined;
+    },
+    async setSecret(key, value) {
+      secrets.set(key, structuredClone(value));
+    },
+    async deleteSecret(key) {
+      secrets.delete(key);
+    },
     async get(key) {
       return map.has(key) ? structuredClone(map.get(key)) : undefined;
     },
@@ -78,6 +92,16 @@ function createMemoKvs(getBase, { track } = {}) {
     async delete(key) {
       memo.delete(key);
       await base().delete(key);
+    },
+    // Secrets bypass the memo entirely: a secret value is never cached in the memo map.
+    getSecret(key) {
+      return base().getSecret(key);
+    },
+    setSecret(key, value) {
+      return base().setSecret(key, value);
+    },
+    deleteSecret(key) {
+      return base().deleteSecret(key);
     },
   };
 }
@@ -162,7 +186,64 @@ function createStore(kvsArg) {
     async setDemo(projectKey, demo) {
       await kvs().set(`demo:${projectKey}`, demo);
     },
+    async getReqHistory(projectKey, reqId) {
+      return (await kvs().get(reqHistKey(projectKey, reqId))) || null;
+    },
+    async setReqHistory(projectKey, reqId, hist) {
+      await kvs().set(reqHistKey(projectKey, reqId), hist);
+    },
+    async getReqHistIndex(projectKey) {
+      const v = await kvs().get(`reqhistindex:${projectKey}`);
+      return Array.isArray(v) ? v : [];
+    },
+    async setReqHistIndex(projectKey, ids) {
+      await kvs().set(`reqhistindex:${projectKey}`, ids);
+    },
+    async getNotionMeta() {
+      return (await kvs().get('notionmeta')) || null;
+    },
+    async setNotionMeta(meta) {
+      await kvs().set('notionmeta', meta);
+    },
+    async deleteNotionMeta() {
+      await kvs().delete('notionmeta');
+    },
+    async getAdminDefaults() {
+      return (await kvs().get('admindefaults')) || null;
+    },
+    async setAdminDefaults(v) {
+      await kvs().set('admindefaults', v);
+    },
+    /** Encrypted secret store (kvs.getSecret / setSecret / deleteSecret). */
+    getSecret: (key) => kvs().getSecret(key),
+    setSecret: (key, value) => kvs().setSecret(key, value),
+    deleteSecret: (key) => kvs().deleteSecret(key),
+    /**
+     * Delete every per-project key written by scans and the demo: demo:, ledger chunks, ledgermeta:,
+     * reqcache:, reqhist:* (via reqhistindex:). config: is kept. Returns the deleted key names.
+     */
+    async clearProjectData(projectKey) {
+      const keys = [`demo:${projectKey}`];
+      const meta = await kvs().get(metaKey(projectKey));
+      const hinted = meta && Number.isInteger(meta.chunks) ? Math.min(Math.max(meta.chunks, 0), MAX_CHUNKS) : 0;
+      // Walk chunks until the first missing one (covers a stale-low hint), at least up to the hint.
+      for (let n = 0; n < MAX_CHUNKS; n++) {
+        if (n >= hinted && (await kvs().get(chunkKey(projectKey, n))) === undefined) break;
+        keys.push(chunkKey(projectKey, n));
+      }
+      keys.push(metaKey(projectKey), `reqcache:${projectKey}`);
+      const idx = await kvs().get(`reqhistindex:${projectKey}`);
+      const ids = Array.isArray(idx) ? idx : [];
+      for (const id of ids) keys.push(reqHistKey(projectKey, id));
+      keys.push(`reqhistindex:${projectKey}`);
+      for (const k of keys) await kvs().delete(k);
+      return keys;
+    },
   };
 }
 
-module.exports = { createStore, createMemoryKvs, createMemoKvs, chunkKey, metaKey, LedgerReadCancelled };
+function reqHistKey(projectKey, reqId) {
+  return `reqhist:${projectKey}:${reqId}`;
+}
+
+module.exports = { createStore, createMemoryKvs, createMemoKvs, chunkKey, metaKey, reqHistKey, LedgerReadCancelled };

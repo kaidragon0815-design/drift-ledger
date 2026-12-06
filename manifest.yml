@@ -43,6 +43,16 @@ modules:
       render: native
       title: Drift Ledger
       label: Drift Ledger
+  # Global admin page (Jira settings → Apps): Notion token + connection test. Admin-only resolvers verify
+  # ADMINISTER as the calling user before any read/write.
+  jira:adminPage:
+    - key: drift-ledger-admin-page
+      resource: adminPage
+      resolver:
+        function: resolver
+      render: native
+      title: Drift Ledger settings
+      icon: resource:icons;drift-ledger.svg
   rovo:agent:
     - key: drift-ledger-agent
       name: Drift Ledger
@@ -187,6 +197,8 @@ resources:
     path: src/frontend/issuePanel.jsx
   - key: issueContext
     path: src/frontend/issueContext.jsx
+  - key: adminPage
+    path: src/frontend/adminPage.jsx
   - key: agent
     path: resource/agent
   - key: icons

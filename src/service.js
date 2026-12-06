@@ -18,6 +18,9 @@ const confluenceAdapter = () => require('./adapters/confluence');
 const notionAdapter = () => require('./adapters/notion');
 const demoLoader = () => require('./demo/loader');
 const { sanitizeMessage } = require('./errors');
+const { createNotionAuth } = require('./notionAuth');
+const { scoreFindings, trend } = require('./engine/health');
+const { observeVersion, withObservedVersion } = require('./engine/history');
 
 const FINDING_ID_RE = /^F-[0-9a-f]{12}$/;
 
@@ -35,6 +38,34 @@ class ProjectAccessError extends Error {
     this.name = 'ProjectAccessError';
     this.code = 'FORBIDDEN';
   }
+}
+
+/** Thrown when an admin-only resolver is called by a user who is not a Jira administrator. */
+class AdminRequiredError extends Error {
+  constructor() {
+    super('Only Jira administrators can change Drift Ledger settings.');
+    this.name = 'AdminRequiredError';
+    this.code = 'FORBIDDEN';
+  }
+}
+
+const RESET_CONFIRM = 'RESET';
+const REQ_ID_KEY_RE = /^REQ-[A-Z0-9_-]{1,60}$/;
+
+/** Replace every occurrence of a secret in a message (defence in depth; adapters never include it). */
+function redact(message, secret) {
+  const m = sanitizeMessage(message);
+  return secret && secret.length >= 8 ? m.split(secret).join('***') : m;
+}
+
+/** Friendly, token-free message for a failed Notion call. */
+function notionErrorMessage(e, token) {
+  const status = e && Number.isInteger(e.status) ? e.status : 0;
+  if (status === 401) return 'Notion rejected the token (HTTP 401). Paste a current internal integration token.';
+  if (status === 403) return 'The integration has no access to this database (HTTP 403). Share the database with the integration (… → Connections).';
+  if (status === 404) return 'Database not found (HTTP 404). Check the id and share the database with the integration (… → Connections).';
+  if (status === 429) return 'Notion rate limit reached (HTTP 429). Try again in a minute.';
+  return redact(e, token);
 }
 
 const ALL_PACK_KEYS = [...PACKS_BY_KEY.keys()];
@@ -82,6 +113,7 @@ function createService(deps = {}) {
   const confluence = () => deps.confluence || confluenceAdapter();
   const notion = () => deps.notion || notionAdapter();
   const clock = deps.clock || (() => new Date().toISOString());
+  const notionAuth = deps.notionAuth || createNotionAuth(store, { env: deps.env || process.env, clock });
 
   // Per-invocation cache (a service instance is created per resolver / action call).
   const access = new Map();
@@ -126,12 +158,19 @@ function createService(deps = {}) {
     const warnings = [];
     // All sources are fetched in parallel; results and warnings keep the configured order.
     const pageIds = config.confluencePageIds || [];
-    const notionWanted = Boolean(config.notionDatabaseId) && notion().isEnabled();
+    const token = config.notionDatabaseId ? await notionAuth.resolveToken() : null;
+    const notionWanted = Boolean(config.notionDatabaseId) && Boolean(token);
     const settled = await timings.track(
       'sources',
       Promise.allSettled([
         ...pageIds.map((pageId) => Promise.resolve().then(() => confluence().fetchRequirementsFromPage(pageId))),
-        ...(notionWanted ? [Promise.resolve().then(() => notion().fetchNotionRequirements(config.notionDatabaseId))] : []),
+        ...(notionWanted
+          ? [
+              Promise.resolve()
+                .then(() => notion().fetchNotionRequirements(config.notionDatabaseId, { token }))
+                .then((reqs) => applyNotionHistory(projectKey, reqs || [], { persist })),
+            ]
+          : []),
       ]),
     );
     pageIds.forEach((pageId, i) => {
@@ -143,13 +182,38 @@ function createService(deps = {}) {
       if (notionWanted) {
         const r = settled[pageIds.length];
         if (r.status === 'fulfilled') requirements.push(...(r.value || []));
-        else warnings.push(`Notion database: ${sanitizeMessage(r.reason)}`);
+        else warnings.push(`Notion database: ${notionErrorMessage(r.reason, token)}`);
       } else {
-        warnings.push('Notion database configured but NOTION_TOKEN is not set; skipped.');
+        warnings.push('Notion database configured but no Notion token is set (Jira settings → Apps → Drift Ledger settings); skipped.');
       }
     }
     if (persist) await store.setReqCache(projectKey, { at: clock(), requirements, warnings });
     return { requirements: [...requirements, ...(await demoRequirements(projectKey))], warnings };
+  }
+
+  /**
+   * Notion has no property history: compare each row with its stored observed history
+   * (reqhist:<pk>:<reqId>) and append a version when (fields, acceptance, status) changed.
+   * persist=false computes the same versions without writing (read-only paths).
+   */
+  async function applyNotionHistory(projectKey, reqs, { persist = true } = {}) {
+    const now = clock();
+    const seen = new Set();
+    const unique = reqs.filter((r) => r && REQ_ID_KEY_RE.test(r.id) && !seen.has(r.id) && seen.add(r.id));
+    const observed = await Promise.all(
+      unique.map(async (r) => {
+        const stored = await store.getReqHistory(projectKey, r.id);
+        const obs = observeVersion(stored, r, now);
+        if (obs.changed && persist) await store.setReqHistory(projectKey, r.id, obs.history);
+        return withObservedVersion(r, obs.history);
+      }),
+    );
+    if (persist && unique.length) {
+      const index = await store.getReqHistIndex(projectKey);
+      const missing = unique.map((r) => r.id).filter((id) => !index.includes(id));
+      if (missing.length) await store.setReqHistIndex(projectKey, [...index, ...missing]);
+    }
+    return observed;
   }
 
   /** Cached requirements, else a live fetch. Never writes KVS (safe for GET actions). */
@@ -161,18 +225,28 @@ function createService(deps = {}) {
 
   async function getOverview({ projectKey }, extra = {}) {
     const pk = await authorize(projectKey);
-    const [config, entries, demo] = await Promise.all([getConfig(pk), store.readLedger(pk), store.getDemo(pk)]);
+    const [config, entries, demo, notionStatus] = await Promise.all([getConfig(pk), store.readLedger(pk), store.getDemo(pk), notionAuth.status()]);
     const state = engine.replay(entries);
     const findings = [...state.values()]
       .filter((s) => s.status !== 'resolved' && s.finding)
       .map(withState)
       .sort(compareFindings);
+    const lastScanAt = engine.lastScanAt(entries);
+    const demoLoaded = Boolean(demo && demo.items && Object.keys(demo.items).length);
     return {
       config,
       summary: engine.summarize(findings),
       findings,
-      lastScanAt: engine.lastScanAt(entries),
-      demoLoaded: Boolean(demo && demo.items && Object.keys(demo.items).length),
+      lastScanAt,
+      demoLoaded,
+      score: scoreFindings(findings),
+      trend: trend(entries),
+      onboarding: {
+        demoLoaded,
+        hasScan: Boolean(lastScanAt),
+        sourcesConfigured: Boolean((config.confluencePageIds && config.confluencePageIds.length) || config.notionDatabaseId),
+        notionConfigured: Boolean(notionStatus && notionStatus.configured),
+      },
       warnings: extra.warnings || [],
     };
   }
@@ -233,7 +307,9 @@ function createService(deps = {}) {
           const st = state.get(f.id);
           return st ? withState({ ...st, finding: f }) : f;
         });
-      return { item: t.item, requirement: t.requirement, versionsBehind: t.versionsBehind, findings };
+      const raw = t.requirement ? requirements.find((r) => r && r.id === t.requirement.id && r.url) : null;
+      const requirement = t.requirement && raw ? { ...t.requirement, url: raw.url } : t.requirement;
+      return { item: t.item, requirement, versionsBehind: t.versionsBehind, findings };
     });
     return { ...result, timings: timings.snapshot() };
   }
@@ -265,9 +341,13 @@ function createService(deps = {}) {
       return { created: [], skipped: [], dryRun: true, findingsPreview: { summary, findings } };
     }
     const pk = await authorize(projectKey);
-    const { created, skipped } = await loadDemoIntoJira({ jira: jira(), store, projectKey: pk, scenario, phase: ph, now: clock() });
-    const overview = await runScan({ projectKey: pk }, { by });
-    return { created, skipped, dryRun: false, findingsPreview: { summary: overview.summary, findings: overview.findings } };
+    const { created, skipped, changed } = await loadDemoIntoJira({ jira: jira(), store, projectKey: pk, scenario, phase: ph, now: clock() });
+    // Idempotent: re-running a scenario/phase that is already loaded changes nothing (no write, no scan),
+    // unless the project was never scanned.
+    let overview = changed ? null : await getOverview({ projectKey: pk });
+    const noop = Boolean(overview && overview.lastScanAt);
+    if (!noop) overview = await runScan({ projectKey: pk }, { by });
+    return { created, skipped, dryRun: false, noop, findingsPreview: { summary: overview.summary, findings: overview.findings } };
   }
 
   async function linkRequirement({ issueKey, requirementId }, { by } = {}) {
@@ -282,8 +362,16 @@ function createService(deps = {}) {
     }
     if (!req) throw new Error(`Requirement ${reqId} not found in configured sources`);
     const now = clock();
-    await jira().setLink(key, { requirementId: reqId, snapshot: buildSnapshot(req, now), linkedAt: now, linkedBy: by || null });
-    return { ok: true };
+    // The snapshot records the requirement version as observed now (for Notion: our observed version).
+    await jira().setLink(key, {
+      requirementId: reqId,
+      snapshot: buildSnapshot(req, now),
+      requirementSource: req.source || null,
+      observedVersion: req.version,
+      linkedAt: now,
+      linkedBy: by || null,
+    });
+    return { ok: true, requirementId: reqId, observedVersion: req.version, source: req.source || null };
   }
 
   async function findFinding(projectKey, findingId) {
@@ -356,7 +444,138 @@ function createService(deps = {}) {
     return { findingId: fid, found: true, status: state.status, explanation: engine.explain(state.finding), suggestedFix: engine.suggestFix(state.finding) };
   }
 
+  // ---- Admin (Jira administrators only) -------------------------------------------------------------
+  let adminCheck = null;
+  /** Verify via api.asUser() (GET /mypermissions?permissions=ADMINISTER) before any admin operation. */
+  async function assertAdmin() {
+    if (!adminCheck) {
+      const client = jira();
+      if (typeof client.isJiraAdmin !== 'function') throw new Error('Admin permission check unavailable');
+      adminCheck = timings.track('authorize', Promise.resolve().then(() => client.isJiraAdmin())).then(Boolean);
+    }
+    let ok;
+    try {
+      ok = await adminCheck;
+    } catch {
+      adminCheck = null;
+      ok = false;
+    }
+    if (!ok) throw new AdminRequiredError();
+  }
+
+  function publicNotionStatus(st) {
+    return { configured: Boolean(st.configured), last4: st.last4 || null, savedAt: st.savedAt || null, savedBy: st.savedBy || null, source: st.source || null };
+  }
+
+  async function getAdminSettings() {
+    await assertAdmin();
+    const [st, defaults] = await Promise.all([notionAuth.status(), store.getAdminDefaults()]);
+    return { notion: publicNotionStatus(st), defaults: { notionDatabaseId: (defaults && defaults.notionDatabaseId) || null } };
+  }
+
+  async function saveNotionToken({ token }, { by } = {}) {
+    await assertAdmin();
+    const saved = await notionAuth.save(token, { by: by || null });
+    return { ok: true, notion: { configured: true, last4: saved.last4, savedAt: saved.savedAt } };
+  }
+
+  async function clearNotionToken() {
+    await assertAdmin();
+    await notionAuth.clear();
+    return { ok: true };
+  }
+
+  /** Read-only Notion query (page_size <= 10). On success the database id becomes the suggested default. */
+  async function testNotionConnection({ databaseId }) {
+    await assertAdmin();
+    const defaults = (await store.getAdminDefaults()) || {};
+    const dbId = String(databaseId || defaults.notionDatabaseId || '').trim();
+    if (!/^[0-9a-f-]{32,36}$/i.test(dbId)) throw new Error('Invalid Notion database id (expected 32 hex characters, dashes optional)');
+    const token = await notionAuth.resolveToken();
+    if (!token) return { ok: false, error: 'No Notion token configured. Save an internal integration token first.', databaseTitle: null, rowCount: 0, sampleRequirementIds: [], warnings: [] };
+    try {
+      const r = await timings.track('notion', notion().testNotionConnection(dbId, { token }));
+      await store.setAdminDefaults({ ...defaults, notionDatabaseId: dbId });
+      return { ok: true, databaseTitle: r.databaseTitle, rowCount: r.rowCount, hasMore: Boolean(r.hasMore), sampleRequirementIds: r.sampleRequirementIds, warnings: r.warnings || [] };
+    } catch (e) {
+      return { ok: false, error: notionErrorMessage(e, token), databaseTitle: null, rowCount: 0, sampleRequirementIds: [], warnings: [] };
+    }
+  }
+
+  /**
+   * Delete the demo: ONLY issues that are recorded in demo:<pk> AND still carry the drift-ledger-demo
+   * label (checked live) are deleted, as the calling user. Then demo:, ledger chunks, ledgermeta:,
+   * reqcache:, reqhist: of the project are cleared (config: is kept). Requires confirm === 'RESET'.
+   * Issues whose deletion failed stay recorded in demo:<pk> so a retry can remove them.
+   */
+  async function resetDemo({ projectKey, confirm }) {
+    if (confirm !== RESET_CONFIRM) throw new Error(`Type ${RESET_CONFIRM} to confirm: this deletes the demo issues and clears the Drift Ledger data of the project.`);
+    const pk = await authorize(projectKey);
+    const { DEMO_LABEL } = demoLoader();
+    const demo = (await store.getDemo(pk)) || {};
+    const recorded = [...new Set(Object.values(demo.items || {}).map(String))];
+    const deleted = [];
+    const kept = [];
+    const missing = [];
+    const failed = [];
+    const reasons = {};
+    for (const key of recorded) {
+      if (projectKeyOf(key) !== pk) {
+        kept.push(key);
+        reasons[key] = 'not in this project';
+        continue;
+      }
+      let item;
+      try {
+        item = await jira().getWorkItem(key);
+      } catch (e) {
+        if (e && e.status === 404) {
+          missing.push(key);
+          continue;
+        }
+        kept.push(key);
+        failed.push(key);
+        reasons[key] = sanitizeMessage(e);
+        continue;
+      }
+      if (!(item.labels || []).includes(DEMO_LABEL)) {
+        kept.push(key);
+        reasons[key] = `label ${DEMO_LABEL} was removed`;
+        continue;
+      }
+      try {
+        const r = await jira().deleteIssue(key);
+        if (r === 'deleted') deleted.push(key);
+        else if (r === 'missing') missing.push(key);
+        else {
+          kept.push(key);
+          failed.push(key);
+          reasons[key] = 'no permission to delete issues';
+        }
+      } catch (e) {
+        kept.push(key);
+        failed.push(key);
+        reasons[key] = sanitizeMessage(e);
+      }
+    }
+    const kvsCleared = await store.clearProjectData(pk);
+    if (failed.length) {
+      const items = Object.fromEntries(Object.entries(demo.items || {}).filter(([, k]) => failed.includes(k)));
+      await store.setDemo(pk, { items, scenarios: {}, requirements: [], resetPending: true });
+    }
+    const result = { ok: failed.length === 0, deleted, kept, missing, reasons, kvsCleared };
+    if (failed.length) {
+      result.error = sanitizeMessage(`Could not delete ${failed.map((k) => `${k} (${reasons[k]})`).join(', ')}; they stay recorded so Reset demo can be retried.`);
+    }
+    return result;
+  }
+
   return {
+    getAdminSettings,
+    saveNotionToken,
+    clearNotionToken,
+    testNotionConnection,
+    resetDemo,
     getConfig,
     getOverview,
     runScan,
@@ -373,4 +592,4 @@ function createService(deps = {}) {
   };
 }
 
-module.exports = { createService, normalizeConfig, assertFindingId, ProjectAccessError, FINDING_ID_RE, DEFAULT_CONFIG, ALL_PACK_KEYS };
+module.exports = { createService, normalizeConfig, assertFindingId, ProjectAccessError, AdminRequiredError, FINDING_ID_RE, DEFAULT_CONFIG, ALL_PACK_KEYS, RESET_CONFIRM, redact };
