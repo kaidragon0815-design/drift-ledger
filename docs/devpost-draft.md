@@ -1,7 +1,9 @@
 <!-- Drift Ledger — Devpost submission draft (English). Created 2026-12-06. DRAFT: replace every [TODO] with verified facts before submitting. Do not claim anything not demonstrated in the video or the deployed app. -->
 # Drift Ledger
 
-**Tagline:** An evidence-backed ledger of where Jira work has drifted from the brief, drawing, proof or policy it was built against — deterministic, no AI guesswork.
+**Tagline (draft):** Know which Jira work was built against an old version of the brief — with proof.
+
+**Previous tagline:** An evidence-backed ledger of where Jira work has drifted from the brief, drawing, proof or policy it was built against — deterministic, no AI guesswork.
 
 **Category:** Apps for Business Teams
 **Bonus prizes targeted:** Best Rovo Agent · Best app with Atlassian MCP · [TODO: Teamwork Graph only if implemented]
@@ -9,18 +11,18 @@
 **Test site / install link:** [TODO]
 
 ## Inspiration
-Business teams rarely fail because nobody wrote the requirement down. They fail because the requirement changed *after* the work started and nobody downstream noticed. A cosmetics campaign brief moves the discount from 20% to 25% after the banner is already approved. A mold shop machines a cavity against drawing Rev C while ECO-0417 made Rev D effective. A print plant makes plates from proof v3 when the client approved v4. An insurance broker sends a quote using last quarter's policy terms. In every case the source of truth (a Confluence page, sometimes a Notion database) and the Jira work item silently disagree, and the cost shows up as rework, scrap, reprints or a compliance issue.
+Business teams write the brief in one tool and do the work in another. The brief changes after the work has started — and nobody downstream finds out. A cosmetics team moves its 12.12 discount from 20% to 25% in the Notion campaign brief on Friday evening; the hero banner in Jira was already approved at 20%. A mold shop machines a cavity against drawing Rev C after ECO-0417 made Rev D effective. A print plant makes plates from proof v3 when the client approved v4. A broker quotes last quarter's policy terms. Each time, the source of truth and the Jira work item silently disagree, and the cost shows up as rework, scrap, reprints or a compliance problem.
+
+Plenty of tools sync Notion and Jira. None of them can tell you *which work was built against an older version of the requirement* — and prove it.
 
 ## What it does
-- **Ledger, not a dashboard.** Drift Ledger records every drift finding as an append-only entry with evidence: which field, expected vs actual value, when it changed and who changed it. Findings are opened, acknowledged and resolved — never silently overwritten.
-- **Deterministic rules.** Six core rules (requirement changed after work started, key-field mismatch, done-but-deprecated, orphan work item, uncovered requirement, acceptance criteria changed) plus industry **rule packs**:
-  - Campaign brief (e-commerce): offer price / discount / claim copy changed after creative was done.
-  - Mold drawing revision / ECO: work referencing a superseded drawing revision.
-  - Print approved proof: production referencing a proof version that is not the approved one.
-  - Insurance effective terms: case documents using terms that were not effective on the case date.
-- **Zero-setup demo.** "Load demo" runs all four scenarios in preview mode without writing to Jira, or creates real demo work items after explicit confirmation.
-- **Three doors, one engine.** A Jira project page, an issue panel and a compact issue-context summary (UI Kit), a Rovo agent that only reports what the ledger proves and asks before writing, and a `rovo:mcp` server exposing read-only tools (`list-drift`, `explain-drift`, `trace-issue`) to external MCP clients.
-- **Sources.** Confluence pages (requirement table) out of the box; Notion database as an optional source.
+- **Version-aware drift detection.** Every Jira work item is pinned to the requirement version it was built against. When the requirement changes in Notion or Confluence, Drift Ledger shows exactly which work is now behind: field, built-against value, now-required value, when it changed, who changed it, and a link back to the source.
+- **Notion as a first-class source** (plus Confluence out of the box). Notion has no property-history API, so Drift Ledger records its own version snapshots on every scan. The Notion token is entered once by a Jira admin, stored in Forge encrypted secret storage and never shown again.
+- **Deterministic rules, not AI guesses.** Seven core rules (changed after work started, key-field mismatch, done-but-deprecated, orphan work, uncovered requirement, acceptance changed, dangling link) and four **industry rule packs** that understand *effective versions*: campaign briefs, mold drawing revisions / ECOs, approved print proofs, and insurance policy terms.
+- **An append-only ledger.** Findings are opened, acknowledged and resolved — never silently overwritten — so the history is auditable.
+- **Drift Score and trend.** A 0–100 score with a plain formula, counts by severity and pack, and what changed since the last scan.
+- **Built for a 10-minute evaluation.** Load demo (preview or real, idempotent), Reset demo (removes only demo-labelled issues), a first-run checklist, and a judge guide (JUDGES.md).
+- **Three doors, one engine.** Jira project page, issue panel and issue-context summary (UI Kit); a Rovo agent that only reports what the ledger proves and asks before writing; and a `rovo:mcp` server with read-only tools (`list-drift`, `explain-drift`, `trace-issue`).
 
 ## How we built it
 - Atlassian Forge, Node.js 24 runtime, UI Kit (`@forge/react`), `@forge/resolver`, Forge KVS.
@@ -33,7 +35,7 @@ Business teams rarely fail because nobody wrote the requirement down. They fail 
 - Designing findings that are stable across scans (stable IDs from rule + requirement + work item + evidence key) so the ledger stays idempotent.
 - Rovo action constraints (at most 10 inputs, `context` is reserved) and falling back to the deterministic Atlassian context instead of trusting LLM-extracted inputs.
 - Multi-app compatibility (Jira required, Confluence optional) so the agent and tools can read Confluence requirement pages.
-- Issue panel latency: the first live open took ~10–15 s. We cut `getIssueTrace` from 6 serial round trips (3-chunk ledger) to ≤2 by starting the permission check, the issue read and all KVS reads in parallel, while still returning nothing before authorization succeeds. In a fake-latency benchmark: 254 ms → 85 ms. [TODO: live timing after redeploy]
+- Issue panel latency: the first live open took ~10–15 s. We cut `getIssueTrace` from 6 serial round trips (3-chunk ledger) to ≤2 by starting the permission check, the issue read and all KVS reads in parallel, while still returning nothing before authorization succeeds. In a fake-latency benchmark: 254 ms → 85 ms. Live (development 2.1.0): the resolver itself takes 0.3–1.5 s; the rest of the first open is Forge function cold start and UI Kit loading, so we render a skeleton first and recommend a warm-up.
 - Discoverability: in team-managed projects the project page must be added to the tab bar (**+ → Apps → Add to navigation**), and the issue panel sits behind **View app actions**. We added a compact `jira:issueContext` summary that appears in the issue view's context area.
 
 ## Accomplishments that we're proud of

@@ -1,27 +1,25 @@
-<!-- Drift Ledger — demo video script (target 3:45, hard limit < 5:00). Created 2026-12-06. Rules: English voice-over/captions; show only Atlassian UI and our own app; fictional brands only (Lumina Skin, Kestrel Molds, Inkwell Print, Harbor Mutual); do not show third-party logos (Notion, Microsoft, etc.) without permission — refer to "an optional external database source" on screen. -->
-# Demo video script (≈3:45)
+<!-- Drift Ledger — demo video script, story version (target 4:15, hard limit < 5:00). Created 2026-12-06. English voice-over + burned-in captions. Fictional brands only (Lumina Skin, Kestrel Molds, Inkwell Print, Harbor Mutual). Do not show third-party logos (including Notion's) beyond what appears incidentally in a browser tab; prefer cropping the Notion page body; say "a Notion database" in voice-over only. [TODO: confirm with the user whether showing Notion UI is acceptable under the Codegeist trademark rule; if not, crop to the table body.] -->
+# Demo video script — "The 12.12 discount nobody told design about" (≈4:15)
 
-## Before recording: setup (once per site/project)
+## Before recording (warm-up, hides Forge cold start)
+1. Open the dev site in the recording browser, signed in. Open the DL project → Drift Ledger tab, wait for it to render. Open DL-1 issue panel once and close it. (Forge functions are now warm for ~5–15 min.)
+2. Reset demo (type RESET), then load demo **Phase 1** for real (not preview). Run scan once so the ledger has a baseline.
+3. In the Notion demo database, make sure REQ-N01 shows the v1 values (discount 20 %, price 1280, launch 2026-12-12) and that a scan recorded v1. Link DL-1 ("Hero banner") to REQ-N01 and move it to Done.
+4. Close other tabs/notifications; hide bookmarks bar; 1920×1080; browser zoom 110 %.
 
-1. **Project template:** create a **team-managed Scrum** software project (Kanban also works) with key `DL`. Its default *To Do / In Progress / Done* workflow is what the live demo loader transitions through.
-2. **Install** the app on the site (development environment).
-3. **Add the project page to the tab bar.** In team-managed projects the Drift Ledger tab is not shown until you add it, and the deep URL 404s before that: open the project → **+** in the tab bar → **Apps** → **Drift Ledger** → **Add to navigation**. In company-managed projects (not verified by us) the tab may appear automatically. Otherwise use the same step.
-4. **Load demo data (write mode):** Drift Ledger tab → **Load demo** → uncheck *Preview only* → type `CONFIRM` → Phase 1, then again with Phase 2. Expect 55 findings and issues DL-1 … DL-12 (observed on our dev site).
-5. **Issue view:** the compact **Drift Ledger** summary shows in the right-hand context area. The full panel opens from **View app actions** next to the issue title → **Drift Ledger**.
-6. **Rovo segment:** needs a site with Rovo Chat. Our free dev site does not offer it, so record this part on a Rovo-enabled site [TODO: confirm site] or drop the segment.
-7. If anything is missing, see README → *Troubleshooting*.
-
-## Script
+## Shot list
 
 | Time | Screen | Voice-over |
 |---|---|---|
-| 0:00–0:25 | Title card → a Confluence campaign brief page | "Requirements don't get lost. They change after the work starts — and nobody downstream notices. Drift Ledger catches that, with evidence." |
-| 0:25–0:50 | Jira project → Drift Ledger tab → Load demo modal, "Preview only" checked | "No setup: load four demo scenarios — a cosmetics campaign, a mold drawing ECO, a print approved proof and insurance policy terms. Preview mode writes nothing to Jira." |
-| 0:50–1:30 | Phase 1 → ledger shows requirements, linked work items, an orphan task and an uncovered requirement | "Every work item is pinned to the requirement version it was built against." |
-| 1:30–2:15 | Phase 2 (requirements change) → Run scan → findings table: discount 20%→25% after banner done; Rev C vs Rev D; proof v3 vs approved v4; terms 2026.1 vs 2026.2 | "Each finding is a ledger entry: field, expected, actual, when and who. Six core rules plus industry rule packs. Fully deterministic — no AI guesswork." |
-| 2:15–2:35 | Issue view → compact Drift Ledger context (right side: severity counts, "1 version behind") → View app actions → Drift Ledger panel on the CNC machining task; click "Show more" on one evidence cell | "Inside the issue, the team sees it is one revision behind and why." |
-| 2:35–3:05 | Rovo chat: "Which work items drifted this week?" → agent answers from list-drift → "Create a fix task" → agent asks for confirmation → confirm | "The Rovo agent only reports what the ledger proves, and never writes without confirmation." |
-| 3:05–3:30 | External MCP client calling list-drift / trace-issue against https://mcp.atlassian.com/forge/<appId> (blur personal data) | "The same read-only tools are exposed through Atlassian MCP, so coding and ops agents check drift before they act." |
-| 3:30–3:45 | Architecture slide + what's next | "One engine, three doors. Drift Ledger — keep work honest to the brief." |
+| 0:00–0:20 | Black title card: "Friday 6 pm. The 12.12 discount changed. Design shipped the banner anyway." → cut to Notion brief table (cropped), cursor changes discountPct 20 → 25 and offerPrice 1280 → 1200 | "Business teams write the brief in one tool and do the work in Jira. When the brief changes after work starts, nobody downstream finds out — until the banner is wrong, the plates are made, or the quote uses last quarter's terms." |
+| 0:20–0:40 | Jira DL board: "Hero banner — 25% off?" no, card still says 20 %, status Done | "This hero banner was approved against version 1 of the brief. It's already done." |
+| 0:40–1:10 | Drift Ledger tab → Run scan → Drift Score drops (e.g. 84 Watch → 41 At risk), trend "+4 new since 17:58" | "Drift Ledger keeps an append-only ledger of where work drifted from the requirement it was built against. One scan, and the score tells the team where they stand." |
+| 1:10–1:50 | Findings table: CAMPAIGN_CREATIVE_STALE (high) "discountPct: built against 20 → now required 25", changedAt, changedBy, **Open in Notion** link; Show more expands acceptance change | "Every finding is evidence, not a guess: which field, what the work was built against, what is required now, when it changed and who changed it — with a link straight back to the brief. Deterministic rules, no AI judgement, so the same data always gives the same answer." |
+| 1:50–2:15 | Open DL-1 → right sidebar "Drift Ledger: 1 high · 1 version behind" → View app actions → panel | "Inside the work item, the designer sees it is one version behind and exactly why." |
+| 2:15–2:40 | Finding → Create fix task → confirm modal → new issue with evidence in description | "One click turns the finding into a fix task with the evidence attached. Nothing is written without confirmation." |
+| 2:40–3:20 | Load demo Phase 2 (already-recorded) or switch filter by pack: mold-eco "drawingRev: built against Rev C → now Rev D (ECO-0417)", print-proof "approved proof v3 → v4", insurance "terms 2026.1 → 2026.2 effective 12/01" | "The same ledger works far beyond marketing. Rule packs understand effective versions: a mold drawing revision, an approved print proof, insurance policy terms. That's where drift costs real money — scrap, reprints, compliance." |
+| 3:20–3:45 | Jira settings → Apps → Drift Ledger settings: "Notion · configured · ends in ••••", Test connection → 5 rows | "Admins connect a Notion database with a read-only integration. The token is kept in Forge encrypted storage and never shown again. Confluence pages work out of the box." |
+| 3:45–4:05 | Architecture slide: one engine → Jira UI · Rovo agent (confirm before write) · MCP (read-only tools) | "One engine, three doors: the Jira UI, a Rovo agent that only reports what the ledger proves, and read-only tools for any MCP client." [TODO: only claim live Rovo/MCP if tested on a Rovo-enabled site; otherwise say 'built for' and show the manifest/agent config briefly] |
+| 4:05–4:15 | End card: "Drift Ledger — keep work honest to the brief." + Amiba Studio / team name [TODO] | — |
 
-Recording checklist: hide email/avatars of real people; use the dev site with demo data only; 1080p; captions burned in; upload as Public on YouTube; final length < 5:00.
+Recording checklist: no real people's names/avatars (use the demo user only); no email addresses visible; captions burned in; total < 5:00; upload to YouTube as Public; put the URL in Devpost.
