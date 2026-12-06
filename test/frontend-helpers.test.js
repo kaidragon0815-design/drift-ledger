@@ -148,3 +148,139 @@ test('truncateText: grapheme-safe for ZWJ family emoji and flags (when Intl.Segm
   assert.equal(textUnits(t).length, 4);
   assert.equal(truncateText('🇹🇼🇹🇼🇹🇼', 2), '🇹🇼…', 'flag not split into regional indicators');
 });
+
+test('scoreView: maps Healthy/Watch/At risk to success/moved/removed and tolerates missing fields', async () => {
+  const { scoreView, computeFallbackScore, DEFAULT_SCORE_FORMULA } = await helpers();
+
+  const healthy = scoreView({ value: 92, label: 'Healthy', formula: 'Custom formula' });
+  assert.deepEqual(healthy, {
+    available: true,
+    value: 92,
+    displayValue: '92',
+    label: 'Healthy',
+    appearance: 'success',
+    formula: 'Custom formula',
+  });
+
+  const watch = scoreView({ value: 65, label: 'Watch' });
+  assert.equal(watch.appearance, 'moved');
+  assert.equal(watch.label, 'Watch');
+  assert.equal(watch.formula, DEFAULT_SCORE_FORMULA);
+
+  const atRisk = scoreView({ value: 20, label: 'At risk' });
+  assert.equal(atRisk.appearance, 'removed');
+  assert.equal(atRisk.label, 'At risk');
+
+  // Clamping and derived label when label is omitted or invalid
+  const clampedHigh = scoreView({ value: 145 });
+  assert.equal(clampedHigh.value, 100);
+  assert.equal(clampedHigh.label, 'Healthy');
+  assert.equal(clampedHigh.appearance, 'success');
+
+  const clampedLow = scoreView({ value: -12, label: 'Unknown' });
+  assert.equal(clampedLow.value, 0);
+  assert.equal(clampedLow.label, 'At risk');
+  assert.equal(clampedLow.appearance, 'removed');
+
+  // Missing or invalid score payloads
+  for (const bad of [null, undefined, {}, { value: '80' }, { value: Number.NaN }]) {
+    const res = scoreView(bad);
+    assert.equal(res.available, false);
+    assert.equal(res.value, null);
+    assert.equal(res.displayValue, '—');
+    assert.equal(res.appearance, 'default');
+  }
+
+  // Fallback score matches contract formula (acknowledged counts half, floor 0)
+  const fb = computeFallbackScore([
+    { severity: 'high', status: 'open' }, // -15
+    { severity: 'medium', status: 'acknowledged' }, // -2.5
+    { severity: 'low', status: 'open' }, // -1
+    { severity: 'high', status: 'resolved' }, // 0
+  ]);
+  assert.equal(fb.value, 82); // round(100 - 18.5) = 82
+  assert.equal(fb.label, 'Healthy');
+});
+
+test('trendText: formats new/resolved counts, timestamp, and optional score delta', async () => {
+  const { trendText } = await helpers();
+
+  assert.equal(trendText(null), null);
+  assert.equal(trendText(undefined), null);
+  assert.equal(trendText({ previousScanAt: null, openedSinceLast: 2, resolvedSinceLast: 1, scoreDelta: -15 }), null);
+
+  assert.equal(
+    trendText({
+      previousScanAt: '2026-12-06T08:30:00.000Z',
+      openedSinceLast: 3,
+      resolvedSinceLast: 1,
+      scoreDelta: -15,
+    }),
+    '+3 new, -1 resolved since 2026-12-06 08:30 UTC (score -15)',
+  );
+
+  assert.equal(
+    trendText({
+      previousScanAt: '2026-12-06T08:30:00.000Z',
+      openedSinceLast: 0,
+      resolvedSinceLast: 2,
+      scoreDelta: 20,
+    }),
+    '+0 new, -2 resolved since 2026-12-06 08:30 UTC (score +20)',
+  );
+
+  assert.equal(
+    trendText({
+      previousScanAt: '2026-12-06T08:30:00.000Z',
+      openedSinceLast: 0,
+      resolvedSinceLast: 0,
+      scoreDelta: 0,
+    }),
+    '+0 new, -0 resolved since 2026-12-06 08:30 UTC (score 0)',
+  );
+
+  assert.equal(
+    trendText({
+      previousScanAt: '2026-12-06T08:30:00.000Z',
+      openedSinceLast: 1,
+      resolvedSinceLast: 0,
+      scoreDelta: null,
+    }),
+    '+1 new, -0 resolved since 2026-12-06 08:30 UTC',
+  );
+});
+
+test('evidenceLink and evidenceView: preserve safe Notion URLs and reject non-http(s) schemes', async () => {
+  const { evidenceLink, evidenceView } = await helpers();
+
+  const notionEv = {
+    field: 'offerPrice',
+    expected: 99,
+    actual: 89,
+    changedAt: '2026-12-06T09:00:00.000Z',
+    changedBy: 'alice',
+    source: 'notion',
+    url: 'https://www.notion.so/abcdef0123456789abcdef0123456789',
+  };
+  assert.deepEqual(evidenceLink(notionEv), {
+    url: 'https://www.notion.so/abcdef0123456789abcdef0123456789',
+    label: 'Open in Notion',
+  });
+
+  // Notion domain without explicit source still labels as Open in Notion
+  assert.deepEqual(
+    evidenceLink({ field: 'status', expected: 'a', actual: 'b', url: 'https://notion.so/page123' }),
+    { url: 'https://notion.so/page123', label: 'Open in Notion' },
+  );
+
+  // Rejects javascript: or malformed URLs
+  assert.equal(evidenceLink({ field: 'x', expected: 1, actual: 2, source: 'notion', url: 'javascript:alert(1)' }), null);
+  assert.equal(evidenceLink({ field: 'x', expected: 1, actual: 2 }), null);
+
+  const view = evidenceView([notionEv, ev('discountPct', '10%', '15%')]);
+  assert.equal(view.items.length, 2);
+  assert.equal(view.items[0].url, notionEv.url);
+  assert.equal(view.items[0].linkLabel, 'Open in Notion');
+  assert.equal(view.items[1].url, null);
+  assert.equal(view.items[1].linkLabel, null);
+});

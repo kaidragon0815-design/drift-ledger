@@ -5,7 +5,7 @@
  * Created 2026-12-06.
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Button, Heading, Inline, Lozenge, Spinner, Stack, Text } from '@forge/react';
+import { Button, Heading, Inline, Link, Lozenge, Spinner, Stack, Text } from '@forge/react';
 import { invoke } from '@forge/bridge';
 import { errorMessage, evidenceView } from './helpers.jsx';
 
@@ -86,14 +86,22 @@ export function TraceSkeleton({ issueKey, compact = false }) {
   );
 }
 
-/** Evidence lines for one finding: max 2 lines of ~90 chars collapsed, with a per-finding toggle. */
+/** Evidence lines for one finding: max 2 lines of ~90 chars collapsed, with a per-finding toggle and source links. */
 export function EvidenceCell({ findingId, evidence, expanded, onToggle }) {
   const view = evidenceView(evidence, { expanded: Boolean(expanded) });
   return (
     <Stack space="space.050">
-      {view.lines.map((line, idx) => (
+      {view.items.map((item, idx) => (
         <Text key={`${findingId}-ev-${idx}`} size="small">
-          {line}
+          {item.text}
+          {item.url ? (
+            <>
+              {' · '}
+              <Link href={item.url} openNewTab>
+                {item.linkLabel || 'Open in Notion'}
+              </Link>
+            </>
+          ) : null}
         </Text>
       ))}
       {view.canToggle ? (

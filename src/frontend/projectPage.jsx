@@ -12,7 +12,9 @@ import ForgeReconciler, {
   DynamicTable,
   Form,
   Heading,
+  Icon,
   Inline,
+  Link,
   Lozenge,
   Modal,
   ModalBody,
@@ -26,6 +28,7 @@ import ForgeReconciler, {
   Stack,
   Text,
   Textfield,
+  Tooltip,
   useProductContext,
   xcss,
 } from '@forge/react';
@@ -35,16 +38,20 @@ import {
   DEMO_SCENARIO_OPTIONS,
   JIRA_WRITE_CONFIRM_PHRASE,
   PACK_OPTIONS,
+  RESET_DEMO_CONFIRM_PHRASE,
+  computeFallbackScore,
   errorMessage,
+  evidenceView,
   findingStatusAppearance,
-  formatEvidenceLines,
   formatTimestamp,
   packLabel,
   parseConfluenceIds,
+  scoreView,
   severityAppearance,
   severityLabel,
   severityRank,
   toggleExpanded,
+  trendText,
 } from './helpers.jsx';
 import { EvidenceCell } from './issueTrace.jsx';
 
@@ -70,6 +77,24 @@ const summaryCardStyle = xcss({
   padding: 'space.200',
   minWidth: '150px',
   flexGrow: 1,
+});
+
+const heroCardStyle = xcss({
+  backgroundColor: 'elevation.surface.raised',
+  borderColor: 'color.border',
+  borderStyle: 'solid',
+  borderWidth: 'border.width',
+  borderRadius: 'radius.medium',
+  padding: 'space.300',
+});
+
+const checklistBoxStyle = xcss({
+  backgroundColor: 'elevation.surface',
+  borderColor: 'color.border',
+  borderStyle: 'solid',
+  borderWidth: 'border.width',
+  borderRadius: 'radius.medium',
+  padding: 'space.200',
 });
 
 const FINDINGS_HEAD = {
@@ -102,6 +127,7 @@ function ProjectPageApp() {
 
   // Dry-run demo preview state (when set, displays preview without mutating live ledger)
   const [previewData, setPreviewData] = useState(null);
+  const [heroPreviewLoading, setHeroPreviewLoading] = useState(false);
 
   // Settings form state
   const [confluenceIdsInput, setConfluenceIdsInput] = useState('');
@@ -119,6 +145,12 @@ function ProjectPageApp() {
   const [demoConfirmText, setDemoConfirmText] = useState('');
   const [demoSubmitting, setDemoSubmitting] = useState(false);
   const [demoModalError, setDemoModalError] = useState(null);
+
+  // Reset demo modal state
+  const [resetModalOpen, setResetModalOpen] = useState(false);
+  const [resetConfirmText, setResetConfirmText] = useState('');
+  const [resetSubmitting, setResetSubmitting] = useState(false);
+  const [resetError, setResetError] = useState(null);
 
   // Acknowledge modal state
   const [ackTarget, setAckTarget] = useState(null);
@@ -234,6 +266,7 @@ function ProjectPageApp() {
           phase: phaseNum,
           summary: previewSummary,
           findings: previewFindings,
+          score: res?.findingsPreview?.score || null,
         });
         setBanner({
           appearance: 'information',
@@ -259,6 +292,97 @@ function ProjectPageApp() {
       setDemoModalError(errorMessage(err, 'Failed to load demo scenario.'));
     } finally {
       setDemoSubmitting(false);
+    }
+  };
+
+  const handleQuickDemoPreview = async () => {
+    if (!projectKey || heroPreviewLoading) return;
+    setHeroPreviewLoading(true);
+    setError(null);
+    setBanner(null);
+    try {
+      const res = await invoke('loadDemo', {
+        projectKey,
+        scenario: 'all',
+        phase: 2,
+        dryRun: true,
+      });
+      const previewSummary = res?.findingsPreview?.summary || {
+        total: 0,
+        bySeverity: { high: 0, medium: 0, low: 0 },
+        byPack: {},
+      };
+      const previewFindings = Array.isArray(res?.findingsPreview?.findings) ? res.findingsPreview.findings : [];
+      setPreviewData({
+        scenario: 'all',
+        phase: 2,
+        summary: previewSummary,
+        findings: previewFindings,
+        score: res?.findingsPreview?.score || null,
+      });
+      setBanner({
+        appearance: 'information',
+        title: 'Demo preview generated (no Jira writes)',
+        body: `Previewing all scenarios (phase 2): ${previewSummary.total} finding(s) detected in memory.`,
+      });
+    } catch (err) {
+      setError(errorMessage(err, 'Failed to load demo preview.'));
+    } finally {
+      setHeroPreviewLoading(false);
+    }
+  };
+
+  const openResetModal = () => {
+    setResetConfirmText('');
+    setResetError(null);
+    setResetModalOpen(true);
+  };
+
+  const closeResetModal = () => {
+    if (resetSubmitting) return;
+    setResetModalOpen(false);
+    setResetConfirmText('');
+    setResetError(null);
+  };
+
+  const handleResetDemo = async () => {
+    if (!projectKey || resetSubmitting) return;
+    if (resetConfirmText.trim() !== RESET_DEMO_CONFIRM_PHRASE) {
+      setResetError(`Type ${RESET_DEMO_CONFIRM_PHRASE} to confirm resetting demo data.`);
+      return;
+    }
+    setResetSubmitting(true);
+    setResetError(null);
+    setError(null);
+    try {
+      const res = await invoke('resetDemo', {
+        projectKey,
+        confirm: RESET_DEMO_CONFIRM_PHRASE,
+      });
+      if (res && res.ok === false) {
+        setResetError(res.error || 'Could not reset demo data.');
+        return;
+      }
+      const deletedKeys = Array.isArray(res?.deleted) ? res.deleted : [];
+      const keptKeys = Array.isArray(res?.kept) ? res.kept : [];
+      const deletedMsg =
+        deletedKeys.length > 0
+          ? `Deleted demo issues: ${deletedKeys.join(', ')}.`
+          : 'No demo Jira issues needed deletion; demo state and ledger cache were cleared.';
+      const keptMsg = keptKeys.length > 0 ? ` Kept (label removed): ${keptKeys.join(', ')}.` : '';
+      setResetModalOpen(false);
+      setResetConfirmText('');
+      setPreviewData(null);
+      setBanner({
+        appearance: 'success',
+        title: `Demo reset for ${projectKey}`,
+        body: `${deletedMsg}${keptMsg}`,
+      });
+      await loadOverview({ silent: true });
+    } catch (err) {
+      setResetError(errorMessage(err, 'Failed to reset demo data.'));
+    } finally {
+      setResetSubmitting(false);
     }
   };
 
@@ -408,6 +532,25 @@ function ProjectPageApp() {
       ? overview.findings
       : [];
 
+  const onboarding = {
+    demoLoaded: Boolean(overview?.onboarding?.demoLoaded ?? overview?.demoLoaded),
+    hasScan: Boolean(overview?.onboarding?.hasScan ?? overview?.lastScanAt),
+    sourcesConfigured: Boolean(
+      overview?.onboarding?.sourcesConfigured ??
+        ((Array.isArray(overview?.config?.confluencePageIds) && overview.config.confluencePageIds.length > 0) ||
+          Boolean(overview?.config?.notionDatabaseId)),
+    ),
+    notionConfigured: Boolean(overview?.onboarding?.notionConfigured),
+  };
+
+  const isEmptyState = !loading && !isPreviewMode && activeFindings.length === 0 && !onboarding.hasScan;
+
+  const rawScore = isPreviewMode
+    ? previewData.score || computeFallbackScore(activeFindings)
+    : overview?.score || (onboarding.hasScan || activeFindings.length > 0 ? computeFallbackScore(activeFindings) : null);
+  const scoreInfo = scoreView(rawScore);
+  const trendLine = isPreviewMode ? null : trendText(overview?.trend);
+
   const packEntries = Object.entries(activeSummary.byPack || {}).sort((a, b) => b[1] - a[1]);
 
   const rows = activeFindings.map((finding) => {
@@ -491,6 +634,7 @@ function ProjectPageApp() {
   });
 
   const demoWriteBlocked = !demoDryRun && demoConfirmText.trim().toUpperCase() !== JIRA_WRITE_CONFIRM_PHRASE;
+  const resetConfirmBlocked = resetConfirmText.trim() !== RESET_DEMO_CONFIRM_PHRASE;
 
   return (
     <Box xcss={pageStyle}>
@@ -501,7 +645,7 @@ function ProjectPageApp() {
             <Inline space="space.100" alignBlock="center" shouldWrap>
               <Heading size="large">Drift Ledger</Heading>
               <Lozenge appearance="inprogress">{projectKey}</Lozenge>
-              {overview?.demoLoaded ? <Lozenge appearance="new">Demo loaded</Lozenge> : null}
+              {onboarding.demoLoaded ? <Lozenge appearance="new">Demo loaded</Lozenge> : null}
               {isPreviewMode ? <Lozenge appearance="moved">Preview mode</Lozenge> : null}
             </Inline>
             <Text size="small" color="color.text.subtle">
@@ -521,6 +665,11 @@ function ProjectPageApp() {
             <Button appearance="default" isDisabled={loading || scanning} onClick={openDemoModal}>
               Load demo
             </Button>
+            {onboarding.demoLoaded ? (
+              <Button appearance="warning" isDisabled={loading || scanning} onClick={openResetModal}>
+                Reset demo
+              </Button>
+            ) : null}
             <Button
               appearance="subtle"
               isDisabled={loading || scanning}
@@ -583,114 +732,257 @@ function ProjectPageApp() {
           </Box>
         ) : (
           <>
-            {/* Summary cards */}
-            <Stack space="space.150">
-              <Inline space="space.200" shouldWrap>
-                <Box xcss={summaryCardStyle}>
+            {/* Empty-state hero when there are no findings and no scan */}
+            {isEmptyState ? (
+              <Box xcss={heroCardStyle}>
+                <Stack space="space.250">
                   <Stack space="space.100">
-                    <Text size="small" weight="semibold">
-                      Total findings
+                    <Heading size="xlarge">See where work drifted from the brief</Heading>
+                    <Text>
+                      Drift Ledger compares Jira work items against your Confluence pages and Notion requirement
+                      databases, surfacing evidence-backed drift before launch.
                     </Text>
-                    <Inline space="space.100" alignBlock="center">
-                      <Heading size="medium">{activeSummary.total ?? 0}</Heading>
-                      <Badge appearance="primary" max={false}>
-                        {activeSummary.total ?? 0}
-                      </Badge>
+                    <Inline space="space.150" alignBlock="center" shouldWrap>
+                      <Button
+                        appearance="primary"
+                        isDisabled={heroPreviewLoading || scanning}
+                        onClick={handleQuickDemoPreview}
+                      >
+                        {heroPreviewLoading ? 'Loading demo preview...' : 'Load demo (preview)'}
+                      </Button>
+                      <Button appearance="subtle" isDisabled={heroPreviewLoading || scanning} onClick={openDemoModal}>
+                        Demo options
+                      </Button>
+                      {heroPreviewLoading ? <Spinner size="small" /> : null}
                     </Inline>
                   </Stack>
-                </Box>
 
-                <Box xcss={summaryCardStyle}>
-                  <Stack space="space.100">
-                    <Lozenge appearance="removed">HIGH</Lozenge>
-                    <Inline space="space.100" alignBlock="center">
-                      <Heading size="medium">{activeSummary.bySeverity?.high ?? 0}</Heading>
-                      <Badge appearance="removed" max={false}>
-                        {activeSummary.bySeverity?.high ?? 0}
-                      </Badge>
-                    </Inline>
-                  </Stack>
-                </Box>
+                  {/* 3-step onboarding checklist */}
+                  <Box xcss={checklistBoxStyle}>
+                    <Stack space="space.150">
+                      <Text weight="semibold">Get started with Drift Ledger</Text>
 
-                <Box xcss={summaryCardStyle}>
-                  <Stack space="space.100">
-                    <Lozenge appearance="moved">MEDIUM</Lozenge>
-                    <Inline space="space.100" alignBlock="center">
-                      <Heading size="medium">{activeSummary.bySeverity?.medium ?? 0}</Heading>
-                      <Badge appearance="important" max={false}>
-                        {activeSummary.bySeverity?.medium ?? 0}
-                      </Badge>
-                    </Inline>
-                  </Stack>
-                </Box>
-
-                <Box xcss={summaryCardStyle}>
-                  <Stack space="space.100">
-                    <Lozenge appearance="default">LOW</Lozenge>
-                    <Inline space="space.100" alignBlock="center">
-                      <Heading size="medium">{activeSummary.bySeverity?.low ?? 0}</Heading>
-                      <Badge appearance="default" max={false}>
-                        {activeSummary.bySeverity?.low ?? 0}
-                      </Badge>
-                    </Inline>
-                  </Stack>
-                </Box>
-              </Inline>
-
-              {packEntries.length > 0 ? (
-                <Box xcss={cardStyle}>
-                  <Inline space="space.150" alignBlock="center" shouldWrap>
-                    <Text size="small" weight="semibold">
-                      By rule pack:
-                    </Text>
-                    {packEntries.map(([packKey, count]) => (
-                      <Inline key={`pack-stat-${packKey}`} space="space.075" alignBlock="center">
-                        <Lozenge appearance="default">{packKey}</Lozenge>
-                        <Badge appearance="default" max={false}>
-                          {count}
-                        </Badge>
+                      <Inline space="space.100" alignBlock="start">
+                        <Icon glyph="status-success" color="color.icon.success" size="small" label="Completed" />
+                        <Stack space="space.025">
+                          <Inline space="space.075" alignBlock="center" shouldWrap>
+                            <Text weight="semibold">1. Add Drift Ledger to the project navigation</Text>
+                            <Lozenge appearance="success">Ready</Lozenge>
+                          </Inline>
+                          <Text size="small" color="color.text.subtle">
+                            Drift Ledger is enabled in this Jira project&apos;s navigation sidebar for your team.
+                          </Text>
+                        </Stack>
                       </Inline>
-                    ))}
-                  </Inline>
-                </Box>
-              ) : null}
-            </Stack>
 
-            {/* Findings table */}
-            <Box xcss={cardStyle}>
-              <Stack space="space.150">
-                <Inline spread="space-between" alignBlock="center" shouldWrap>
-                  <Heading size="medium">
-                    {isPreviewMode
-                      ? `Preview findings (${previewData.scenario}, phase ${previewData.phase})`
-                      : 'Active drift findings'}
-                  </Heading>
-                  {scanning ? (
-                    <Inline space="space.100" alignBlock="center">
-                      <Spinner size="small" />
-                      <Text size="small">Running deterministic rule engine...</Text>
-                    </Inline>
-                  ) : null}
-                </Inline>
+                      <Inline space="space.100" alignBlock="start">
+                        <Icon
+                          glyph={onboarding.sourcesConfigured ? 'status-success' : 'check-circle-unchecked'}
+                          color={onboarding.sourcesConfigured ? 'color.icon.success' : 'color.icon.subtle'}
+                          size="small"
+                          label={onboarding.sourcesConfigured ? 'Completed' : 'Pending'}
+                        />
+                        <Stack space="space.025">
+                          <Inline space="space.075" alignBlock="center" shouldWrap>
+                            <Text weight="semibold">2. Connect a source</Text>
+                            <Lozenge appearance={onboarding.sourcesConfigured ? 'success' : 'default'}>
+                              {onboarding.sourcesConfigured ? 'Done' : 'To do'}
+                            </Lozenge>
+                            {onboarding.notionConfigured ? (
+                              <Lozenge appearance="success">Notion token configured</Lozenge>
+                            ) : null}
+                          </Inline>
+                          <Text size="small" color="color.text.subtle">
+                            Enter Confluence page IDs or a Notion database ID in Settings below. To connect Notion,
+                            Jira admins configure the token in{' '}
+                            <Link href="/jira/settings/apps" openNewTab>
+                              Jira settings &gt; Apps &gt; Drift Ledger settings
+                            </Link>
+                            .
+                          </Text>
+                        </Stack>
+                      </Inline>
 
-                <DynamicTable
-                  head={FINDINGS_HEAD}
-                  rows={rows}
-                  rowsPerPage={15}
-                  isLoading={scanning}
-                  emptyView={
-                    <Box padding="space.300">
-                      <Stack space="space.100" alignInline="center">
-                        <Text weight="semibold">No active drift findings</Text>
-                        <Text size="small">
-                          Configure Confluence page IDs below and click Run scan, or click Load demo to try built-in scenarios.
+                      <Inline space="space.100" alignBlock="start">
+                        <Icon
+                          glyph={onboarding.hasScan ? 'status-success' : 'check-circle-unchecked'}
+                          color={onboarding.hasScan ? 'color.icon.success' : 'color.icon.subtle'}
+                          size="small"
+                          label={onboarding.hasScan ? 'Completed' : 'Pending'}
+                        />
+                        <Stack space="space.025">
+                          <Inline space="space.075" alignBlock="center" shouldWrap>
+                            <Text weight="semibold">3. Run scan</Text>
+                            <Lozenge appearance={onboarding.hasScan ? 'success' : 'default'}>
+                              {onboarding.hasScan ? 'Done' : 'To do'}
+                            </Lozenge>
+                          </Inline>
+                          <Text size="small" color="color.text.subtle">
+                            Click Run scan above to evaluate Jira work items against your requirement sources and record
+                            your first Drift Score.
+                          </Text>
+                        </Stack>
+                      </Inline>
+                    </Stack>
+                  </Box>
+                </Stack>
+              </Box>
+            ) : (
+              <>
+                {/* Header Drift Score card + summary counts */}
+                <Stack space="space.150">
+                  <Box xcss={cardStyle}>
+                    <Stack space="space.100">
+                      <Inline spread="space-between" alignBlock="center" shouldWrap space="space.150">
+                        <Stack space="space.050">
+                          <Inline space="space.100" alignBlock="center" shouldWrap>
+                            <Text size="small" weight="semibold">
+                              Drift Score
+                            </Text>
+                            <Tooltip content={scoreInfo.formula}>
+                              <Lozenge appearance="default">Formula</Lozenge>
+                            </Tooltip>
+                          </Inline>
+                          <Inline space="space.150" alignBlock="center" shouldWrap>
+                            <Heading size="xxlarge">{scoreInfo.displayValue}</Heading>
+                            <Text size="small" color="color.text.subtle">
+                              / 100
+                            </Text>
+                            <Lozenge appearance={scoreInfo.appearance}>{scoreInfo.label}</Lozenge>
+                          </Inline>
+                        </Stack>
+
+                        <Stack space="space.050">
+                          {trendLine ? (
+                            <Text size="small" weight="medium">
+                              {trendLine}
+                            </Text>
+                          ) : isPreviewMode ? (
+                            <Text size="small" color="color.text.subtle">
+                              Computed from in-memory demo preview findings.
+                            </Text>
+                          ) : (
+                            <Text size="small" color="color.text.subtle">
+                              Run another scan after changes to track new and resolved drift over time.
+                            </Text>
+                          )}
+                          <Text size="small" color="color.text.subtle">
+                            {scoreInfo.formula}
+                          </Text>
+                        </Stack>
+                      </Inline>
+                    </Stack>
+                  </Box>
+
+                  <Inline space="space.200" shouldWrap>
+                    <Box xcss={summaryCardStyle}>
+                      <Stack space="space.100">
+                        <Text size="small" weight="semibold">
+                          Total findings
                         </Text>
+                        <Inline space="space.100" alignBlock="center">
+                          <Heading size="medium">{activeSummary.total ?? 0}</Heading>
+                          <Badge appearance="primary" max={false}>
+                            {activeSummary.total ?? 0}
+                          </Badge>
+                        </Inline>
                       </Stack>
                     </Box>
-                  }
-                />
-              </Stack>
-            </Box>
+
+                    <Box xcss={summaryCardStyle}>
+                      <Stack space="space.100">
+                        <Lozenge appearance="removed">HIGH</Lozenge>
+                        <Inline space="space.100" alignBlock="center">
+                          <Heading size="medium">{activeSummary.bySeverity?.high ?? 0}</Heading>
+                          <Badge appearance="removed" max={false}>
+                            {activeSummary.bySeverity?.high ?? 0}
+                          </Badge>
+                        </Inline>
+                      </Stack>
+                    </Box>
+
+                    <Box xcss={summaryCardStyle}>
+                      <Stack space="space.100">
+                        <Lozenge appearance="moved">MEDIUM</Lozenge>
+                        <Inline space="space.100" alignBlock="center">
+                          <Heading size="medium">{activeSummary.bySeverity?.medium ?? 0}</Heading>
+                          <Badge appearance="important" max={false}>
+                            {activeSummary.bySeverity?.medium ?? 0}
+                          </Badge>
+                        </Inline>
+                      </Stack>
+                    </Box>
+
+                    <Box xcss={summaryCardStyle}>
+                      <Stack space="space.100">
+                        <Lozenge appearance="default">LOW</Lozenge>
+                        <Inline space="space.100" alignBlock="center">
+                          <Heading size="medium">{activeSummary.bySeverity?.low ?? 0}</Heading>
+                          <Badge appearance="default" max={false}>
+                            {activeSummary.bySeverity?.low ?? 0}
+                          </Badge>
+                        </Inline>
+                      </Stack>
+                    </Box>
+                  </Inline>
+
+                  {packEntries.length > 0 ? (
+                    <Box xcss={cardStyle}>
+                      <Inline space="space.150" alignBlock="center" shouldWrap>
+                        <Text size="small" weight="semibold">
+                          By rule pack:
+                        </Text>
+                        {packEntries.map(([packKey, count]) => (
+                          <Inline key={`pack-stat-${packKey}`} space="space.075" alignBlock="center">
+                            <Lozenge appearance="default">{packKey}</Lozenge>
+                            <Badge appearance="default" max={false}>
+                              {count}
+                            </Badge>
+                          </Inline>
+                        ))}
+                      </Inline>
+                    </Box>
+                  ) : null}
+                </Stack>
+
+                {/* Findings table */}
+                <Box xcss={cardStyle}>
+                  <Stack space="space.150">
+                    <Inline spread="space-between" alignBlock="center" shouldWrap>
+                      <Heading size="medium">
+                        {isPreviewMode
+                          ? `Preview findings (${previewData.scenario}, phase ${previewData.phase})`
+                          : 'Active drift findings'}
+                      </Heading>
+                      {scanning ? (
+                        <Inline space="space.100" alignBlock="center">
+                          <Spinner size="small" />
+                          <Text size="small">Running deterministic rule engine...</Text>
+                        </Inline>
+                      ) : null}
+                    </Inline>
+
+                    <DynamicTable
+                      head={FINDINGS_HEAD}
+                      rows={rows}
+                      rowsPerPage={15}
+                      isLoading={scanning}
+                      emptyView={
+                        <Box padding="space.300">
+                          <Stack space="space.100" alignInline="center">
+                            <Text weight="semibold">No active drift findings</Text>
+                            <Text size="small">
+                              All scanned work items match their linked requirements. Run scan again after updating
+                              sources or click Load demo to try built-in scenarios.
+                            </Text>
+                          </Stack>
+                        </Box>
+                      }
+                    />
+                  </Stack>
+                </Box>
+              </>
+            )}
 
             {/* Settings section */}
             <Box xcss={cardStyle}>
@@ -730,7 +1022,12 @@ function ProjectPageApp() {
                     </Stack>
 
                     <Stack space="space.050">
-                      <Text weight="semibold">Notion database ID (optional)</Text>
+                      <Inline space="space.100" alignBlock="center" shouldWrap>
+                        <Text weight="semibold">Notion database ID (optional)</Text>
+                        {onboarding.notionConfigured ? (
+                          <Lozenge appearance="success">Notion token configured</Lozenge>
+                        ) : null}
+                      </Inline>
                       <Textfield
                         name="notionDatabaseId"
                         value={notionDbInput}
@@ -738,7 +1035,11 @@ function ProjectPageApp() {
                         onChange={(e) => setNotionDbInput(e.target.value)}
                       />
                       <Text size="small">
-                        Optional 32-36 character hex database ID. Requires NOTION_TOKEN environment variable.
+                        Optional 32-36 character hex database ID. Jira admins configure the Notion integration token in{' '}
+                        <Link href="/jira/settings/apps" openNewTab>
+                          Jira settings &gt; Apps &gt; Drift Ledger settings
+                        </Link>
+                        .
                       </Text>
                     </Stack>
 
@@ -949,9 +1250,17 @@ function ProjectPageApp() {
                   <Text size="small">
                     Requirement: {fixTarget.requirementId || '—'} | Work item: {fixTarget.workItemKey || '—'}
                   </Text>
-                  {formatEvidenceLines(fixTarget.evidence).map((line, idx) => (
+                  {evidenceView(fixTarget.evidence, { expanded: true }).items.map((item, idx) => (
                     <Text key={`fix-ev-${idx}`} size="small">
-                      {line}
+                      {item.text}
+                      {item.url ? (
+                        <>
+                          {' · '}
+                          <Link href={item.url} openNewTab>
+                            {item.linkLabel || 'Open in Notion'}
+                          </Link>
+                        </>
+                      ) : null}
                     </Text>
                   ))}
                 </Stack>
@@ -974,6 +1283,62 @@ function ProjectPageApp() {
                 onClick={handleCreateFixTask}
               >
                 {fixSubmitting ? 'Creating...' : 'Create fix task'}
+              </Button>
+            </ModalFooter>
+          </Modal>
+        ) : null}
+      </ModalTransition>
+
+      {/* Reset Demo Confirm Modal */}
+      <ModalTransition>
+        {resetModalOpen ? (
+          <Modal onClose={closeResetModal} width="medium">
+            <ModalHeader>
+              <ModalTitle>Reset Drift Ledger demo</ModalTitle>
+            </ModalHeader>
+            <ModalBody>
+              <Stack space="space.150">
+                {resetError ? (
+                  <SectionMessage appearance="error" title="Could not reset demo">
+                    <Text>{resetError}</Text>
+                  </SectionMessage>
+                ) : null}
+
+                <SectionMessage appearance="warning" title="This action deletes demo Jira issues">
+                  <Text>
+                    Resetting the demo deletes only Jira issues in {projectKey} that were created by Drift Ledger demo
+                    and still carry the &quot;drift-ledger-demo&quot; label, then clears demo state, ledger entries,
+                    and requirement caches for this project.
+                  </Text>
+                </SectionMessage>
+
+                <Stack space="space.050">
+                  <Text weight="semibold">
+                    Type {RESET_DEMO_CONFIRM_PHRASE} to confirm resetting demo data in project {projectKey}:
+                  </Text>
+                  <Textfield
+                    name="resetConfirmText"
+                    value={resetConfirmText}
+                    placeholder={RESET_DEMO_CONFIRM_PHRASE}
+                    isDisabled={resetSubmitting}
+                    onChange={(e) => {
+                      setResetConfirmText(e.target.value);
+                      if (resetError) setResetError(null);
+                    }}
+                  />
+                </Stack>
+              </Stack>
+            </ModalBody>
+            <ModalFooter>
+              <Button appearance="subtle" isDisabled={resetSubmitting} onClick={closeResetModal}>
+                Cancel
+              </Button>
+              <Button
+                appearance="danger"
+                isDisabled={resetSubmitting || resetConfirmBlocked}
+                onClick={handleResetDemo}
+              >
+                {resetSubmitting ? 'Resetting...' : 'Reset demo'}
               </Button>
             </ModalFooter>
           </Modal>
