@@ -31,7 +31,7 @@ export const DEMO_PHASE_OPTIONS = [
 export const JIRA_WRITE_CONFIRM_PHRASE = 'CONFIRM';
 export const RESET_DEMO_CONFIRM_PHRASE = 'RESET';
 export const DEFAULT_SCORE_FORMULA =
-  'Starts at 100; -15 per open high, -5 per medium, -1 per low (acknowledged counts half), floor 0.';
+  'Open findings add weight (high 4, medium 1.5, low 0.5; acknowledged half). Score = 100 × e^(−weight ÷ 100), so each extra finding costs a little less. Any open high caps it at 79, open mediums at 94.';
 
 export function severityAppearance(severity) {
   if (severity === 'high') return 'removed';
@@ -244,13 +244,21 @@ const SCORE_LABEL_APPEARANCE = {
  */
 export function computeFallbackScore(findings) {
   const list = Array.isArray(findings) ? findings : [];
-  let penalty = 0;
+  // Mirrors src/engine/health.js scoreFindings (weights 4 / 1.5 / 0.5, exp decay, caps 79 / 94).
+  let weight = 0;
+  let openHigh = false;
+  let openMedium = false;
   for (const f of list) {
     if (!f || f.status === 'resolved') continue;
-    const base = f.severity === 'high' ? 15 : f.severity === 'medium' ? 5 : 1;
-    penalty += f.status === 'acknowledged' ? base / 2 : base;
+    const base = f.severity === 'high' ? 4 : f.severity === 'medium' ? 1.5 : f.severity === 'low' ? 0.5 : 0;
+    const acknowledged = f.status === 'acknowledged';
+    weight += acknowledged ? base / 2 : base;
+    if (!acknowledged && f.severity === 'high') openHigh = true;
+    if (!acknowledged && f.severity === 'medium') openMedium = true;
   }
-  const value = Math.max(0, Math.min(100, Math.round(100 - penalty)));
+  let value = Math.round(100 * Math.exp(-weight / 100));
+  if (openHigh) value = Math.min(value, 79);
+  else if (openMedium) value = Math.min(value, 94);
   const label = value >= 80 ? 'Healthy' : value >= 50 ? 'Watch' : 'At risk';
   return { value, label, formula: DEFAULT_SCORE_FORMULA };
 }

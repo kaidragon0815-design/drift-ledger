@@ -154,6 +154,16 @@ function ProjectPageApp() {
   const [demoProgress, setDemoProgress] = useState(null);
 
   // Reset demo modal state
+  // Notion live demo modal (create Jira work items for the Notion requirements)
+  const [notionDemoOpen, setNotionDemoOpen] = useState(false);
+  const [notionDemoPlan, setNotionDemoPlan] = useState(null);
+  const [notionDemoWarnings, setNotionDemoWarnings] = useState([]);
+  const [notionDemoLoading, setNotionDemoLoading] = useState(false);
+  const [notionDemoConfirm, setNotionDemoConfirm] = useState('');
+  const [notionDemoSubmitting, setNotionDemoSubmitting] = useState(false);
+  const [notionDemoError, setNotionDemoError] = useState(null);
+  const [notionDemoProgress, setNotionDemoProgress] = useState(null);
+
   const [resetModalOpen, setResetModalOpen] = useState(false);
   const [resetConfirmText, setResetConfirmText] = useState('');
   const [resetSubmitting, setResetSubmitting] = useState(false);
@@ -361,6 +371,89 @@ function ProjectPageApp() {
       setError(errorMessage(err, 'Failed to load demo preview.'));
     } finally {
       setHeroPreviewLoading(false);
+    }
+  };
+
+  const openNotionDemoModal = async () => {
+    if (!projectKey) return;
+    setNotionDemoPlan(null);
+    setNotionDemoWarnings([]);
+    setNotionDemoConfirm('');
+    setNotionDemoError(null);
+    setNotionDemoProgress(null);
+    setNotionDemoOpen(true);
+    setNotionDemoLoading(true);
+    try {
+      // Preview only: reads Notion, writes nothing.
+      const res = await invoke('createNotionDemoItems', { projectKey, dryRun: true });
+      setNotionDemoPlan(Array.isArray(res?.plan) ? res.plan : []);
+      setNotionDemoWarnings(Array.isArray(res?.warnings) ? res.warnings : []);
+    } catch (err) {
+      setNotionDemoError(errorMessage(err, 'Could not read the Notion requirements.'));
+    } finally {
+      setNotionDemoLoading(false);
+    }
+  };
+
+  const closeNotionDemoModal = () => {
+    if (notionDemoSubmitting) return;
+    setNotionDemoOpen(false);
+    setNotionDemoConfirm('');
+    setNotionDemoError(null);
+    setNotionDemoProgress(null);
+  };
+
+  const handleCreateNotionDemo = async () => {
+    if (!projectKey || notionDemoSubmitting) return;
+    if (notionDemoConfirm.trim() !== JIRA_WRITE_CONFIRM_PHRASE) {
+      setNotionDemoError(`Type ${JIRA_WRITE_CONFIRM_PHRASE} (in capital letters) to confirm.`);
+      return;
+    }
+    setNotionDemoSubmitting(true);
+    setNotionDemoError(null);
+    setError(null);
+    try {
+      // Time-boxed per call like Load demo: continue while the backend answers partial:true (no duplicates).
+      let res = null;
+      const createdSoFar = [];
+      for (let round = 0; round < DEMO_MAX_ROUNDS; round++) {
+        res = await invoke('createNotionDemoItems', { projectKey, dryRun: false, confirm: JIRA_WRITE_CONFIRM_PHRASE });
+        if (Array.isArray(res?.created)) createdSoFar.push(...res.created);
+        if (!res?.partial) break;
+        const done = Number(res?.progress?.done) || 0;
+        const total = Number(res?.progress?.total) || 0;
+        setNotionDemoProgress(`Creating work items: ${done} of ${total} ready. Continuing…`);
+      }
+      setNotionDemoProgress(null);
+      if (res?.partial) {
+        throw new Error('Still creating work items after several rounds. Click the button again to continue; nothing is duplicated.');
+      }
+      setNotionDemoOpen(false);
+      setNotionDemoConfirm('');
+      setPreviewData(null);
+      if (res?.overview) {
+        setOverview(res.overview);
+        setWarnings([...(Array.isArray(res.overview.warnings) ? res.overview.warnings : []), ...(Array.isArray(res.warnings) ? res.warnings : [])]);
+      }
+      setBanner(
+        res?.noop && createdSoFar.length === 0
+          ? {
+              appearance: 'information',
+              title: 'Notion demo work items already exist',
+              body: `Nothing new was created${Array.isArray(res?.skipped) && res.skipped.length ? ` (existing: ${res.skipped.join(', ')})` : ''}. Now edit a requirement in Notion and click Run scan.`,
+            }
+          : {
+              appearance: 'success',
+              title: `Created ${createdSoFar.length} work item(s) for the Notion requirements`,
+              body: `${createdSoFar.length ? `Created: ${createdSoFar.join(', ')}. ` : ''}Each one is linked to the Notion requirement as it reads today, and a scan was recorded. Now edit a requirement in Notion (for example the offer price) and click Run scan.`,
+            },
+      );
+      await loadOverview({ silent: true });
+    } catch (err) {
+      setNotionDemoProgress(null);
+      setNotionDemoError(errorMessage(err, 'Could not create the work items.'));
+    } finally {
+      setNotionDemoSubmitting(false);
     }
   };
 
@@ -658,6 +751,10 @@ function ProjectPageApp() {
 
   const demoWriteBlocked = !demoDryRun && demoConfirmText.trim().toUpperCase() !== JIRA_WRITE_CONFIRM_PHRASE;
   const resetConfirmBlocked = resetConfirmText.trim() !== RESET_DEMO_CONFIRM_PHRASE;
+  // The Notion live demo card needs both a Notion connection (admin) and this project's Notion database id.
+  const showNotionDemo = onboarding.notionConfigured && Boolean(overview?.config?.notionDatabaseId) && !isPreviewMode;
+  const notionPlanToCreate = (notionDemoPlan || []).filter((p) => p.action === 'create' || p.action === 'repair');
+  const notionDemoBlocked = notionDemoConfirm.trim() !== JIRA_WRITE_CONFIRM_PHRASE || notionDemoLoading || notionPlanToCreate.length === 0;
 
   return (
     <Box xcss={pageStyle}>
@@ -743,6 +840,27 @@ function ProjectPageApp() {
               </Box>
             </Stack>
           </SectionMessage>
+        ) : null}
+
+        {/* Notion live demo (only with a Notion connection AND a Notion database id for this project) */}
+        {!loading && showNotionDemo ? (
+          <Box xcss={cardStyle}>
+            <Stack space="space.100">
+              <Heading size="small">Notion live demo</Heading>
+              <Text>
+                Create a few Jira work items that are built against the requirements in your Notion database, as they read
+                today. Then change a requirement in Notion and see Drift Ledger catch it.
+              </Text>
+              <Box>
+                <Button appearance="default" isDisabled={scanning || notionDemoSubmitting} onClick={openNotionDemoModal}>
+                  Create work items for Notion requirements
+                </Button>
+              </Box>
+              <Text size="small" color="color.text.subtle">
+                Then edit a requirement in Notion and click Run scan.
+              </Text>
+            </Stack>
+          </Box>
         ) : null}
 
         {/* Loading indicator */}
@@ -1192,6 +1310,95 @@ function ProjectPageApp() {
                   : demoDryRun
                     ? 'Run preview'
                     : 'Confirm & write demo to Jira'}
+              </Button>
+            </ModalFooter>
+          </Modal>
+        ) : null}
+      </ModalTransition>
+
+      {/* Notion live demo modal */}
+      <ModalTransition>
+        {notionDemoOpen ? (
+          <Modal onClose={closeNotionDemoModal} width="medium">
+            <ModalHeader>
+              <ModalTitle>Create work items for Notion requirements</ModalTitle>
+            </ModalHeader>
+            <ModalBody>
+              <Stack space="space.200">
+                {notionDemoError ? (
+                  <SectionMessage appearance="error" title="Something went wrong">
+                    <Text>{notionDemoError}</Text>
+                  </SectionMessage>
+                ) : null}
+                {notionDemoProgress ? (
+                  <SectionMessage appearance="information" title="Working">
+                    <Text>{notionDemoProgress}</Text>
+                  </SectionMessage>
+                ) : null}
+                {notionDemoLoading ? (
+                  <Inline space="space.100" alignBlock="center">
+                    <Spinner size="small" />
+                    <Text>Reading the requirements in Notion…</Text>
+                  </Inline>
+                ) : null}
+                {notionDemoPlan ? (
+                  <Stack space="space.075">
+                    <Text weight="semibold">Work items</Text>
+                    {notionDemoPlan.map((p) => (
+                      <Inline key={p.id} space="space.100" alignBlock="center" shouldWrap>
+                        <Lozenge appearance={p.action === 'skip' ? 'removed' : p.action === 'exists' ? 'success' : 'new'}>
+                          {p.action === 'skip' ? 'Skipped' : p.action === 'exists' ? `Exists ${p.issueKey || ''}` : p.status || 'New'}
+                        </Lozenge>
+                        <Text>
+                          {p.summary} → {p.requirementId}
+                          {p.builtAgainstVersion ? ` (as of version ${p.builtAgainstVersion})` : ''}
+                        </Text>
+                      </Inline>
+                    ))}
+                  </Stack>
+                ) : null}
+                {notionDemoWarnings.length ? (
+                  <SectionMessage appearance="warning" title="Notes">
+                    <Stack space="space.050">
+                      {notionDemoWarnings.map((w, idx) => (
+                        <Text key={`nw-${idx}`}>{w}</Text>
+                      ))}
+                    </Stack>
+                  </SectionMessage>
+                ) : null}
+                {notionDemoPlan && notionPlanToCreate.length === 0 ? (
+                  <SectionMessage appearance="information" title="Nothing to create">
+                    <Text>All work items already exist. Edit a requirement in Notion and click Run scan.</Text>
+                  </SectionMessage>
+                ) : null}
+                {notionPlanToCreate.length > 0 ? (
+                  <Stack space="space.150">
+                    <SectionMessage appearance="warning" title="This writes to Jira">
+                      <Text>
+                        Creates {notionPlanToCreate.length} work item(s) in {projectKey} labeled &quot;drift-ledger-demo&quot; and
+                        &quot;drift-ledger-notion&quot;, links each to its Notion requirement, sets its status and records a scan.
+                        Notion itself is never changed. Reset demo removes these work items again.
+                      </Text>
+                    </SectionMessage>
+                    <Stack space="space.050">
+                      <Text weight="semibold">Type {JIRA_WRITE_CONFIRM_PHRASE} to confirm:</Text>
+                      <Textfield
+                        name="notionDemoConfirm"
+                        value={notionDemoConfirm}
+                        placeholder={JIRA_WRITE_CONFIRM_PHRASE}
+                        onChange={(e) => setNotionDemoConfirm(e.target.value)}
+                      />
+                    </Stack>
+                  </Stack>
+                ) : null}
+              </Stack>
+            </ModalBody>
+            <ModalFooter>
+              <Button appearance="subtle" isDisabled={notionDemoSubmitting} onClick={closeNotionDemoModal}>
+                Cancel
+              </Button>
+              <Button appearance="warning" isDisabled={notionDemoSubmitting || notionDemoBlocked} onClick={handleCreateNotionDemo}>
+                {notionDemoSubmitting ? 'Creating...' : 'Create work items'}
               </Button>
             </ModalFooter>
           </Modal>

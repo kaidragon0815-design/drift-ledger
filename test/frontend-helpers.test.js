@@ -191,15 +191,25 @@ test('scoreView: maps Healthy/Watch/At risk to success/moved/removed and tolerat
     assert.equal(res.appearance, 'default');
   }
 
-  // Fallback score matches contract formula (acknowledged counts half, floor 0)
+  // Fallback score matches the backend formula (weights 4/1.5/0.5, acknowledged half, exp decay, caps)
   const fb = computeFallbackScore([
-    { severity: 'high', status: 'open' }, // -15
-    { severity: 'medium', status: 'acknowledged' }, // -2.5
-    { severity: 'low', status: 'open' }, // -1
+    { severity: 'high', status: 'open' }, // 4
+    { severity: 'medium', status: 'acknowledged' }, // 0.75
+    { severity: 'low', status: 'open' }, // 0.5
     { severity: 'high', status: 'resolved' }, // 0
   ]);
-  assert.equal(fb.value, 82); // round(100 - 18.5) = 82
-  assert.equal(fb.label, 'Healthy');
+  assert.equal(fb.value, 79); // round(100·e^-0.0525) = 95, open high caps at 79
+  assert.equal(fb.label, 'Watch');
+  const { scoreFindings } = require('../src/engine/health');
+  const mix = (h, m, l) => [
+    ...Array.from({ length: h }, () => ({ severity: 'high', status: 'open' })),
+    ...Array.from({ length: m }, () => ({ severity: 'medium', status: 'open' })),
+    ...Array.from({ length: l }, () => ({ severity: 'low', status: 'acknowledged' })),
+  ];
+  for (const [h, m, l] of [[0, 0, 0], [1, 0, 0], [0, 5, 0], [26, 26, 1], [3, 7, 9], [0, 0, 4], [60, 0, 0]]) {
+    assert.equal(computeFallbackScore(mix(h, m, l)).value, scoreFindings(mix(h, m, l)).value, `fallback == backend for ${h}/${m}/${l}`);
+  }
+  assert.ok(DEFAULT_SCORE_FORMULA.includes('79'));
 });
 
 test('trendText: formats new/resolved counts, timestamp, and optional score delta', async () => {

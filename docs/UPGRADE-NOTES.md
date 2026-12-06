@@ -75,3 +75,68 @@ No scope was added. The scopes remain `read:jira-work`, `write:jira-work`, `stor
 `test/manifest.test.js` adds an admin page module check and pins the scopes. Existing tests were updated for the new overview keys and resolver names.
 
 Not done (out of scope or not allowed for this agent): `forge deploy`, `forge install`, live verification against a real Notion workspace or Jira site.
+
+---
+
+## Addendum (2026-12-06): Notion live demo + score calibration
+
+### Notion live demo — `createNotionDemoItems({ projectKey, confirm, dryRun })`
+
+Resolver `createNotionDemoItems` (src/resolvers/index.js): trusted `context.extension` project key first; the service checks *Browse projects* (asUser) before any KVS or Notion read. Implementation: `src/demo/notionDemo.js` (plan + Jira creator), `service.createNotionDemoItems`.
+
+**Flow**
+1. `dryRun` (default `true`): reads the Notion database read-only and runs the observed-version machinery with `persist: false`. Returns `plan` (summary, requirement, target status, labels, `builtAgainstVersion`, Notion url, `action` = create / repair / exists / skip) and `warnings`. No KVS or Jira writes.
+2. Real run: `confirm` must be exactly `CONFIRM` (checked before anything else). The Notion rows are observed exactly like a scan (`applyNotionHistory(..., { persist: true })`: `reqhist:<pk>:<REQ-ID>` + `reqhistindex:<pk>`), so the version the items are built against (v1 on a fresh project) is recorded first.
+3. Items are created 4 at a time with the same per-invocation Jira client (createmeta cached), recorded in `demo:<pk>` right after creation (ids `notion-n01-banner`, …), then linked with the same link shape as `linkRequirement` (`snapshot = buildSnapshot(observed req)`, `requirementSource`, `observedVersion`, `linkedAt`, `linkedBy`, plus `demoId`) and transitioned, in parallel.
+4. Same time budget as `loadDemo` (`DEMO_TIME_BUDGET_MS`, 15 s for starting new items): when reached the call returns `partial: true, next: 'call again', progress`; the UI re-invokes (max 5 rounds). Interrupted items (recorded but not linked) are repaired, never duplicated.
+5. When complete, a scan runs and the result is `{ ok, created, skipped, noop, partial, warnings, plan, overview }`. When every planned item already exists the call is `noop: true` and does not even read Notion (it scans only if the project was never scanned).
+
+**Plan** (REQ ids matched exactly; a missing or deprecated row is skipped with a warning):
+
+| REQ | Work item | Status | Extra labels |
+|---|---|---|---|
+| REQ-N01 | Design hero banner for the 12.12 serum launch | Done | `creative` |
+| REQ-N01 | Write product page copy for the 12.12 serum launch | In Progress | `copy` |
+| REQ-N02 | Produce free-sample sachet artwork | In Progress | `creative` |
+| REQ-N03 | CNC machining KM-HC-220 housing cavity | In Progress | — |
+| REQ-N04 | Plate making for gift box IP-GB-08 | Done | — |
+| REQ-N05 | Prepare SME property quote document | Done | — (due date, see below) |
+
+All carry `drift-ledger-demo` + `drift-ledger-notion`. Summaries are prefixed `[Demo] ` like the built-in demo.
+
+**Clean start.** Right after creation + scan the six items have zero findings (tested on the seed rows). After the documented `driftEdits` + scan: `REQ_CHANGED_AFTER_START` (banner: high, copy: medium), `KEY_FIELD_MISMATCH` (offerPrice, discountPct, launchDate, claimCopy), `ACCEPTANCE_CHANGED`, `CAMPAIGN_CREATIVE_STALE` (banner only; it is Done and creative), plus `SUPERSEDED_REVISION`, `UNAPPROVED_PROOF_IN_PRODUCTION` and `TERMS_NOT_EFFECTIVE`; Notion evidence carries the page URL.
+
+**Deviations**
+1. **Insurance due date is on/after `effectiveDate`, not before it.** `TERMS_NOT_EFFECTIVE` fires *premature* when the item uses the current `termsVersion` and its case date (due date, else status change time) is **before** `effectiveDate`. A due date before effectiveDate would therefore make the demo start dirty. The quote's due date = later of `effectiveDate` and today. After the documented edit (2026.2 effective 2026-12-01) the quote becomes a *superseded* case, which is the intended story. If the create screen has no *Due date*, the item is created without it (case date = status change time, same outcome).
+2. **Creative detection** (`isCreativeItem`, src/engine/context.js) uses labels `creative/asset/design/copy` OR summary keywords (`banner`, `artwork`, `copy`, …). The banner satisfies both. The copy and sachet items are creative too but In Progress, so `CAMPAIGN_CREATIVE_STALE` (Done only) fires only for the banner.
+3. **Deprecated rows are skipped** (not in the brief): a Done item on a deprecated requirement would start with `DONE_BUT_DEPRECATED`.
+4. **Time budget** reuses `DEMO_TIME_BUDGET_MS` = 15 s (the brief said ~18 s): the in-flight items and the closing scan must still fit in Forge's 25 s.
+5. The item creator lives in its own module (`src/demo/notionDemo.js`) and reuses `createDemoWriter`, `mapLimit` and the `partial` contract from the loader instead of refactoring `loadDemoIntoJira`.
+6. The items share the demo record with the built-in demo, so `onboarding.demoLoaded` becomes `true` and the **Reset demo** button appears.
+
+**Reset demo** deletes these items (recorded + still labelled `drift-ledger-demo` + same key/project) and nothing else, then clears the project's Drift Ledger data, **including the observed Notion versions (`reqhist:*`)**. After a Reset, re-run **Create work items for Notion requirements** (or **Run scan**) **before** editing Notion, otherwise the edited values are observed as the new v1 and no drift appears.
+
+**UI** (src/frontend/projectPage.jsx): card *Notion live demo* shown only when `onboarding.notionConfigured` and `config.notionDatabaseId` are both set (hidden in preview mode). Button → modal with the dry-run plan, a "This writes to Jira" warning, a `CONFIRM` text field, auto-continue while `partial` (max 5 rounds, progress message), and a banner with the created keys. Hint under the button: *Then edit a requirement in Notion and click Run scan.*
+
+### Drift Score calibration (src/engine/health.js, src/frontend/helpers.jsx fallback)
+
+The linear 15/5/1 penalty hit 0 at seven high findings (the dev site read 0/100 with 26H/26M/1L), so it stopped telling projects apart. New, deterministic formula:
+
+- weights: high 4, medium 1.5, low 0.5; acknowledged half; resolved 0. `W` = sum.
+- `score = round(100 × e^(−W/100))`.
+- caps: any **open** high → `min(score, 79)` (a high finding never reads Healthy); else any open medium → `min(score, 94)`. Acknowledged findings do not trigger a cap.
+- labels unchanged: ≥ 80 Healthy, ≥ 50 Watch, else At risk.
+
+| Findings | W | raw | score |
+|---|---|---|---|
+| none | 0 | 100 | **100** Healthy |
+| 1 high | 4 | 96.1 | **79** (capped) Watch |
+| 1 high + 2 medium | 7 | 93.2 | **79** (capped) Watch |
+| 1 medium | 1.5 | 98.5 | **94** (capped) Healthy |
+| 5 medium | 7.5 | 92.8 | **93** Healthy |
+| W = 100 (e.g. 25 high) | 100 | 36.8 | **37** At risk |
+| 26 high + 26 medium + 1 low (dev site) | 143.5 | 23.8 | **24** At risk |
+
+`trend.scoreDelta` uses the same function (`scoreAt` → `scoreFindings`). The frontend fallback (`computeFallbackScore`) mirrors it; a test asserts both agree on a range of mixes. `score.formula` is now a plain-language sentence.
+
+**Tests:** `test/notion-demo.test.js` (8: dry run/CONFIRM, links + built-against version + reqhist, noop without Notion read, missing/deprecated rows, partial + interrupted resume, Reset scope, clean start + documented drift edit with Notion URLs, plan helper); `test/upgrade.test.js` and `test/frontend-helpers.test.js` updated for the new score.

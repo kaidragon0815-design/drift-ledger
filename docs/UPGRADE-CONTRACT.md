@@ -16,7 +16,7 @@ Shared contract between the backend agent (Claude Code) and the frontend agent (
 
 ## B. First-impression UX data
 - `getOverview` adds:
-  - `score`: `{ value: 0-100, label: 'Healthy'|'Watch'|'At risk', formula: 'string explanation' }` — deterministic: start 100, minus 15 per open high, 5 per medium, 1 per low (acknowledged count half), floor 0.
+  - `score`: `{ value: 0-100, label: 'Healthy'|'Watch'|'At risk', formula: 'string explanation' }` — deterministic (calibrated 2026-12-06, see UPGRADE-NOTES "Notion live demo + score calibration"): weights high 4 / medium 1.5 / low 0.5 (acknowledged half, resolved 0), W = sum, score = round(100·e^(−W/100)); any open high caps at 79, open mediums (no high) cap at 94; no findings = 100.
   - `trend`: `{ previousScanAt|null, openedSinceLast:int, resolvedSinceLast:int, scoreDelta:int|null }` derived from ledger replay (the last two SCAN entries).
   - `byPack` and `bySeverity` already in summary — keep.
   - `onboarding`: `{ demoLoaded:bool, hasScan:bool, sourcesConfigured:bool, notionConfigured:bool }`.

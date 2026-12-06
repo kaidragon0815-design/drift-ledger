@@ -1,18 +1,29 @@
 /**
  * Drift Ledger — project health score and scan-to-scan trend (pure JS, no Forge imports).
- * Created 2026-12-06.
+ * Created 2026-12-06. Calibrated 2026-12-06 (diminishing returns instead of a linear penalty).
  *
- * Score: start at 100; each OPEN finding costs 15 (high) / 5 (medium) / 1 (low); an ACKNOWLEDGED finding
- * costs half of that. Floor 0, rounded to an integer. Label: >= 80 Healthy, >= 50 Watch, else At risk.
- * Trend: derived by replaying the ledger up to the last two SCAN entries.
+ * Score (deterministic):
+ *   weight per finding: high 4, medium 1.5, low 0.5; acknowledged = half weight; resolved = 0.
+ *   W = sum of weights;  score = round(100 * exp(-W / 100)).
+ *   Caps: any OPEN high finding → at most 79 (a high finding never reads Healthy);
+ *         otherwise any OPEN medium finding → at most 94. No findings → 100.
+ *   Label: >= 80 Healthy, >= 50 Watch, else At risk.
+ * Examples: none 100; 1 high 79 (raw 96, capped); 1 high + 2 medium 79; 5 medium 93; W = 100 → 37;
+ *   26 high + 26 medium + 1 low (W = 143.5) → 24.
+ * Trend: derived by replaying the ledger up to the last two SCAN entries, with the same score function.
  */
 'use strict';
 
 const { ENTRY_TYPES, replay } = require('./ledger');
 
-const PENALTY = Object.freeze({ high: 15, medium: 5, low: 1 });
+const WEIGHTS = Object.freeze({ high: 4, medium: 1.5, low: 0.5 });
+const HIGH_CAP = 79;
+const MEDIUM_CAP = 94;
 const FORMULA =
-  'Score = 100 - 15 per open high - 5 per open medium - 1 per open low finding (acknowledged findings count half), floored at 0. Healthy >= 80, Watch >= 50, otherwise At risk.';
+  'Every open finding adds weight: high 4, medium 1.5, low 0.5 (acknowledged findings count half, resolved ones nothing). ' +
+  'Score = 100 × e^(−total weight ÷ 100), rounded, so each extra finding costs a little less than the one before. ' +
+  'Any open high finding caps the score at 79; open medium findings (no high) cap it at 94. ' +
+  'Healthy ≥ 80, Watch ≥ 50, otherwise At risk.';
 
 function labelFor(value) {
   if (value >= 80) return 'Healthy';
@@ -20,15 +31,28 @@ function labelFor(value) {
   return 'At risk';
 }
 
+/** Pure score math on a weight total and the open-severity flags. */
+function scoreValue(weight, { openHigh = false, openMedium = false } = {}) {
+  let value = Math.round(100 * Math.exp(-Math.max(0, weight) / 100));
+  if (openHigh) value = Math.min(value, HIGH_CAP);
+  else if (openMedium) value = Math.min(value, MEDIUM_CAP);
+  return value;
+}
+
 /** @param {Array<{severity:string, status:string}>} findings current (non-resolved) findings */
 function scoreFindings(findings) {
-  let penalty = 0;
+  let weight = 0;
+  let openHigh = false;
+  let openMedium = false;
   for (const f of findings || []) {
     if (!f || f.status === 'resolved') continue;
-    const p = PENALTY[f.severity] || 0;
-    penalty += f.status === 'acknowledged' ? p / 2 : p;
+    const w = WEIGHTS[f.severity] || 0;
+    const acknowledged = f.status === 'acknowledged';
+    weight += acknowledged ? w / 2 : w;
+    if (!acknowledged && f.severity === 'high') openHigh = true;
+    if (!acknowledged && f.severity === 'medium') openMedium = true;
   }
-  const value = Math.max(0, Math.round(100 - penalty));
+  const value = scoreValue(weight, { openHigh, openMedium });
   return { value, label: labelFor(value), formula: FORMULA };
 }
 
@@ -66,4 +90,4 @@ function trend(entries) {
   };
 }
 
-module.exports = { scoreFindings, scoreAt, trend, labelFor, PENALTY, FORMULA };
+module.exports = { scoreFindings, scoreValue, scoreAt, trend, labelFor, WEIGHTS, HIGH_CAP, MEDIUM_CAP, FORMULA };

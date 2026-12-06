@@ -13,7 +13,7 @@ const { setTimingSink } = require('../src/timing');
 const notionReal = require('../src/adapters/notion');
 const { createJiraClient } = require('../src/adapters/jira');
 const { assertTokenFormat } = require('../src/notionAuth');
-const { scoreFindings, trend } = require('../src/engine/health');
+const { scoreFindings, scoreValue, trend } = require('../src/engine/health');
 const { observeVersion, withObservedVersion, contentHash, MAX_VERSIONS } = require('../src/engine/history');
 const { applyScan, acknowledge } = require('../src/engine/ledger');
 const { createFakeJira, makeClock } = require('./helpers/fakeJira');
@@ -344,20 +344,41 @@ test('Notion configured without a token → warning, no Notion call', async () =
 
 // ----------------------------------------------------------------------------------- score / trend
 
-test('scoreFindings: 15/5/1 per open finding, acknowledged half, floor 0, labels', () => {
+test('scoreFindings: diminishing-returns weights 4/1.5/0.5, acknowledged half, caps 79/94, labels', () => {
   const f = (severity, status = 'open') => ({ severity, status });
-  assert.deepEqual(scoreFindings([]).value, 100);
+  const many = (n, sev, status) => Array.from({ length: n }, () => f(sev, status));
+  assert.equal(scoreFindings([]).value, 100);
   assert.equal(scoreFindings([]).label, 'Healthy');
-  assert.equal(scoreFindings([f('high'), f('medium'), f('low')]).value, 79);
-  assert.equal(scoreFindings([f('high'), f('medium'), f('low')]).label, 'Watch');
-  assert.equal(scoreFindings([f('high', 'acknowledged'), f('medium', 'acknowledged')]).value, 90);
-  assert.equal(scoreFindings([f('low', 'acknowledged')]).value, 100, '99.5 rounds to 100');
+  // 1 high: raw round(100·e^-0.04) = 96, capped at 79 → never Healthy
+  assert.equal(scoreValue(4), 96);
+  assert.equal(scoreFindings([f('high')]).value, 79);
+  assert.equal(scoreFindings([f('high')]).label, 'Watch');
+  assert.equal(scoreFindings([f('high'), f('medium'), f('medium')]).value, 79, '1H+2M: raw 93, capped 79');
+  assert.equal(scoreFindings(many(5, 'medium')).value, 93, '5M: W=7.5 → 92.8 → 93 (under the 94 cap)');
+  assert.equal(scoreFindings([f('medium')]).value, 94, '1M: raw 99, capped 94');
+  assert.equal(scoreFindings([f('low')]).value, 100, '1L: W=0.5 → 99.5 → 100, low findings are not capped');
+  assert.equal(scoreValue(100), 37, 'W = 100 → 36.8 → 37');
+  // Live dev-site state: 26 high + 26 medium + 1 low → W = 104 + 39 + 0.5 = 143.5 → 23.8 → 24
+  const live = [...many(26, 'high'), ...many(26, 'medium'), f('low')];
+  assert.equal(scoreFindings(live).value, 24);
+  assert.equal(scoreFindings(live).label, 'At risk');
+  // Acknowledged: half weight and does not trigger the caps
+  assert.equal(scoreFindings([f('high', 'acknowledged')]).value, 98, 'W=2 → 98, no cap');
+  assert.equal(scoreFindings([f('high', 'acknowledged'), f('medium')]).value, 94, 'W=3.5 → 97, medium cap 94');
   assert.equal(scoreFindings([f('high', 'resolved')]).value, 100);
-  assert.equal(scoreFindings([f('high'), f('high'), f('high'), f('high')]).value, 40);
-  assert.equal(scoreFindings([f('high'), f('high'), f('high'), f('high')]).label, 'At risk');
-  assert.equal(scoreFindings(Array.from({ length: 10 }, () => f('high'))).value, 0);
-  assert.equal(scoreFindings([f('medium')]).value, 95);
-  assert.match(scoreFindings([]).formula, /15.*5.*1.*half/);
+  // Diminishing returns: monotonic, never negative, each extra high costs less
+  let prev = 101;
+  let prevDrop = Infinity;
+  for (let n = 1; n <= 200; n++) {
+    const raw = scoreValue(4 * n);
+    assert.ok(raw <= prev && raw >= 0);
+    if (n > 30) assert.ok(prev - raw <= prevDrop + 1);
+    prevDrop = prev - raw;
+    prev = raw;
+  }
+  assert.equal(scoreFindings(many(25, 'high')).value, 37);
+  assert.equal(scoreFindings(many(25, 'high')).label, 'At risk');
+  assert.match(scoreFindings([]).formula, /high 4, medium 1\.5, low 0\.5.*half.*79.*94.*Healthy ≥ 80/);
 });
 
 test('trend: last two SCAN entries → opened/resolved counts and score delta', () => {
@@ -367,10 +388,10 @@ test('trend: last two SCAN entries → opened/resolved counts and score delta', 
   assert.deepEqual(trend(entries), { previousScanAt: null, openedSinceLast: 2, resolvedSinceLast: 0, scoreDelta: null });
   entries = [...entries, ...acknowledge(entries, 'a', { now: 't1b' })];
   entries = [...entries, ...applyScan(entries, [F('a', 'high'), F('c', 'medium')], { now: 't2' })];
-  // at scan 1: a high open (-15) + b low (-1) = 84; at scan 2 (ack happened in between): a ack (-7.5) + c medium (-5) = 87.5 → 88
-  assert.deepEqual(trend(entries), { previousScanAt: 't1', openedSinceLast: 1, resolvedSinceLast: 1, scoreDelta: 4 });
+  // scan 1: a high open (4) + b low (0.5) → 96, high cap → 79; scan 2 (ack in between): a ack (2) + c medium (1.5) → 97, medium cap → 94
+  assert.deepEqual(trend(entries), { previousScanAt: 't1', openedSinceLast: 1, resolvedSinceLast: 1, scoreDelta: 15 });
   entries = [...entries, ...applyScan(entries, [], { now: 't3' })];
-  assert.deepEqual(trend(entries), { previousScanAt: 't2', openedSinceLast: 0, resolvedSinceLast: 2, scoreDelta: 12 });
+  assert.deepEqual(trend(entries), { previousScanAt: 't2', openedSinceLast: 0, resolvedSinceLast: 2, scoreDelta: 6 });
 });
 
 test('getOverview exposes score, trend and onboarding', async () => {

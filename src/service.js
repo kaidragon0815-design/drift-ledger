@@ -17,6 +17,7 @@ const { createJiraClient, assertProjectKey, assertIssueKey, projectKeyOf } = req
 const confluenceAdapter = () => require('./adapters/confluence');
 const notionAdapter = () => require('./adapters/notion');
 const demoLoader = () => require('./demo/loader');
+const notionDemo = () => require('./demo/notionDemo');
 const { sanitizeMessage, rawMessage } = require('./errors');
 const { createNotionAuth } = require('./notionAuth');
 const { scoreFindings, trend } = require('./engine/health');
@@ -53,6 +54,7 @@ class AdminRequiredError extends Error {
 }
 
 const RESET_CONFIRM = 'RESET';
+const NOTION_DEMO_CONFIRM = 'CONFIRM';
 const INVALID_NOTION_ID = 'Invalid Notion database id (expected 32 hex characters, dashes optional)';
 const REQ_ID_KEY_RE = /^REQ-[A-Z0-9_-]{1,60}$/;
 
@@ -435,6 +437,64 @@ function createService(deps = {}) {
     return { created, skipped, dryRun: false, noop, partial: false, progress, findingsPreview: { summary: overview.summary, findings: overview.findings, score: overview.score } };
   }
 
+  /**
+   * Notion live demo: create Jira work items linked to the requirements of the project's Notion database.
+   * dryRun (default) reads Notion read-only and returns the plan. A real run needs confirm === 'CONFIRM'.
+   * The real run first observes the Notion rows exactly like a scan (reqhist persisted), so the snapshot
+   * of every item records the CURRENT observed version as the version it was "built against". Idempotent
+   * and resumable like loadDemo (same demo record, same time budget and `partial` semantics); a completed
+   * run is followed by a scan. Reset demo deletes these items (they carry drift-ledger-demo).
+   */
+  async function createNotionDemoItems({ projectKey, confirm, dryRun = true }, { by } = {}) {
+    const isDry = dryRun !== false;
+    if (!isDry && confirm !== NOTION_DEMO_CONFIRM) {
+      throw new Error(`Type ${NOTION_DEMO_CONFIRM} to confirm: this creates Jira work items in the project.`);
+    }
+    const startedAt = nowMs();
+    const pk = await authorize(projectKey);
+    const { buildNotionDemoPlan, createNotionItemsInJira, NOTION_DEMO_PLAN } = notionDemo();
+    const [config, demo] = await Promise.all([getConfig(pk), store.getDemo(pk)]);
+    if (!config.notionDatabaseId) throw new Error('No Notion database is configured for this project: add its id in the project configuration first.');
+    const now = clock();
+    const base = { ok: true, dryRun: isDry, created: [], skipped: [], noop: false, partial: false, warnings: [], plan: [], overview: null };
+
+    // Re-run after a completed run: every planned item is already created and linked → nothing to read or write.
+    const recorded = (id) => Boolean(demo && demo.items && demo.items[id] && demo.linked && demo.linked[id]);
+    if (!isDry && NOTION_DEMO_PLAN.every((p) => recorded(p.id))) {
+      let overview = await getOverview({ projectKey: pk });
+      if (!overview.lastScanAt) overview = await runScan({ projectKey: pk }, { by });
+      const plan = NOTION_DEMO_PLAN.map((p) => ({ id: p.id, requirementId: p.requirementId, summary: p.summary, issueKey: demo.items[p.id], action: 'exists' }));
+      return { ...base, skipped: plan.map((p) => p.issueKey), noop: true, plan, overview };
+    }
+
+    const token = await notionAuth.resolveToken();
+    if (!token) throw new Error('No Notion token is set (Jira settings → Apps → Drift Ledger settings).');
+    // The raw Notion error is never attached (no cause): only the redacted, friendly message leaves here.
+    const meta = await timings.track('sources', fetchNotion(config.notionDatabaseId, token)).catch((e) => ({ failed: notionErrorMessage(e, token) }));
+    if (meta.failed) throw new Error(`Notion database: ${meta.failed}`);
+    // Same history machinery as a scan: a real run records the observed version (persist), a dry run does not.
+    const h = await applyNotionHistory(pk, meta.requirements, { persist: !isDry });
+    const notionReqs = h.requirements.map((r) => ({ ...r, source: r.source || 'notion' }));
+    const { plan, warnings } = buildNotionDemoPlan(notionReqs, { demo, now });
+    warnings.unshift(...[...meta.warnings, ...h.warnings].map((w) => `Notion database: ${redact(w, token)}`));
+    if (isDry) return { ...base, plan, warnings };
+
+    const reqById = new Map(notionReqs.map((r) => [r.id, r]));
+    const toDo = plan.filter((p) => p.action === 'create' || p.action === 'repair');
+    if (!toDo.length) {
+      let overview = await getOverview({ projectKey: pk });
+      if (!overview.lastScanAt) overview = await runScan({ projectKey: pk }, { by });
+      return { ...base, skipped: plan.filter((p) => p.issueKey).map((p) => p.issueKey), noop: true, warnings, plan, overview };
+    }
+    const r = await timings.track(
+      'jira',
+      createNotionItemsInJira({ jira: jira(), store, projectKey: pk, plan, reqById, now, by: by || null, deadline: startedAt + demoBudgetMs, nowMs }),
+    );
+    const done = { ...base, created: r.created, skipped: r.skipped, warnings, plan, progress: r.progress };
+    if (r.partial) return { ...done, partial: true, next: 'call again' };
+    return { ...done, overview: await runScan({ projectKey: pk }, { by }) };
+  }
+
   async function linkRequirement({ issueKey, requirementId }, { by } = {}) {
     const key = assertIssueKey(issueKey);
     const reqId = String(requirementId || '').trim().toUpperCase();
@@ -682,6 +742,7 @@ function createService(deps = {}) {
     acknowledgeFinding,
     saveConfig,
     loadDemo,
+    createNotionDemoItems,
     linkRequirement,
     createFixTask,
     listDrift,
@@ -691,4 +752,4 @@ function createService(deps = {}) {
   };
 }
 
-module.exports = { createService, normalizeConfig, assertFindingId, ProjectAccessError, AdminRequiredError, FINDING_ID_RE, DEFAULT_CONFIG, ALL_PACK_KEYS, RESET_CONFIRM, redact, fitReqCache, MAX_TRACKED_REQS, DEMO_TIME_BUDGET_MS };
+module.exports = { createService, normalizeConfig, assertFindingId, ProjectAccessError, AdminRequiredError, FINDING_ID_RE, DEFAULT_CONFIG, ALL_PACK_KEYS, RESET_CONFIRM, NOTION_DEMO_CONFIRM, redact, fitReqCache, MAX_TRACKED_REQS, DEMO_TIME_BUDGET_MS };

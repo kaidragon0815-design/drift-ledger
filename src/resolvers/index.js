@@ -75,6 +75,17 @@ function buildHandlers(serviceFactory = () => createService()) {
         },
         who(context),
       ),
+    // Notion live demo (dryRun default true; a real write needs confirm === 'CONFIRM'). The service checks
+    // BROWSE on the trusted project key before any KVS or Notion read.
+    createNotionDemoItems: async ({ payload, context, svc }) =>
+      svc().createNotionDemoItems(
+        {
+          projectKey: projectKeyFrom(payload, context),
+          confirm: payload && payload.confirm,
+          dryRun: !(payload && payload.dryRun === false),
+        },
+        who(context),
+      ),
     linkRequirement: async ({ payload, context, svc }) =>
       svc().linkRequirement({ issueKey: issueKeyFrom(payload, context), requirementId: payload && payload.requirementId }, who(context)),
     createFixTask: async ({ payload, context, svc }) =>
