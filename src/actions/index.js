@@ -9,6 +9,7 @@ const { createService } = require('../service');
 const { projectKeyOf, assertProjectKey, assertIssueKey } = require('../adapters/jira');
 const { assertFindingId } = require('../service');
 const { sanitizeMessage } = require('../errors');
+const { withTiming } = require('../timing');
 
 let serviceFactory = () => createService();
 
@@ -81,39 +82,42 @@ function accountId(payload) {
   return c.accountId || c.principal?.accountId || null;
 }
 
-async function safe(fn) {
-  try {
-    return await fn();
-  } catch (e) {
-    return { error: sanitizeMessage(e) };
-  }
+/** Run an action with one lazily created service; never throws; logs one timing line. */
+function safe(name, fn) {
+  return withTiming(name, () => serviceFactory(), async (svc) => {
+    try {
+      return await fn(svc);
+    } catch (e) {
+      return { error: sanitizeMessage(e) };
+    }
+  });
 }
 
 const NEED_PROJECT = { error: 'projectKey is required (open a Jira project or pass projectKey).' };
 
 async function listDrift(payload) {
-  return safe(async () => {
+  return safe('listDrift', async (svc) => {
     const projectKey = resolveProjectKey(payload);
     if (!projectKey) return NEED_PROJECT;
-    return serviceFactory().listDrift({ projectKey, severity: payload && payload.severity }, { by: accountId(payload) });
+    return svc().listDrift({ projectKey, severity: payload && payload.severity }, { by: accountId(payload) });
   });
 }
 
 async function explainDrift(payload) {
-  return safe(async () => {
+  return safe('explainDrift', async (svc) => {
     const findingId = resolveFindingId(payload);
     if (!findingId) return { error: 'findingId is required.' };
     const projectKey = resolveProjectKey(payload);
     if (!projectKey) return NEED_PROJECT;
-    return serviceFactory().explainDrift({ projectKey, findingId });
+    return svc().explainDrift({ projectKey, findingId });
   });
 }
 
 async function traceIssue(payload) {
-  return safe(async () => {
+  return safe('traceIssue', async (svc) => {
     const issueKey = resolveIssueKey(payload);
     if (!issueKey) return { error: 'issueKey is required (open a Jira issue or pass issueKey).' };
-    return serviceFactory().getIssueTrace({ issueKey });
+    return svc().getIssueTrace({ issueKey });
   });
 }
 
@@ -128,25 +132,25 @@ function confirmationRequest(action, details) {
 }
 
 async function linkRequirement(payload) {
-  return safe(async () => {
+  return safe('linkRequirement', async (svc) => {
     const issueKey = resolveIssueKey(payload);
     const raw = payload && payload.requirementId;
     if (!issueKey || !raw) return { error: 'issueKey and requirementId are required.' };
     const requirementId = String(raw).trim().toUpperCase();
     if (!/^REQ-[A-Z0-9_-]{1,40}$/.test(requirementId)) return { error: 'Invalid requirement id (expected REQ-...).' };
     if (!isConfirmed(payload)) return confirmationRequest('link-requirement', { issueKey, requirementId });
-    return serviceFactory().linkRequirement({ issueKey, requirementId }, { by: accountId(payload) });
+    return svc().linkRequirement({ issueKey, requirementId }, { by: accountId(payload) });
   });
 }
 
 async function createFixTask(payload) {
-  return safe(async () => {
+  return safe('createFixTask', async (svc) => {
     const findingId = resolveFindingId(payload);
     if (!findingId) return { error: 'findingId is required.' };
     const projectKey = resolveProjectKey(payload);
     if (!projectKey) return NEED_PROJECT;
     if (!isConfirmed(payload)) return confirmationRequest('create-fix-task', { findingId, projectKey });
-    return serviceFactory().createFixTask({ projectKey, findingId }, { by: accountId(payload) });
+    return svc().createFixTask({ projectKey, findingId }, { by: accountId(payload) });
   });
 }
 

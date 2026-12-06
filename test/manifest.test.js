@@ -42,6 +42,7 @@ test('manifest declares modules, actions, functions and resources', () => {
   assert.ok(manifest.includes('render: native'));
   assert.ok(manifest.includes('path: src/frontend/projectPage.jsx'));
   assert.ok(manifest.includes('path: src/frontend/issuePanel.jsx'));
+  assert.ok(manifest.includes('path: src/frontend/issueContext.jsx'));
   assert.ok(manifest.includes('path: resource/agent'));
   assert.ok(manifest.includes('- address: https://api.notion.com'));
   for (const scope of ['read:jira-work', 'write:jira-work', 'storage:app', 'read:page:confluence']) assert.ok(manifest.includes(`- ${scope}`), scope);
@@ -90,4 +91,15 @@ test('agent prompt enforces no-invention and confirmation rules', () => {
   assert.match(prompt, /Never invent drift/);
   assert.match(prompt, /link-requirement or create-fix-task/);
   assert.match(prompt, /confirmation/);
+});
+
+test('issue context module: UI Kit, same resolver function, required title + label', () => {
+  const block = manifest.split('jira:issueContext:')[1].split('rovo:agent:')[0];
+  assert.match(block, /- key: drift-ledger-issue-context\n/);
+  assert.match(block, /resource: issueContext\n/);
+  assert.match(block, /resolver:\n\s+function: resolver\n/);
+  assert.match(block, /render: native\n/);
+  assert.match(block, /title: Drift Ledger\n/);
+  assert.match(block, /label: Drift Ledger\n/);
+  assert.match(manifest, /- key: issueContext\n\s+path: src\/frontend\/issueContext.jsx/);
 });

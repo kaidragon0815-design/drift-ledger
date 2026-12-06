@@ -7,6 +7,7 @@
 const ResolverModule = require('@forge/resolver');
 const { createService } = require('../service');
 const { assertProjectKey, assertIssueKey, projectKeyOf } = require('../adapters/jira');
+const { withTiming } = require('../timing');
 
 const Resolver = ResolverModule.default || ResolverModule;
 
@@ -50,22 +51,21 @@ function clipKey(v) {
  * @param {() => ReturnType<typeof createService>} serviceFactory
  */
 function buildHandlers(serviceFactory = () => createService()) {
-  const svc = () => serviceFactory();
   const who = (context) => ({ by: (context && context.accountId) || null });
-  return {
-    getOverview: async ({ payload, context }) => svc().getOverview({ projectKey: projectKeyFrom(payload, context) }),
-    runScan: async ({ payload, context }) => svc().runScan({ projectKey: projectKeyFrom(payload, context) }, who(context)),
-    getIssueTrace: async ({ payload, context }) => svc().getIssueTrace({ issueKey: issueKeyFrom(payload, context) }),
-    acknowledgeFinding: async ({ payload, context }) =>
+  const handlers = {
+    getOverview: async ({ payload, context, svc }) => svc().getOverview({ projectKey: projectKeyFrom(payload, context) }),
+    runScan: async ({ payload, context, svc }) => svc().runScan({ projectKey: projectKeyFrom(payload, context) }, who(context)),
+    getIssueTrace: async ({ payload, context, svc }) => svc().getIssueTrace({ issueKey: issueKeyFrom(payload, context) }),
+    acknowledgeFinding: async ({ payload, context, svc }) =>
       svc().acknowledgeFinding({ projectKey: projectKeyFrom(payload, context), findingId: payload && payload.findingId, note: payload && payload.note }, who(context)),
-    saveConfig: async ({ payload, context }) =>
+    saveConfig: async ({ payload, context, svc }) =>
       svc().saveConfig({
         projectKey: projectKeyFrom(payload, context),
         confluencePageIds: payload && payload.confluencePageIds,
         notionDatabaseId: payload && payload.notionDatabaseId,
         packs: payload && payload.packs,
       }),
-    loadDemo: async ({ payload, context }) =>
+    loadDemo: async ({ payload, context, svc }) =>
       svc().loadDemo(
         {
           projectKey: projectKeyFrom(payload, context),
@@ -75,11 +75,15 @@ function buildHandlers(serviceFactory = () => createService()) {
         },
         who(context),
       ),
-    linkRequirement: async ({ payload, context }) =>
+    linkRequirement: async ({ payload, context, svc }) =>
       svc().linkRequirement({ issueKey: issueKeyFrom(payload, context), requirementId: payload && payload.requirementId }, who(context)),
-    createFixTask: async ({ payload, context }) =>
+    createFixTask: async ({ payload, context, svc }) =>
       svc().createFixTask({ projectKey: projectKeyFrom(payload, context), findingId: payload && payload.findingId }, who(context)),
   };
+  // One service per call; each call logs exactly one timing line ({fn, ok, totalMs, steps}) when it settles.
+  return Object.fromEntries(
+    Object.entries(handlers).map(([name, fn]) => [name, (req) => withTiming(name, serviceFactory, (svc) => fn({ ...req, svc }))]),
+  );
 }
 
 function createResolver(serviceFactory) {

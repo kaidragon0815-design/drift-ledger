@@ -3,6 +3,8 @@
  */
 'use strict';
 
+require('../src/timing').setTimingSink(() => {}); // keep test output free of timing lines
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const actions = require('../src/actions');

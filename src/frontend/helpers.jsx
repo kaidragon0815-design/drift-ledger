@@ -103,3 +103,63 @@ export function errorMessage(err, fallback = 'Unexpected error occurred.') {
   if (err.message) return String(err.message);
   return fallback;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Pure view helpers below are unit-tested by loading this file as an ES module in Node
+// (test/frontend-helpers.test.js). Keep this file free of imports and JSX.
+// ---------------------------------------------------------------------------------------------
+
+export const EVIDENCE_MAX_CHARS = 90;
+export const EVIDENCE_COLLAPSED_LINES = 2;
+
+/** Truncate to at most `max` characters (code points, so CJK/emoji are never split), ending with "…". */
+export function truncateText(text, max = EVIDENCE_MAX_CHARS) {
+  const chars = Array.from(String(text == null ? '' : text));
+  if (chars.length <= max) return chars.join('');
+  return chars.slice(0, Math.max(1, max - 1)).join('').trimEnd() + '…';
+}
+
+/**
+ * What to render for one finding's evidence.
+ * Collapsed: at most `collapsedLines` lines, each truncated to `max` chars, plus a "+N more" count.
+ * Expanded: every line in full. `canToggle` is true only when collapsing actually hides something.
+ */
+export function evidenceView(evidence, { expanded = false, max = EVIDENCE_MAX_CHARS, collapsedLines = EVIDENCE_COLLAPSED_LINES } = {}) {
+  const all = formatEvidenceLines(evidence);
+  const canToggle = all.length > collapsedLines || all.some((l) => Array.from(l).length > max);
+  if (expanded) return { lines: all, hiddenCount: 0, canToggle, expanded: true };
+  return {
+    lines: all.slice(0, collapsedLines).map((l) => truncateText(l, max)),
+    hiddenCount: Math.max(0, all.length - collapsedLines),
+    canToggle,
+    expanded: false,
+  };
+}
+
+/** Toggle one finding id in an `{[id]: true}` map (immutable). */
+export function toggleExpanded(map, id) {
+  const next = { ...(map || {}) };
+  if (next[id]) delete next[id];
+  else next[id] = true;
+  return next;
+}
+
+/** Count findings by severity. */
+export function severityCounts(findings) {
+  const out = { high: 0, medium: 0, low: 0, total: 0 };
+  for (const f of Array.isArray(findings) ? findings : []) {
+    const s = f && (f.severity === 'high' || f.severity === 'medium') ? f.severity : 'low';
+    out[s]++;
+    out.total++;
+  }
+  return out;
+}
+
+/** Lozenge text + appearance for "versions behind" (null = unlinked or requirement missing). */
+export function versionsBehindView(versionsBehind, requirementId) {
+  if (versionsBehind === null || versionsBehind === undefined) {
+    return requirementId ? { appearance: 'moved', text: 'Requirement not found' } : { appearance: 'default', text: 'Not linked' };
+  }
+  if (versionsBehind === 0) return { appearance: 'success', text: '0 versions behind (up to date)' };
+  return { appearance: 'removed', text: `${versionsBehind} ${versionsBehind === 1 ? 'version' : 'versions'} behind` };
+}

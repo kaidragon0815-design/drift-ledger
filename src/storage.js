@@ -2,7 +2,8 @@
  * Drift Ledger — KVS storage layer (@forge/kvs), with an in-memory implementation for tests.
  * Created 2026-12-06.
  *
- * Keys: ledger:<projectKey>[:<n>] (append-only entries, chunked by 200), reqcache:<projectKey>,
+ * Keys: ledger:<projectKey>[:<n>] (append-only entries, chunked by 200), ledgermeta:<projectKey>
+ *       ({chunks: n}, a read hint so chunks can be fetched in parallel), reqcache:<projectKey>,
  *       config:<projectKey>, demo:<projectKey>
  */
 'use strict';
@@ -34,14 +35,69 @@ function chunkKey(projectKey, n) {
   return n === 0 ? `ledger:${projectKey}` : `ledger:${projectKey}:${n}`;
 }
 
+function metaKey(projectKey) {
+  return `ledgermeta:${projectKey}`;
+}
+
+const MAX_CHUNKS = 10000;
+
+/**
+ * Per-invocation memo over a KVS client: the same key is never read twice in one invocation (concurrent
+ * readers share one in-flight promise). Writes go through and refresh the memo. Callers receive clones,
+ * so a caller mutating a value cannot affect another reader. `track(promise)` (optional) times reads.
+ */
+function createMemoKvs(getBase, { track } = {}) {
+  const memo = new Map();
+  const base = typeof getBase === 'function' ? getBase : () => getBase;
+  const clone = (v) => (v === undefined || v === null ? v : structuredClone(v));
+  return {
+    memo,
+    get(key) {
+      if (!memo.has(key)) {
+        const p = Promise.resolve().then(() => base().get(key));
+        memo.set(key, p);
+        p.catch(() => memo.get(key) === p && memo.delete(key));
+      }
+      const shared = memo.get(key);
+      return (track ? track(shared) : shared).then(clone);
+    },
+    async set(key, value) {
+      memo.delete(key);
+      await base().set(key, value);
+      memo.set(key, Promise.resolve(clone(value)));
+    },
+    async delete(key) {
+      memo.delete(key);
+      await base().delete(key);
+    },
+  };
+}
+
 function createStore(kvsArg) {
   let kvsInstance = kvsArg || null;
   const kvs = () => kvsInstance || (kvsInstance = defaultKvs());
 
+  /**
+   * Read all chunks. Wave 1 fetches the chunk-count hint plus chunks 0 and 1 in parallel; if the hint says
+   * there are more, the rest are fetched in one parallel wave. The sequential loop below then validates the
+   * prefetched chunks with the original stop rules (empty or partial chunk ends the ledger), and keeps
+   * reading sequentially if the hint is missing (legacy data) or stale, so a hint can never truncate data.
+   */
   async function readLedger(projectKey) {
+    const [meta, c0, c1] = await Promise.all([kvs().get(metaKey(projectKey)), kvs().get(chunkKey(projectKey, 0)), kvs().get(chunkKey(projectKey, 1))]);
+    const known = new Map([
+      [0, c0],
+      [1, c1],
+    ]);
+    const hint = meta && Number.isInteger(meta.chunks) ? Math.min(Math.max(meta.chunks, 0), MAX_CHUNKS) : 0;
+    const fullStart = Array.isArray(c0) && c0.length === CHUNK_SIZE && Array.isArray(c1) && c1.length === CHUNK_SIZE;
+    if (hint > 2 && fullStart) {
+      const rest = await Promise.all(Array.from({ length: hint - 2 }, (_, i) => kvs().get(chunkKey(projectKey, i + 2))));
+      rest.forEach((c, i) => known.set(i + 2, c));
+    }
     const entries = [];
-    for (let n = 0; n < 10000; n++) {
-      const chunk = await kvs().get(chunkKey(projectKey, n));
+    for (let n = 0; n < MAX_CHUNKS; n++) {
+      const chunk = known.has(n) ? known.get(n) : await kvs().get(chunkKey(projectKey, n));
       if (!Array.isArray(chunk) || chunk.length === 0) break;
       entries.push(...chunk);
       if (chunk.length < CHUNK_SIZE) break;
@@ -49,7 +105,11 @@ function createStore(kvsArg) {
     return entries;
   }
 
-  /** Append entries; only the last (partial) chunk and new chunks are rewritten. Prior entries are never altered. */
+  /**
+   * Append entries; only the last (partial) chunk and new chunks are rewritten. Prior entries are never
+   * altered. Chunks are written before the chunk-count hint, so a failed hint write leaves a stale-low
+   * hint, which readLedger tolerates.
+   */
   async function appendLedger(projectKey, newEntries, existing) {
     if (!newEntries || newEntries.length === 0) return existing || (await readLedger(projectKey));
     const current = existing || (await readLedger(projectKey));
@@ -59,6 +119,7 @@ function createStore(kvsArg) {
     for (let n = firstDirty; n < chunks.length; n++) {
       await kvs().set(chunkKey(projectKey, n), chunks[n]);
     }
+    await kvs().set(metaKey(projectKey), { chunks: chunks.length });
     return all;
   }
 
@@ -86,4 +147,4 @@ function createStore(kvsArg) {
   };
 }
 
-module.exports = { createStore, createMemoryKvs, chunkKey };
+module.exports = { createStore, createMemoryKvs, createMemoKvs, chunkKey, metaKey };

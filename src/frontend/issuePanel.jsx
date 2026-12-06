@@ -2,7 +2,7 @@
  * Drift Ledger — Jira Issue Panel UI Kit v12 frontend.
  * Created 2026-12-06.
  */
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import ForgeReconciler, {
   Badge,
   Box,
@@ -20,7 +20,6 @@ import ForgeReconciler, {
   ModalTitle,
   ModalTransition,
   SectionMessage,
-  Spinner,
   Stack,
   Text,
   Textfield,
@@ -31,12 +30,14 @@ import { invoke } from '@forge/bridge';
 import {
   errorMessage,
   findingStatusAppearance,
-  formatEvidenceLines,
   formatTimestamp,
   packLabel,
   severityAppearance,
   severityLabel,
+  toggleExpanded,
+  versionsBehindView,
 } from './helpers.jsx';
+import { EvidenceCell, TraceSkeleton, useIssueTrace } from './issueTrace.jsx';
 
 const panelStyle = xcss({
   padding: 'space.150',
@@ -64,10 +65,10 @@ function IssuePanelApp() {
   const context = useProductContext();
   const issueKey = context?.extension?.issue?.key || null;
 
-  const [trace, setTrace] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+  // Exactly one getIssueTrace call per issue key; no other resolver is called on load.
+  const { trace, loading, error, reload } = useIssueTrace(issueKey);
   const [banner, setBanner] = useState(null);
+  const [expandedEvidence, setExpandedEvidence] = useState({});
 
   // Link requirement form & confirm modal state
   const [reqIdInput, setReqIdInput] = useState('');
@@ -78,31 +79,12 @@ function IssuePanelApp() {
   const [linking, setLinking] = useState(false);
   const [linkModalError, setLinkModalError] = useState(null);
 
-  const loadTrace = useCallback(
-    async ({ silent = false } = {}) => {
-      if (!issueKey) return;
-      if (!silent) setLoading(true);
-      setError(null);
-      try {
-        const res = await invoke('getIssueTrace', { issueKey });
-        setTrace(res);
-        if (res?.item?.requirementId) {
-          setReqIdInput((prev) => prev || res.item.requirementId);
-        }
-      } catch (err) {
-        setError(errorMessage(err, 'Failed to load issue drift trace.'));
-      } finally {
-        if (!silent) setLoading(false);
-      }
-    },
-    [issueKey],
-  );
-
   useEffect(() => {
-    if (issueKey) {
-      loadTrace();
-    }
-  }, [issueKey, loadTrace]);
+    const linked = trace?.item?.requirementId;
+    if (linked) setReqIdInput((prev) => prev || linked);
+  }, [trace]);
+
+  const toggleEvidence = (id) => setExpandedEvidence((prev) => toggleExpanded(prev, id));
 
   const handleOpenLinkConfirm = () => {
     const normalized = reqIdInput.trim().toUpperCase();
@@ -142,7 +124,7 @@ function IssuePanelApp() {
         title: 'Requirement linked',
         body: `Linked ${issueKey} to ${pendingReqId} and captured a snapshot of the current requirement version.`,
       });
-      await loadTrace({ silent: true });
+      await reload({ force: true, silent: true });
     } catch (err) {
       setLinkModalError(errorMessage(err, 'Failed to link requirement.'));
     } finally {
@@ -151,12 +133,10 @@ function IssuePanelApp() {
   };
 
   if (!context) {
+    // Render instantly, before the product context (and the resolver call) are available.
     return (
       <Box xcss={panelStyle}>
-        <Inline space="space.150" alignBlock="center">
-          <Spinner size="small" />
-          <Text>Loading Jira issue context...</Text>
-        </Inline>
+        <TraceSkeleton issueKey={null} />
       </Box>
     );
   }
@@ -178,27 +158,13 @@ function IssuePanelApp() {
   const snapshotVersion = item?.snapshot?.requirementVersion ?? null;
 
   const renderVersionsBehind = () => {
-    if (versionsBehind === null || versionsBehind === undefined) {
-      // versionsBehind is null both when unlinked and when the linked requirement is missing from sources.
-      return item?.requirementId ? (
-        <Lozenge appearance="moved">Requirement not found</Lozenge>
-      ) : (
-        <Lozenge appearance="default">Not linked</Lozenge>
-      );
-    }
-    if (versionsBehind === 0) {
-      return <Lozenge appearance="success">0 versions behind (up to date)</Lozenge>;
-    }
-    return (
-      <Lozenge appearance="removed">
-        {versionsBehind} {versionsBehind === 1 ? 'version' : 'versions'} behind
-      </Lozenge>
-    );
+    // versionsBehind is null both when unlinked and when the linked requirement is missing from sources.
+    const v = versionsBehindView(versionsBehind, item?.requirementId);
+    return <Lozenge appearance={v.appearance}>{v.text}</Lozenge>;
   };
 
   const findingRows = findings.map((f) => {
     const statusVal = f.status || 'open';
-    const evidenceLines = formatEvidenceLines(f.evidence);
     return {
       key: f.id,
       cells: [
@@ -222,13 +188,7 @@ function IssuePanelApp() {
         {
           key: `${f.id}-ev`,
           content: (
-            <Stack space="space.050">
-              {evidenceLines.map((line, idx) => (
-                <Text key={`${f.id}-ev-${idx}`} size="small">
-                  {line}
-                </Text>
-              ))}
-            </Stack>
+            <EvidenceCell findingId={f.id} evidence={f.evidence} expanded={Boolean(expandedEvidence[f.id])} onToggle={toggleEvidence} />
           ),
         },
         {
@@ -252,9 +212,9 @@ function IssuePanelApp() {
           <Inline space="space.100" alignBlock="center">
             <Heading size="small">Drift Ledger</Heading>
             <Lozenge appearance="inprogress">{issueKey}</Lozenge>
-            {renderVersionsBehind()}
+            {loading ? null : renderVersionsBehind()}
           </Inline>
-          <Button appearance="subtle" isDisabled={loading} onClick={() => loadTrace()}>
+          <Button appearance="subtle" isDisabled={loading} onClick={() => reload({ force: true })}>
             Refresh
           </Button>
         </Inline>
@@ -272,10 +232,7 @@ function IssuePanelApp() {
         ) : null}
 
         {loading ? (
-          <Inline space="space.150" alignBlock="center">
-            <Spinner size="small" />
-            <Text>Tracing linked requirement and findings...</Text>
-          </Inline>
+          <TraceSkeleton issueKey={issueKey} compact />
         ) : (
           <>
             {/* Linked Requirement Summary */}

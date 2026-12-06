@@ -82,12 +82,13 @@ test('chunkEntries and KVS store chunk at 200 entries without rewriting full chu
   let writes = 0;
   const origSet = kvs.set;
   kvs.set = async (k, v) => {
-    writes++;
+    if (k.startsWith('ledger:')) writes++;
     assert.notEqual(k, 'ledger:DL', 'full first chunk must not be rewritten');
     return origSet(k, v);
   };
   await store.appendLedger('DL', entries.slice(250));
   assert.equal(writes, 2);
+  assert.deepEqual(await kvs.get('ledgermeta:DL'), { chunks: 3 }, 'chunk-count hint written after the chunks');
   const back = await store.readLedger('DL');
   assert.equal(back.length, 450);
   assert.equal(back.at(-1).seq, 450);

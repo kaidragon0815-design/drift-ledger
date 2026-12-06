@@ -5,6 +5,8 @@
  */
 'use strict';
 
+require('../src/timing').setTimingSink(() => {}); // keep test output free of timing lines
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -181,7 +183,6 @@ test('every project-keyed service call checks BROWSE via the Jira client before 
     () => svc.acknowledgeFinding({ projectKey: 'KM', findingId: FID }),
     () => svc.createFixTask({ projectKey: 'KM', findingId: FID }),
     () => svc.saveConfig({ projectKey: 'KM', packs: ['campaign'] }),
-    () => svc.getIssueTrace({ issueKey: 'KM-1' }),
     () => svc.linkRequirement({ issueKey: 'KM-1', requirementId: 'REQ-1' }),
     () => svc.loadDemo({ projectKey: 'KM', dryRun: false }),
   ];
@@ -191,6 +192,22 @@ test('every project-keyed service call checks BROWSE via the Jira client before 
   assert.deepEqual(reads, [], 'no KVS read for a project the user cannot browse');
   assert.equal(JSON.stringify([...kvs.map]), before, 'no KVS write either');
   assert.ok(!jira.calls.some((c) => c[0] !== 'browse'), 'no other Jira call either');
+});
+
+test('getIssueTrace (speculative parallel reads) still returns nothing and writes nothing without BROWSE', async () => {
+  const { svc, kvs, jira } = svcWith({ denied: ['KM'] });
+  await kvs.set('ledger:KM', [{ seq: 1, type: 'SCAN', at: NOW }]);
+  await kvs.set('reqcache:KM', { at: NOW, requirements: [], warnings: [] });
+  const before = JSON.stringify([...kvs.map]);
+  // Even when the speculative work item read fails, the caller sees the permission error, not the 404.
+  await assert.rejects(
+    () => svc.getIssueTrace({ issueKey: 'KM-1' }),
+    (e) => e instanceof ProjectAccessError && /permission to browse project KM/.test(e.message),
+  );
+  assert.equal(JSON.stringify([...kvs.map]), before, 'no KVS write');
+  assert.ok(!jira.calls.some((c) => !['browse', 'get'].includes(c[0])), 'only the read-only BROWSE check and asUser GET of the issue');
+  // Let speculative reads settle: no unhandled rejection may escape (node --test would fail the run).
+  await new Promise((r) => setImmediate(r));
 });
 
 test('permission check is cached per service instance (per invocation)', async () => {

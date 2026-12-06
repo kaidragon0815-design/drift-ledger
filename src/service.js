@@ -8,7 +8,8 @@
 const engine = require('./engine');
 const { compareFindings, buildSnapshot, SEVERITIES } = require('./engine/model');
 const { PACKS_BY_KEY } = require('./engine/packs');
-const { createStore } = require('./storage');
+const { createStore, createMemoKvs } = require('./storage');
+const { createTimings } = require('./timing');
 const { createJiraClient, assertProjectKey, assertIssueKey, projectKeyOf } = require('./adapters/jira');
 const confluenceAdapter = require('./adapters/confluence');
 const notionAdapter = require('./adapters/notion');
@@ -67,7 +68,12 @@ function withState(s) {
 }
 
 function createService(deps = {}) {
-  const store = deps.store || createStore(deps.kvs);
+  // A service instance lives for one resolver / action invocation, so these per-instance caches are
+  // per-invocation: every KVS key is read at most once (see createMemoKvs) and all reads are timed.
+  const timings = deps.timings || createTimings(deps.now);
+  const store =
+    deps.store ||
+    createStore(createMemoKvs(() => deps.kvs || require('@forge/kvs').kvs, { track: (p) => timings.track('kvs', p) }));
   let jiraClient = deps.jira || null;
   const jira = () => jiraClient || (jiraClient = createJiraClient());
   const confluence = deps.confluence || confluenceAdapter;
@@ -85,7 +91,7 @@ function createService(deps = {}) {
     if (!access.has(pk)) {
       const client = jira();
       if (typeof client.canBrowseProject !== 'function') throw new Error('Project permission check unavailable');
-      access.set(pk, Promise.resolve(client.canBrowseProject(pk)).then(Boolean));
+      access.set(pk, timings.track('authorize', Promise.resolve().then(() => client.canBrowseProject(pk))).then(Boolean));
     }
     let ok;
     try {
@@ -115,20 +121,26 @@ function createService(deps = {}) {
   async function loadRequirements(projectKey, config, { persist = true } = {}) {
     const requirements = [];
     const warnings = [];
-    for (const pageId of config.confluencePageIds || []) {
-      try {
-        requirements.push(...(await confluence.fetchRequirementsFromPage(pageId)));
-      } catch (e) {
-        warnings.push(`Confluence page ${pageId}: ${sanitizeMessage(e)}`);
-      }
-    }
+    // All sources are fetched in parallel; results and warnings keep the configured order.
+    const pageIds = config.confluencePageIds || [];
+    const notionWanted = Boolean(config.notionDatabaseId) && notion.isEnabled();
+    const settled = await timings.track(
+      'sources',
+      Promise.allSettled([
+        ...pageIds.map((pageId) => Promise.resolve().then(() => confluence.fetchRequirementsFromPage(pageId))),
+        ...(notionWanted ? [Promise.resolve().then(() => notion.fetchNotionRequirements(config.notionDatabaseId))] : []),
+      ]),
+    );
+    pageIds.forEach((pageId, i) => {
+      const r = settled[i];
+      if (r.status === 'fulfilled') requirements.push(...(r.value || []));
+      else warnings.push(`Confluence page ${pageId}: ${sanitizeMessage(r.reason)}`);
+    });
     if (config.notionDatabaseId) {
-      if (notion.isEnabled()) {
-        try {
-          requirements.push(...(await notion.fetchNotionRequirements(config.notionDatabaseId)));
-        } catch (e) {
-          warnings.push(`Notion database: ${sanitizeMessage(e)}`);
-        }
+      if (notionWanted) {
+        const r = settled[pageIds.length];
+        if (r.status === 'fulfilled') requirements.push(...(r.value || []));
+        else warnings.push(`Notion database: ${sanitizeMessage(r.reason)}`);
       } else {
         warnings.push('Notion database configured but NOTION_TOKEN is not set; skipped.');
       }
@@ -166,30 +178,53 @@ function createService(deps = {}) {
     const pk = await authorize(projectKey);
     const config = await getConfig(pk);
     const { requirements, warnings } = await loadRequirements(pk, config);
-    const workItems = await jira().searchProjectIssues(pk);
+    const workItems = await timings.track('jira', jira().searchProjectIssues(pk));
     const now = clock();
-    const { findings } = engine.scan({ requirements, workItems, packs: config.packs, now, sourcesComplete: warnings.length === 0 });
+    const { findings } = timings.sync('engine', () => engine.scan({ requirements, workItems, packs: config.packs, now, sourcesComplete: warnings.length === 0 }));
     const entries = await store.readLedger(pk);
     const newEntries = engine.applyScan(entries, findings, { by: by || 'drift-ledger', now });
     await store.appendLedger(pk, newEntries, entries);
     return getOverview({ projectKey: pk }, { warnings });
   }
 
+  /** Requirements from an already-read cache + demo record (no extra KVS read). */
+  function requirementsFrom(cache, demo) {
+    const demoReqs = demo && Array.isArray(demo.requirements) ? demo.requirements : [];
+    return { requirements: [...(cache.requirements || []), ...demoReqs], warnings: cache.warnings || [] };
+  }
+
+  /**
+   * Issue panel / issue context / trace-issue. Latency-critical, so every independent read starts at once:
+   * the BROWSE check, the Jira work item (one GET incl. the link property) and all KVS reads (config,
+   * ledger chunks, requirement cache, demo). Nothing is returned (and nothing is written) unless the
+   * permission check succeeded: the speculative results are discarded and the permission error is thrown.
+   * Serial awaited round-trips: max(authorize, workItem, KVS wave(s)) instead of authorize → reads → cache.
+   */
   async function getIssueTrace({ issueKey }) {
     const key = assertIssueKey(issueKey);
-    const pk = await authorize(projectKeyOf(key));
-    const [item, config, entries] = await Promise.all([jira().getWorkItem(key), getConfig(pk), store.readLedger(pk)]);
-    const { requirements, warnings } = await cachedRequirements(pk);
-    const scanFn = (input) => engine.scan({ ...input, sourcesComplete: warnings.length === 0 });
-    const t = engine.trace(key, { workItems: [item], requirements, packs: config.packs, now: clock(), scanFn });
-    const state = engine.replay(entries);
-    const findings = t.findings
-      .filter((f) => f.ruleId !== 'UNCOVERED_REQUIREMENT')
-      .map((f) => {
-        const s = state.get(f.id);
-        return s ? withState({ ...s, finding: f }) : f;
-      });
-    return { item: t.item, requirement: t.requirement, versionsBehind: t.versionsBehind, findings };
+    const pk = assertProjectKey(projectKeyOf(key));
+    const authP = authorize(pk);
+    const itemP = timings.track('workItem', Promise.resolve().then(() => jira().getWorkItem(key)));
+    const kvsP = Promise.all([getConfig(pk), store.readLedger(pk), store.getReqCache(pk), store.getDemo(pk)]);
+    // Speculative reads must never surface as unhandled rejections when authorization fails first.
+    itemP.catch(() => {});
+    kvsP.catch(() => {});
+    await authP; // throws ProjectAccessError → speculative results are dropped
+    const [item, [config, entries, cache, demo]] = await Promise.all([itemP, kvsP]);
+    const { requirements, warnings } = cache ? requirementsFrom(cache, demo) : await loadRequirements(pk, config, { persist: false });
+    const result = timings.sync('engine', () => {
+      const scanFn = (input) => engine.scan({ ...input, sourcesComplete: warnings.length === 0 });
+      const t = engine.trace(key, { workItems: [item], requirements, packs: config.packs, now: clock(), scanFn });
+      const state = engine.replay(entries);
+      const findings = t.findings
+        .filter((f) => f.ruleId !== 'UNCOVERED_REQUIREMENT')
+        .map((f) => {
+          const st = state.get(f.id);
+          return st ? withState({ ...st, finding: f }) : f;
+        });
+      return { item: t.item, requirement: t.requirement, versionsBehind: t.versionsBehind, findings };
+    });
+    return { ...result, timings: timings.snapshot() };
   }
 
   async function acknowledgeFinding({ projectKey, findingId, note }, { by } = {}) {
@@ -276,7 +311,7 @@ function createService(deps = {}) {
     if (!ov.lastScanAt) {
       const config = await getConfig(pk);
       const { requirements, warnings } = await cachedRequirements(pk);
-      const workItems = await jira().searchProjectIssues(pk);
+      const workItems = await timings.track('jira', jira().searchProjectIssues(pk));
       const { findings, summary } = engine.scan({ requirements, workItems, packs: config.packs, now: clock(), sourcesComplete: warnings.length === 0 });
       ov = { ...ov, findings, summary, warnings };
       preview = true;
@@ -322,6 +357,7 @@ function createService(deps = {}) {
     listDrift,
     explainDrift,
     store,
+    timings: () => timings.snapshot(),
   };
 }
 

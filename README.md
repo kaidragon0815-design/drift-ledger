@@ -23,10 +23,10 @@ Business teams rarely fail because nobody wrote the requirement down. They fail 
 ## Features
 
 - **Append-Only Ledger with Replay:** Current finding state is derived deterministically by replaying immutable ledger entries stored in chunked Forge KVS (`200` entries per chunk). Scans are idempotent — re-scanning unchanged state opens no duplicates, and fixed drift automatically emits `FINDING_RESOLVED`.
-- **100% Deterministic Rule Engine (No Forge LLM):** Pure JavaScript engine (`src/engine/`) with zero Forge dependencies and zero external AI calls (`@forge/llm` is never used). Every finding is reproducible and unit-tested (`47` tests via `node --test`).
+- **100% Deterministic Rule Engine (No Forge LLM):** Pure JavaScript engine (`src/engine/`) with zero Forge dependencies and zero external AI calls (`@forge/llm` is never used). Every finding is reproducible and unit-tested (`87` tests via `node --test`).
 - **6 Core Rules + 4 Business Rule Packs:** Out-of-the-box support for cosmetics e-commerce campaigns (`campaign`), precision mold ECOs (`mold-eco`), print & packaging proofs (`print-proof`), and insurance broker policy terms (`insurance`).
 - **One Engine, Three Doors:**
-  1. **Jira UI Kit (`@forge/react`):** Project Page (summary cards, filterable findings table, settings, acknowledge/fix-task modals, demo loader) and Issue Panel (linked requirement, versions behind, per-issue findings, link form).
+  1. **Jira UI Kit (`@forge/react`):** Project Page (summary cards, filterable findings table, settings, acknowledge/fix-task modals, demo loader), Issue Panel (linked requirement, versions behind, per-issue findings, link form) and a compact Issue Context summary (severity counts + versions behind in the issue view's right-hand context area).
   2. **Rovo Agent (`Drift Ledger`):** Answers drift questions strictly from action results (never invents findings) and requires explicit user confirmation before executing write actions (`link-requirement`, `create-fix-task`).
   3. **Atlassian MCP (`Drift Ledger MCP`):** Exposes **read-only (`GET`)** tools (`list-drift`, `explain-drift`, `trace-issue`) so external MCP-compatible agents can inspect drift safely.
 - **Zero-Setup Confluence Source + Optional Notion:** Reads standard requirement tables from Confluence pages via `api.asUser()`. Optionally queries a Notion database when an encrypted `NOTION_TOKEN` is configured.
@@ -146,11 +146,22 @@ forge deploy -e development
 
 ---
 
+## First-time setup in a new Jira project
+
+`jira:projectPage` is documented as adding the app "in the horizontal tab navigation in Jira" ([module reference](https://developer.atlassian.com/platform/forge/manifest-reference/modules/jira-project-page/)). The manifest reference has **no option** (not `displayConditions`, `layout`, `pages` or `sections`) that pins the page into a project's navigation, so this is a per-project step done in the Jira UI:
+
+- **Team-managed projects (verified live on our dev site):** after installing the app, the Drift Ledger tab does **not** appear by itself, and the deep URL `/jira/software/projects/<KEY>/apps/<appId>/<envId>` returns a 404 until the page is added. Add it once per project: in the project's tab bar click **+** → **Apps** → **Drift Ledger** → **Add to navigation**.
+- **Company-managed projects:** not verified by us. The page may appear in the project navigation automatically, or it may need the same "add to navigation" step; check the project's tab bar / **Apps** menu.
+- **Issue view:** the full **Drift Ledger issue panel** (`jira:issuePanel`) is opened from **View app actions** next to the issue title → **Drift Ledger**. The compact **Drift Ledger** summary (`jira:issueContext`) is a collapsible section in the issue view's right-hand context area ("under the other fields on the right side of the issue view", per the module reference) and needs no click to find.
+- **Recommended template for a quick test:** a team-managed **Scrum** (or Kanban) software project with any key (we use `DL`). Its default workflow has *To Do / In Progress / Done*, which the live demo loader uses for status transitions.
+
+---
+
 ## Demo Walkthrough
 
 Judges can evaluate Drift Ledger in under 3 minutes without creating Confluence pages or modifying Jira issues:
 
-1. **Open the Project Page:** In your Jira project sidebar, click **Apps → Drift Ledger**.
+1. **Open the Project Page:** In the project's tab bar click **Drift Ledger** (first time in a team-managed project: **+** → **Apps** → **Drift Ledger** → **Add to navigation**, see [First-time setup](#first-time-setup-in-a-new-jira-project)).
 2. **Run a Zero-Write Preview (Phase 1 — Baseline):**
    - Click **Load demo**.
    - Keep **Scenario** = *All scenarios*, choose **Phase 1**, and leave **Preview only (no Jira writes)** checked (ON by default).
@@ -160,7 +171,7 @@ Judges can evaluate Drift Ledger in under 3 minutes without creating Confluence 
    - Observe findings across **all 6 core rules (`R1`–`R6`)** and **all 4 industry pack rules** with exact `expected -> actual` evidence and severity badges (`HIGH`, `MEDIUM`, `LOW`).
 4. **Optional Live Demo (Explicit Confirmation):**
    - Uncheck **Preview only**, type `CONFIRM`, and load Phase 1 then Phase 2 to create idempotent demo Jira issues (tagged `drift-ledger-demo`) and populate the live KVS ledger.
-   - Open a created issue (e.g., *CNC machining of cavity insert*) to inspect the **Drift Ledger Issue Panel** (showing versions behind, linked requirement details, and per-issue findings).
+   - Open a created issue (e.g., *CNC machining of cavity insert*): the compact **Drift Ledger** context section on the right shows severity counts and versions behind; open the full **Drift Ledger Issue Panel** via **View app actions** → **Drift Ledger** (versions behind, linked requirement details, per-issue findings with evidence).
    - From the Project Page, test **Acknowledge** (appends `FINDING_ACKNOWLEDGED`) and **Create fix task** (confirmation modal → creates a Jira Task tagged `drift-ledger-fix`).
 5. **Try the Rovo Agent & MCP Tools:**
    - Open Rovo chat and ask: *"Show high severity drift in this project"* or *"Explain finding `<F-...>`"* or *"Trace this issue to its requirement"*.
@@ -201,13 +212,45 @@ Judges can evaluate Drift Ledger in under 3 minutes without creating Confluence 
 - **Strict Egress Boundary:** External backend fetch is restricted solely to `https://api.notion.com` and is completely inactive unless an admin sets `NOTION_TOKEN`.
 - **No Forge LLM / No External AI Calls:** All drift detection and explanations are deterministic JavaScript; customer issue and requirement data are never sent to third-party AI APIs.
 - **Trusted Context First:** Resolvers take the project / issue from the Forge `context.extension`, Rovo actions from `payload.context.jira`; an LLM- or payload-supplied key that disagrees with the page context is rejected.
-- **Project Authorization Before Storage:** Before any KVS read or write keyed by a project, the backend checks (once per invocation) that the calling user can browse that project via `api.asUser()` `GET /rest/api/3/project/{key}`.
+- **Project Authorization Before Data Leaves the Backend:** Every project-keyed call checks (once per invocation) that the calling user can browse that project via `api.asUser()` `GET /rest/api/3/project/{key}`. All writes, and all reads except one, happen only after that check. The exception is the latency-critical `getIssueTrace` (issue panel / issue context / `trace-issue`): it starts the permission check, the `asUser` issue GET and the KVS reads at the same time, and returns nothing until the check succeeds. On failure the speculative results are dropped and only the permission error is returned.
 - **Input Validation & JQL Safety:** Project keys (`/^[A-Z][A-Z0-9_]{1,9}$/`), issue keys (`/^[A-Z][A-Z0-9_]+-\d+$/`), finding IDs (`/^F-[0-9a-f]{12}$/`), requirement IDs, Confluence page IDs, and Notion database IDs are validated before use; JQL queries accept only validated project keys.
 - **Sanitised Errors:** Upstream HTTP response bodies are never stored or returned; errors are reduced to `<what> failed: HTTP <status>`, single-line printable text, max 200 characters.
-- **No Secrets in Repo & No PII Logging:** Zero hardcoded credentials and zero `console.*` logging statements in backend source files.
+- **No Secrets in Repo & No PII Logging:** Zero hardcoded credentials. The only backend log is one timing line per resolver/action call (`src/timing.js`): `{"tag":"drift-ledger.timing","fn","ok","totalMs","steps":{authorize,workItem,kvs,engine,...}}`. It has whitelisted fields only, with no keys, account ids or issue text.
 - **Confirmation Gates:** UI write flows require explicit confirmation modals (including typing `CONFIRM` for live demo creation). The Rovo write actions `link-requirement` and `create-fix-task` write only when the boolean input `confirmed` is exactly `true`; otherwise they return a confirmation request and write nothing. The agent prompt additionally mandates describing every write and waiting for the user's explicit "yes".
 - **Read-Only MCP Surface:** `rovo:mcp` exposes only `GET` actions (`list-drift`, `explain-drift`, `trace-issue`), and these never write KVS: on a never-scanned project `list-drift` computes findings in memory and marks them `preview: true`.
 - **Independent Review:** See [`docs/review-backend-by-antigravity.md`](docs/review-backend-by-antigravity.md) for a full security, correctness, and compliance audit with prioritized remediation items.
+
+---
+
+## Performance (issue panel)
+
+The issue panel used to take ~10–15 s to show on the live dev site. Profiling by reasoning and fake-latency unit tests (`test/perf.test.js`) found 6 serial awaited round trips for a 3-chunk ledger in `getIssueTrace`: `authorize` → (`getWorkItem` ‖ `config` ‖ ledger chunks read one after another) → requirement cache → demo record.
+
+- **Now:** permission check, issue GET, config, requirement cache, demo record, chunk-count hint and ledger chunks 0–1 all start at once. Any remaining chunks are fetched in one more parallel wave. That makes ≤2 serial round trips (1 for ledgers ≤ 400 entries + hint), and nothing is returned before authorization succeeds. In a fake 40 ms/round-trip benchmark the same call went from 254 ms to 85 ms.
+- A per-invocation KVS memo means no key is read twice in one call, and Confluence/Notion sources are fetched in parallel.
+- The frontend renders a skeleton immediately, then makes exactly one `getIssueTrace` call per issue key. In-flight calls are de-duplicated, so React StrictMode double effects do not cause a second call.
+- Each call logs one timing line. Run `forge logs -e development` after opening an issue to see where the time goes. `getIssueTrace` also returns `timings`.
+- Caveat: removing four serial round trips saves roughly 4 × (KVS/Jira latency), which is well under a second. It cannot by itself explain 10–15 s. Function cold start, the UI Kit bundle and iframe load, and a requirement-cache miss (which forces live Confluence fetches) are other likely contributors. The timing line separates backend time (`totalMs`, `steps`) from everything else. Not measured live after this change yet: [TODO: record the timing line from the next live open].
+
+---
+
+## Troubleshooting
+
+- **No "Drift Ledger" tab / 404 on the project page URL:** add the page to the project navigation (team-managed: **+** → **Apps** → **Drift Ledger** → **Add to navigation**). See [First-time setup](#first-time-setup-in-a-new-jira-project).
+- **Can't find the issue panel:** open it via **View app actions** next to the issue title → **Drift Ledger**. The compact summary is in the right-hand context area. Per the module reference, only users who can edit the issue see the panel's button.
+- **Issue panel slow:** check the `drift-ledger.timing` lines in `forge logs -e development` (`authorize`, `workItem`, `kvs`, `engine`, `sources` in ms).
+- **Browser console shows a 400 on `/rest/internal/2/log/safe/error`:** this is a Jira-internal error-logging endpoint, not called by our code. We reviewed our UI Kit usage (component props and values against `@forge/react` 12.6 types, list keys, updates after unmount) and found no cause in the app. If it persists, capture the request payload in DevTools to see which component reports it.
+- **Rovo agent missing:** Rovo must be enabled on the site. Our free dev site does not offer Rovo Chat, so the agent has not been exercised live by us yet (see status below).
+
+---
+
+## Live test status (2026-12-06)
+
+Verified live on `https://driftledger417.atlassian.net` (team-managed Scrum project, key `DL`) by the owner:
+- The project page loads; Load demo **preview** works; **write mode with `CONFIRM`** works; demo phase 1 + 2 produced **55 findings** and created issues **DL-1 … DL-12**.
+- **Run scan** works; the **8-column findings table** renders; the **issue panel** works; the **link requirement confirmation** works.
+- **Not yet exercised live:** the Rovo agent, the Rovo actions and `rovo:mcp`. Rovo Chat is not available on our free dev site. These were validated only by offline manifest validation (`scripts/validate-manifest-offline.js`), ESLint and unit tests.
+- Not yet verified live: the new `jira:issueContext` module, the evidence "Show more" toggle and the latency improvements above (deployed after this test).
 
 ---
 

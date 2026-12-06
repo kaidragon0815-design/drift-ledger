@@ -34,6 +34,15 @@ modules:
       render: native
       title: Drift Ledger
       icon: resource:icons;drift-ledger.svg
+  # Compact, always-visible summary in the issue view's right-hand context area (no app-actions click).
+  jira:issueContext:
+    - key: drift-ledger-issue-context
+      resource: issueContext
+      resolver:
+        function: resolver
+      render: native
+      title: Drift Ledger
+      label: Drift Ledger
   rovo:agent:
     - key: drift-ledger-agent
       name: Drift Ledger
@@ -176,6 +185,8 @@ resources:
     path: src/frontend/projectPage.jsx
   - key: issuePanel
     path: src/frontend/issuePanel.jsx
+  - key: issueContext
+    path: src/frontend/issueContext.jsx
   - key: agent
     path: resource/agent
   - key: icons

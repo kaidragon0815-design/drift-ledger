@@ -44,7 +44,9 @@ import {
   severityAppearance,
   severityLabel,
   severityRank,
+  toggleExpanded,
 } from './helpers.jsx';
+import { EvidenceCell } from './issueTrace.jsx';
 
 const pageStyle = xcss({
   padding: 'space.300',
@@ -93,6 +95,10 @@ function ProjectPageApp() {
   const [error, setError] = useState(null);
   const [banner, setBanner] = useState(null);
   const [warnings, setWarnings] = useState([]);
+
+  // Evidence "Show more" state, keyed by finding id
+  const [expandedEvidence, setExpandedEvidence] = useState({});
+  const toggleEvidence = (id) => setExpandedEvidence((prev) => toggleExpanded(prev, id));
 
   // Dry-run demo preview state (when set, displays preview without mutating live ledger)
   const [previewData, setPreviewData] = useState(null);
@@ -405,7 +411,6 @@ function ProjectPageApp() {
   const packEntries = Object.entries(activeSummary.byPack || {}).sort((a, b) => b[1] - a[1]);
 
   const rows = activeFindings.map((finding) => {
-    const evidenceLines = formatEvidenceLines(finding.evidence);
     const statusValue = finding.status || 'open';
     return {
       key: finding.id,
@@ -443,13 +448,12 @@ function ProjectPageApp() {
         {
           key: `${finding.id}-ev`,
           content: (
-            <Stack space="space.050">
-              {evidenceLines.map((line, index) => (
-                <Text key={`${finding.id}-ev-${index}`} size="small">
-                  {line}
-                </Text>
-              ))}
-            </Stack>
+            <EvidenceCell
+              findingId={finding.id}
+              evidence={finding.evidence}
+              expanded={Boolean(expandedEvidence[finding.id])}
+              onToggle={toggleEvidence}
+            />
           ),
         },
         {
