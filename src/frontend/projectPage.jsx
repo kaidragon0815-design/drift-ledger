@@ -1,0 +1,981 @@
+/**
+ * Drift Ledger — Jira Project Page UI Kit v12 frontend.
+ * Created 2026-12-06.
+ */
+import React, { useCallback, useEffect, useState } from 'react';
+import ForgeReconciler, {
+  Badge,
+  Box,
+  Button,
+  ButtonGroup,
+  Checkbox,
+  DynamicTable,
+  Form,
+  Heading,
+  Inline,
+  Lozenge,
+  Modal,
+  ModalBody,
+  ModalFooter,
+  ModalHeader,
+  ModalTitle,
+  ModalTransition,
+  SectionMessage,
+  Select,
+  Spinner,
+  Stack,
+  Text,
+  Textfield,
+  useProductContext,
+  xcss,
+} from '@forge/react';
+import { invoke } from '@forge/bridge';
+import {
+  DEMO_PHASE_OPTIONS,
+  DEMO_SCENARIO_OPTIONS,
+  JIRA_WRITE_CONFIRM_PHRASE,
+  PACK_OPTIONS,
+  errorMessage,
+  findingStatusAppearance,
+  formatEvidenceLines,
+  formatTimestamp,
+  packLabel,
+  parseConfluenceIds,
+  severityAppearance,
+  severityLabel,
+} from './helpers';
+
+const pageStyle = xcss({
+  padding: 'space.300',
+});
+
+const cardStyle = xcss({
+  backgroundColor: 'elevation.surface.raised',
+  borderColor: 'color.border',
+  borderStyle: 'solid',
+  borderWidth: 'border.width',
+  borderRadius: 'radius.medium',
+  padding: 'space.200',
+});
+
+const summaryCardStyle = xcss({
+  backgroundColor: 'elevation.surface.raised',
+  borderColor: 'color.border',
+  borderStyle: 'solid',
+  borderWidth: 'border.width',
+  borderRadius: 'radius.medium',
+  padding: 'space.200',
+  minWidth: '150px',
+  flexGrow: 1,
+});
+
+const FINDINGS_HEAD = {
+  cells: [
+    { key: 'severity', content: 'Severity', isSortable: true },
+    { key: 'rule', content: 'Rule', isSortable: true },
+    { key: 'pack', content: 'Pack', isSortable: true },
+    { key: 'requirement', content: 'Requirement', isSortable: true },
+    { key: 'workItem', content: 'Work item', isSortable: true },
+    { key: 'evidence', content: 'Evidence (expected -> actual)' },
+    { key: 'status', content: 'Status', isSortable: true },
+    { key: 'actions', content: 'Actions' },
+  ],
+};
+
+function ProjectPageApp() {
+  const context = useProductContext();
+  const projectKey = context?.extension?.project?.key || null;
+
+  const [overview, setOverview] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [scanning, setScanning] = useState(false);
+  const [error, setError] = useState(null);
+  const [banner, setBanner] = useState(null);
+  const [warnings, setWarnings] = useState([]);
+
+  // Dry-run demo preview state (when set, displays preview without mutating live ledger)
+  const [previewData, setPreviewData] = useState(null);
+
+  // Settings form state
+  const [confluenceIdsInput, setConfluenceIdsInput] = useState('');
+  const [notionDbInput, setNotionDbInput] = useState('');
+  const [selectedPacks, setSelectedPacks] = useState(PACK_OPTIONS.map((p) => p.key));
+  const [savingConfig, setSavingConfig] = useState(false);
+  const [configMessage, setConfigMessage] = useState(null);
+  const [configError, setConfigError] = useState(null);
+
+  // Load demo modal state
+  const [demoModalOpen, setDemoModalOpen] = useState(false);
+  const [demoScenario, setDemoScenario] = useState(DEMO_SCENARIO_OPTIONS[0]);
+  const [demoPhase, setDemoPhase] = useState(DEMO_PHASE_OPTIONS[1]);
+  const [demoDryRun, setDemoDryRun] = useState(true);
+  const [demoConfirmText, setDemoConfirmText] = useState('');
+  const [demoSubmitting, setDemoSubmitting] = useState(false);
+  const [demoModalError, setDemoModalError] = useState(null);
+
+  // Acknowledge modal state
+  const [ackTarget, setAckTarget] = useState(null);
+  const [ackNote, setAckNote] = useState('');
+  const [ackSubmitting, setAckSubmitting] = useState(false);
+  const [ackError, setAckError] = useState(null);
+
+  // Create fix task modal state
+  const [fixTarget, setFixTarget] = useState(null);
+  const [fixConfirmed, setFixConfirmed] = useState(false);
+  const [fixSubmitting, setFixSubmitting] = useState(false);
+  const [fixError, setFixError] = useState(null);
+
+  const syncConfigFields = useCallback((cfg) => {
+    if (!cfg) return;
+    setConfluenceIdsInput(Array.isArray(cfg.confluencePageIds) ? cfg.confluencePageIds.join(', ') : '');
+    setNotionDbInput(cfg.notionDatabaseId || '');
+    setSelectedPacks(Array.isArray(cfg.packs) ? cfg.packs : PACK_OPTIONS.map((p) => p.key));
+  }, []);
+
+  const loadOverview = useCallback(
+    async ({ silent = false } = {}) => {
+      if (!projectKey) return;
+      if (!silent) setLoading(true);
+      setError(null);
+      try {
+        const res = await invoke('getOverview', { projectKey });
+        setOverview(res);
+        setWarnings(Array.isArray(res?.warnings) ? res.warnings : []);
+        syncConfigFields(res?.config);
+      } catch (err) {
+        setError(errorMessage(err, 'Failed to load Drift Ledger overview.'));
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [projectKey, syncConfigFields],
+  );
+
+  useEffect(() => {
+    if (projectKey) {
+      loadOverview();
+    }
+  }, [projectKey, loadOverview]);
+
+  const handleRunScan = async () => {
+    if (!projectKey || scanning) return;
+    setScanning(true);
+    setError(null);
+    setBanner(null);
+    try {
+      const res = await invoke('runScan', { projectKey });
+      setOverview(res);
+      setPreviewData(null);
+      setWarnings(Array.isArray(res?.warnings) ? res.warnings : []);
+      syncConfigFields(res?.config);
+      setBanner({
+        appearance: 'success',
+        title: 'Scan completed',
+        body: `Found ${res?.summary?.total ?? 0} active drift finding(s) in project ${projectKey}.`,
+      });
+    } catch (err) {
+      setError(errorMessage(err, 'Failed to run drift scan.'));
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const openDemoModal = () => {
+    setDemoScenario(DEMO_SCENARIO_OPTIONS[0]);
+    setDemoPhase(DEMO_PHASE_OPTIONS[1]);
+    setDemoDryRun(true);
+    setDemoConfirmText('');
+    setDemoModalError(null);
+    setDemoModalOpen(true);
+  };
+
+  const closeDemoModal = () => {
+    if (demoSubmitting) return;
+    setDemoModalOpen(false);
+    setDemoModalError(null);
+    setDemoConfirmText('');
+  };
+
+  const handleLoadDemo = async () => {
+    if (!projectKey || demoSubmitting) return;
+    if (!demoDryRun && demoConfirmText.trim().toUpperCase() !== JIRA_WRITE_CONFIRM_PHRASE) {
+      setDemoModalError(`Type ${JIRA_WRITE_CONFIRM_PHRASE} to authorize writing demo issues to Jira.`);
+      return;
+    }
+    setDemoSubmitting(true);
+    setDemoModalError(null);
+    setError(null);
+    try {
+      const scenarioKey = demoScenario?.value || 'all';
+      const phaseNum = Number(demoPhase?.value || 1);
+      const res = await invoke('loadDemo', {
+        projectKey,
+        scenario: scenarioKey,
+        phase: phaseNum,
+        dryRun: demoDryRun,
+      });
+
+      if (res?.dryRun) {
+        const previewSummary = res?.findingsPreview?.summary || {
+          total: 0,
+          bySeverity: { high: 0, medium: 0, low: 0 },
+          byPack: {},
+        };
+        const previewFindings = Array.isArray(res?.findingsPreview?.findings) ? res.findingsPreview.findings : [];
+        setPreviewData({
+          scenario: scenarioKey,
+          phase: phaseNum,
+          summary: previewSummary,
+          findings: previewFindings,
+        });
+        setBanner({
+          appearance: 'information',
+          title: 'Demo preview generated (no Jira writes)',
+          body: `Previewing scenario "${scenarioKey}" phase ${phaseNum}: ${previewSummary.total} finding(s) detected in memory.`,
+        });
+      } else {
+        setPreviewData(null);
+        const createdCount = Array.isArray(res?.created) ? res.created.length : 0;
+        const skippedCount = Array.isArray(res?.skipped) ? res.skipped.length : 0;
+        const createdList = createdCount > 0 ? ` Created: ${res.created.join(', ')}.` : '';
+        const skippedList = skippedCount > 0 ? ` Reused existing: ${res.skipped.join(', ')}.` : '';
+        setBanner({
+          appearance: 'success',
+          title: `Demo loaded into ${projectKey} (phase ${phaseNum})`,
+          body: `Scenario "${scenarioKey}" applied.${createdList}${skippedList}`,
+        });
+        await loadOverview({ silent: true });
+      }
+      setDemoModalOpen(false);
+      setDemoConfirmText('');
+    } catch (err) {
+      setDemoModalError(errorMessage(err, 'Failed to load demo scenario.'));
+    } finally {
+      setDemoSubmitting(false);
+    }
+  };
+
+  const openAckModal = (finding) => {
+    setAckTarget(finding);
+    setAckNote(finding.note || '');
+    setAckError(null);
+  };
+
+  const closeAckModal = () => {
+    if (ackSubmitting) return;
+    setAckTarget(null);
+    setAckNote('');
+    setAckError(null);
+  };
+
+  const handleAcknowledge = async () => {
+    if (!projectKey || !ackTarget || ackSubmitting) return;
+    setAckSubmitting(true);
+    setAckError(null);
+    try {
+      const res = await invoke('acknowledgeFinding', {
+        projectKey,
+        findingId: ackTarget.id,
+        note: ackNote.trim(),
+      });
+      if (!res?.ok) {
+        setAckError(res?.error || 'Could not acknowledge finding.');
+        return;
+      }
+      const ackId = ackTarget.id;
+      setAckTarget(null);
+      setAckNote('');
+      setBanner({
+        appearance: 'success',
+        title: 'Finding acknowledged',
+        body: `Recorded acknowledgement for ${ackId} in the append-only ledger.`,
+      });
+      await loadOverview({ silent: true });
+    } catch (err) {
+      setAckError(errorMessage(err, 'Failed to acknowledge finding.'));
+    } finally {
+      setAckSubmitting(false);
+    }
+  };
+
+  const openFixModal = (finding) => {
+    setFixTarget(finding);
+    setFixConfirmed(false);
+    setFixError(null);
+  };
+
+  const closeFixModal = () => {
+    if (fixSubmitting) return;
+    setFixTarget(null);
+    setFixConfirmed(false);
+    setFixError(null);
+  };
+
+  const handleCreateFixTask = async () => {
+    if (!projectKey || !fixTarget || !fixConfirmed || fixSubmitting) return;
+    setFixSubmitting(true);
+    setFixError(null);
+    try {
+      const res = await invoke('createFixTask', {
+        projectKey,
+        findingId: fixTarget.id,
+      });
+      const createdKey = res?.issueKey || '(unknown key)';
+      const targetId = fixTarget.id;
+      setFixTarget(null);
+      setFixConfirmed(false);
+      setBanner({
+        appearance: 'success',
+        title: `Fix task ${createdKey} created`,
+        body: `Created Jira task ${createdKey} for finding ${targetId} and recorded it in the ledger.`,
+      });
+      await loadOverview({ silent: true });
+    } catch (err) {
+      setFixError(errorMessage(err, 'Failed to create Jira fix task.'));
+    } finally {
+      setFixSubmitting(false);
+    }
+  };
+
+  const handleTogglePack = (packKey, checked) => {
+    setSelectedPacks((prev) => {
+      if (checked) return prev.includes(packKey) ? prev : [...prev, packKey];
+      return prev.filter((k) => k !== packKey);
+    });
+  };
+
+  const handleSaveConfig = async () => {
+    if (!projectKey || savingConfig) return;
+    setSavingConfig(true);
+    setConfigError(null);
+    setConfigMessage(null);
+    try {
+      const confluencePageIds = parseConfluenceIds(confluenceIdsInput);
+      const notionDatabaseId = notionDbInput.trim() || null;
+      const res = await invoke('saveConfig', {
+        projectKey,
+        confluencePageIds,
+        notionDatabaseId,
+        packs: selectedPacks,
+      });
+      if (res?.config) {
+        syncConfigFields(res.config);
+        setOverview((prev) => (prev ? { ...prev, config: res.config } : prev));
+      }
+      setConfigMessage('Settings saved. Run a scan to refresh requirements from the updated sources.');
+    } catch (err) {
+      setConfigError(errorMessage(err, 'Failed to save settings.'));
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
+  if (!context) {
+    return (
+      <Box xcss={pageStyle}>
+        <Inline space="space.150" alignBlock="center">
+          <Spinner size="medium" />
+          <Text>Loading Jira project context...</Text>
+        </Inline>
+      </Box>
+    );
+  }
+
+  if (!projectKey) {
+    return (
+      <Box xcss={pageStyle}>
+        <SectionMessage appearance="error" title="Project context unavailable">
+          <Text>Drift Ledger could not determine the current Jira project key from context.</Text>
+        </SectionMessage>
+      </Box>
+    );
+  }
+
+  const isPreviewMode = Boolean(previewData);
+  const activeSummary = isPreviewMode
+    ? previewData.summary
+    : overview?.summary || { total: 0, bySeverity: { high: 0, medium: 0, low: 0 }, byPack: {} };
+  const activeFindings = isPreviewMode
+    ? previewData.findings
+    : Array.isArray(overview?.findings)
+      ? overview.findings
+      : [];
+
+  const packEntries = Object.entries(activeSummary.byPack || {}).sort((a, b) => b[1] - a[1]);
+
+  const rows = activeFindings.map((finding) => {
+    const evidenceLines = formatEvidenceLines(finding.evidence);
+    const statusValue = finding.status || 'open';
+    return {
+      key: finding.id,
+      cells: [
+        {
+          key: `${finding.id}-sev`,
+          content: (
+            <Lozenge appearance={severityAppearance(finding.severity)}>
+              {severityLabel(finding.severity)}
+            </Lozenge>
+          ),
+        },
+        {
+          key: `${finding.id}-rule`,
+          content: (
+            <Stack space="space.025">
+              <Text weight="semibold">{finding.ruleId}</Text>
+              <Text size="small">{finding.title}</Text>
+            </Stack>
+          ),
+        },
+        {
+          key: `${finding.id}-pack`,
+          content: <Lozenge appearance="default">{finding.pack || 'core'}</Lozenge>,
+        },
+        {
+          key: `${finding.id}-req`,
+          content: <Text>{finding.requirementId || '—'}</Text>,
+        },
+        {
+          key: `${finding.id}-item`,
+          content: <Text>{finding.workItemKey || '—'}</Text>,
+        },
+        {
+          key: `${finding.id}-ev`,
+          content: (
+            <Stack space="space.050">
+              {evidenceLines.map((line, index) => (
+                <Text key={`${finding.id}-ev-${index}`} size="small">
+                  {line}
+                </Text>
+              ))}
+            </Stack>
+          ),
+        },
+        {
+          key: `${finding.id}-status`,
+          content: (
+            <Stack space="space.025">
+              <Lozenge appearance={findingStatusAppearance(statusValue)}>{statusValue}</Lozenge>
+              {finding.note ? <Text size="small">Note: {finding.note}</Text> : null}
+            </Stack>
+          ),
+        },
+        {
+          key: `${finding.id}-actions`,
+          content: (
+            <ButtonGroup>
+              <Button
+                appearance="subtle"
+                isDisabled={isPreviewMode}
+                onClick={() => openAckModal(finding)}
+              >
+                Acknowledge
+              </Button>
+              <Button
+                appearance="default"
+                isDisabled={isPreviewMode}
+                onClick={() => openFixModal(finding)}
+              >
+                Create fix task
+              </Button>
+            </ButtonGroup>
+          ),
+        },
+      ],
+    };
+  });
+
+  const demoWriteBlocked = !demoDryRun && demoConfirmText.trim().toUpperCase() !== JIRA_WRITE_CONFIRM_PHRASE;
+
+  return (
+    <Box xcss={pageStyle}>
+      <Stack space="space.300">
+        {/* Header & primary actions */}
+        <Inline spread="space-between" alignBlock="center" shouldWrap space="space.200">
+          <Stack space="space.050">
+            <Inline space="space.100" alignBlock="center" shouldWrap>
+              <Heading size="large">Drift Ledger</Heading>
+              <Lozenge appearance="inprogress">{projectKey}</Lozenge>
+              {overview?.demoLoaded ? <Lozenge appearance="new">Demo loaded</Lozenge> : null}
+              {isPreviewMode ? <Lozenge appearance="moved">Preview mode</Lozenge> : null}
+            </Inline>
+            <Text size="small" color="color.text.subtle">
+              {overview?.lastScanAt
+                ? `Last scan: ${formatTimestamp(overview.lastScanAt)}`
+                : 'No scan recorded yet. Configure requirement sources or load a demo scenario.'}
+            </Text>
+          </Stack>
+          <ButtonGroup>
+            <Button
+              appearance="primary"
+              isDisabled={scanning || loading}
+              onClick={handleRunScan}
+            >
+              {scanning ? 'Scanning...' : 'Run scan'}
+            </Button>
+            <Button appearance="default" isDisabled={loading} onClick={openDemoModal}>
+              Load demo
+            </Button>
+            <Button
+              appearance="subtle"
+              isDisabled={loading || scanning}
+              onClick={() => {
+                setPreviewData(null);
+                setBanner(null);
+                loadOverview();
+              }}
+            >
+              Refresh
+            </Button>
+          </ButtonGroup>
+        </Inline>
+
+        {/* Feedback banners */}
+        {error ? (
+          <SectionMessage appearance="error" title="Error">
+            <Text>{error}</Text>
+          </SectionMessage>
+        ) : null}
+
+        {banner ? (
+          <SectionMessage appearance={banner.appearance} title={banner.title}>
+            <Text>{banner.body}</Text>
+          </SectionMessage>
+        ) : null}
+
+        {warnings.length > 0 ? (
+          <SectionMessage appearance="warning" title="Source warnings">
+            <Stack space="space.050">
+              {warnings.map((w, idx) => (
+                <Text key={`warn-${idx}`}>{w}</Text>
+              ))}
+            </Stack>
+          </SectionMessage>
+        ) : null}
+
+        {isPreviewMode ? (
+          <SectionMessage appearance="information" title="Viewing in-memory demo preview">
+            <Stack space="space.100">
+              <Text>
+                No Jira issues or ledger entries were written. Actions on individual rows are disabled in preview mode.
+              </Text>
+              <Box>
+                <Button appearance="default" onClick={() => setPreviewData(null)}>
+                  Return to live ledger
+                </Button>
+              </Box>
+            </Stack>
+          </SectionMessage>
+        ) : null}
+
+        {/* Loading indicator */}
+        {loading ? (
+          <Box xcss={cardStyle}>
+            <Inline space="space.150" alignBlock="center">
+              <Spinner size="medium" />
+              <Text>Loading drift findings...</Text>
+            </Inline>
+          </Box>
+        ) : (
+          <>
+            {/* Summary cards */}
+            <Stack space="space.150">
+              <Inline space="space.200" shouldWrap>
+                <Box xcss={summaryCardStyle}>
+                  <Stack space="space.100">
+                    <Text size="small" weight="semibold">
+                      Total findings
+                    </Text>
+                    <Inline space="space.100" alignBlock="center">
+                      <Heading size="medium">{activeSummary.total ?? 0}</Heading>
+                      <Badge appearance="primary" max={false}>
+                        {activeSummary.total ?? 0}
+                      </Badge>
+                    </Inline>
+                  </Stack>
+                </Box>
+
+                <Box xcss={summaryCardStyle}>
+                  <Stack space="space.100">
+                    <Lozenge appearance="removed">HIGH</Lozenge>
+                    <Inline space="space.100" alignBlock="center">
+                      <Heading size="medium">{activeSummary.bySeverity?.high ?? 0}</Heading>
+                      <Badge appearance="removed" max={false}>
+                        {activeSummary.bySeverity?.high ?? 0}
+                      </Badge>
+                    </Inline>
+                  </Stack>
+                </Box>
+
+                <Box xcss={summaryCardStyle}>
+                  <Stack space="space.100">
+                    <Lozenge appearance="moved">MEDIUM</Lozenge>
+                    <Inline space="space.100" alignBlock="center">
+                      <Heading size="medium">{activeSummary.bySeverity?.medium ?? 0}</Heading>
+                      <Badge appearance="important" max={false}>
+                        {activeSummary.bySeverity?.medium ?? 0}
+                      </Badge>
+                    </Inline>
+                  </Stack>
+                </Box>
+
+                <Box xcss={summaryCardStyle}>
+                  <Stack space="space.100">
+                    <Lozenge appearance="default">LOW</Lozenge>
+                    <Inline space="space.100" alignBlock="center">
+                      <Heading size="medium">{activeSummary.bySeverity?.low ?? 0}</Heading>
+                      <Badge appearance="default" max={false}>
+                        {activeSummary.bySeverity?.low ?? 0}
+                      </Badge>
+                    </Inline>
+                  </Stack>
+                </Box>
+              </Inline>
+
+              {packEntries.length > 0 ? (
+                <Box xcss={cardStyle}>
+                  <Inline space="space.150" alignBlock="center" shouldWrap>
+                    <Text size="small" weight="semibold">
+                      By rule pack:
+                    </Text>
+                    {packEntries.map(([packKey, count]) => (
+                      <Inline key={`pack-stat-${packKey}`} space="space.075" alignBlock="center">
+                        <Lozenge appearance="default">{packKey}</Lozenge>
+                        <Badge appearance="default" max={false}>
+                          {count}
+                        </Badge>
+                      </Inline>
+                    ))}
+                  </Inline>
+                </Box>
+              ) : null}
+            </Stack>
+
+            {/* Findings table */}
+            <Box xcss={cardStyle}>
+              <Stack space="space.150">
+                <Inline spread="space-between" alignBlock="center" shouldWrap>
+                  <Heading size="medium">
+                    {isPreviewMode
+                      ? `Preview findings (${previewData.scenario}, phase ${previewData.phase})`
+                      : 'Active drift findings'}
+                  </Heading>
+                  {scanning ? (
+                    <Inline space="space.100" alignBlock="center">
+                      <Spinner size="small" />
+                      <Text size="small">Running deterministic rule engine...</Text>
+                    </Inline>
+                  ) : null}
+                </Inline>
+
+                <DynamicTable
+                  head={FINDINGS_HEAD}
+                  rows={rows}
+                  rowsPerPage={15}
+                  isLoading={scanning}
+                  emptyView={
+                    <Box padding="space.300">
+                      <Stack space="space.100" alignInline="center">
+                        <Text weight="semibold">No active drift findings</Text>
+                        <Text size="small">
+                          Configure Confluence page IDs below and click Run scan, or click Load demo to try built-in scenarios.
+                        </Text>
+                      </Stack>
+                    </Box>
+                  }
+                />
+              </Stack>
+            </Box>
+
+            {/* Settings section */}
+            <Box xcss={cardStyle}>
+              <Stack space="space.200">
+                <Stack space="space.050">
+                  <Heading size="medium">Settings</Heading>
+                  <Text size="small">
+                    Configure requirement sources and deterministic rule packs for project {projectKey}.
+                  </Text>
+                </Stack>
+
+                {configError ? (
+                  <SectionMessage appearance="error" title="Could not save settings">
+                    <Text>{configError}</Text>
+                  </SectionMessage>
+                ) : null}
+
+                {configMessage ? (
+                  <SectionMessage appearance="success" title="Settings updated">
+                    <Text>{configMessage}</Text>
+                  </SectionMessage>
+                ) : null}
+
+                <Form onSubmit={handleSaveConfig}>
+                  <Stack space="space.200">
+                    <Stack space="space.050">
+                      <Text weight="semibold">Confluence page IDs (comma-separated)</Text>
+                      <Textfield
+                        name="confluencePageIds"
+                        value={confluenceIdsInput}
+                        placeholder="e.g. 12345678, 87654321"
+                        onChange={(e) => setConfluenceIdsInput(e.target.value)}
+                      />
+                      <Text size="small">
+                        Numeric Confluence page IDs containing requirement tables (up to 20 pages).
+                      </Text>
+                    </Stack>
+
+                    <Stack space="space.050">
+                      <Text weight="semibold">Notion database ID (optional)</Text>
+                      <Textfield
+                        name="notionDatabaseId"
+                        value={notionDbInput}
+                        placeholder="e.g. 12345678-1234-1234-1234-1234567890ab"
+                        onChange={(e) => setNotionDbInput(e.target.value)}
+                      />
+                      <Text size="small">
+                        Optional 32-36 character hex database ID. Requires NOTION_TOKEN environment variable.
+                      </Text>
+                    </Stack>
+
+                    <Stack space="space.075">
+                      <Text weight="semibold">Rule packs</Text>
+                      {PACK_OPTIONS.map((pack) => (
+                        <Checkbox
+                          key={pack.key}
+                          name={`pack-${pack.key}`}
+                          label={`${pack.key} — ${pack.label}`}
+                          isChecked={selectedPacks.includes(pack.key)}
+                          onChange={(e) => handleTogglePack(pack.key, Boolean(e.target.checked))}
+                        />
+                      ))}
+                    </Stack>
+
+                    <Inline space="space.100" alignBlock="center">
+                      <Button type="submit" appearance="primary" isDisabled={savingConfig}>
+                        {savingConfig ? 'Saving...' : 'Save settings'}
+                      </Button>
+                      {savingConfig ? <Spinner size="small" /> : null}
+                    </Inline>
+                  </Stack>
+                </Form>
+              </Stack>
+            </Box>
+          </>
+        )}
+      </Stack>
+
+      {/* Load Demo Modal */}
+      <ModalTransition>
+        {demoModalOpen ? (
+          <Modal onClose={closeDemoModal} width="medium">
+            <ModalHeader>
+              <ModalTitle>Load demo scenario</ModalTitle>
+            </ModalHeader>
+            <ModalBody>
+              <Stack space="space.200">
+                {demoModalError ? (
+                  <SectionMessage appearance="error" title="Demo loader error">
+                    <Text>{demoModalError}</Text>
+                  </SectionMessage>
+                ) : null}
+
+                <Stack space="space.050">
+                  <Text weight="semibold">Scenario</Text>
+                  <Select
+                    inputId="demo-scenario-select"
+                    options={DEMO_SCENARIO_OPTIONS}
+                    value={demoScenario}
+                    onChange={(opt) => setDemoScenario(opt || DEMO_SCENARIO_OPTIONS[0])}
+                  />
+                </Stack>
+
+                <Stack space="space.050">
+                  <Text weight="semibold">Phase</Text>
+                  <Select
+                    inputId="demo-phase-select"
+                    options={DEMO_PHASE_OPTIONS}
+                    value={demoPhase}
+                    onChange={(opt) => setDemoPhase(opt || DEMO_PHASE_OPTIONS[1])}
+                  />
+                </Stack>
+
+                <Checkbox
+                  name="demoDryRun"
+                  label="Preview only (no Jira writes)"
+                  isChecked={demoDryRun}
+                  onChange={(e) => {
+                    const checked = Boolean(e.target.checked);
+                    setDemoDryRun(checked);
+                    if (checked) {
+                      setDemoConfirmText('');
+                      setDemoModalError(null);
+                    }
+                  }}
+                />
+
+                {demoDryRun ? (
+                  <SectionMessage appearance="information" title="Preview mode enabled">
+                    <Text>
+                      Runs deterministic rules on fictional in-memory fixtures without creating or modifying any Jira work items.
+                    </Text>
+                  </SectionMessage>
+                ) : (
+                  <Stack space="space.150">
+                    <SectionMessage appearance="warning" title="Explicit confirmation required before Jira writes">
+                      <Text>
+                        Disabling preview mode will create or update demo Jira issues labeled &quot;drift-ledger-demo&quot; in project {projectKey}, write requirement link properties, and run a live scan into the ledger.
+                      </Text>
+                    </SectionMessage>
+                    <Stack space="space.050">
+                      <Text weight="semibold">
+                        Type {JIRA_WRITE_CONFIRM_PHRASE} to confirm writing demo data to Jira project {projectKey}:
+                      </Text>
+                      <Textfield
+                        name="demoConfirmText"
+                        value={demoConfirmText}
+                        placeholder={JIRA_WRITE_CONFIRM_PHRASE}
+                        onChange={(e) => setDemoConfirmText(e.target.value)}
+                      />
+                    </Stack>
+                  </Stack>
+                )}
+              </Stack>
+            </ModalBody>
+            <ModalFooter>
+              <Button appearance="subtle" isDisabled={demoSubmitting} onClick={closeDemoModal}>
+                Cancel
+              </Button>
+              <Button
+                appearance={demoDryRun ? 'primary' : 'warning'}
+                isDisabled={demoSubmitting || demoWriteBlocked}
+                onClick={handleLoadDemo}
+              >
+                {demoSubmitting
+                  ? 'Running...'
+                  : demoDryRun
+                    ? 'Run preview'
+                    : 'Confirm & write demo to Jira'}
+              </Button>
+            </ModalFooter>
+          </Modal>
+        ) : null}
+      </ModalTransition>
+
+      {/* Acknowledge Finding Modal */}
+      <ModalTransition>
+        {ackTarget ? (
+          <Modal onClose={closeAckModal} width="medium">
+            <ModalHeader>
+              <ModalTitle>Acknowledge drift finding</ModalTitle>
+            </ModalHeader>
+            <ModalBody>
+              <Stack space="space.150">
+                {ackError ? (
+                  <SectionMessage appearance="error" title="Acknowledge failed">
+                    <Text>{ackError}</Text>
+                  </SectionMessage>
+                ) : null}
+
+                <Inline space="space.100" alignBlock="center" shouldWrap>
+                  <Lozenge appearance={severityAppearance(ackTarget.severity)}>
+                    {severityLabel(ackTarget.severity)}
+                  </Lozenge>
+                  <Text weight="semibold">{ackTarget.ruleId}</Text>
+                  <Text size="small">({ackTarget.id})</Text>
+                </Inline>
+
+                <Text>{ackTarget.title}</Text>
+
+                <Stack space="space.050">
+                  <Text weight="semibold">Acknowledgement note</Text>
+                  <Textfield
+                    name="ackNote"
+                    value={ackNote}
+                    placeholder="Add context or decision note (e.g. Approved exception until next sprint)"
+                    onChange={(e) => setAckNote(e.target.value)}
+                  />
+                </Stack>
+              </Stack>
+            </ModalBody>
+            <ModalFooter>
+              <Button appearance="subtle" isDisabled={ackSubmitting} onClick={closeAckModal}>
+                Cancel
+              </Button>
+              <Button appearance="primary" isDisabled={ackSubmitting} onClick={handleAcknowledge}>
+                {ackSubmitting ? 'Saving...' : 'Acknowledge finding'}
+              </Button>
+            </ModalFooter>
+          </Modal>
+        ) : null}
+      </ModalTransition>
+
+      {/* Create Fix Task Confirm Modal */}
+      <ModalTransition>
+        {fixTarget ? (
+          <Modal onClose={closeFixModal} width="medium">
+            <ModalHeader>
+              <ModalTitle>Confirm creating Jira fix task</ModalTitle>
+            </ModalHeader>
+            <ModalBody>
+              <Stack space="space.150">
+                {fixError ? (
+                  <SectionMessage appearance="error" title="Could not create fix task">
+                    <Text>{fixError}</Text>
+                  </SectionMessage>
+                ) : null}
+
+                <SectionMessage appearance="warning" title="This action writes a new issue to Jira">
+                  <Text>
+                    A new Jira Task titled &quot;Fix drift: {fixTarget.title}&quot; with label &quot;drift-ledger-fix&quot; will be created in project {projectKey}, and finding {fixTarget.id} will be acknowledged in the ledger.
+                  </Text>
+                </SectionMessage>
+
+                <Stack space="space.050">
+                  <Inline space="space.100" alignBlock="center" shouldWrap>
+                    <Lozenge appearance={severityAppearance(fixTarget.severity)}>
+                      {severityLabel(fixTarget.severity)}
+                    </Lozenge>
+                    <Text weight="semibold">{fixTarget.ruleId}</Text>
+                    <Lozenge appearance="default">{packLabel(fixTarget.pack)}</Lozenge>
+                  </Inline>
+                  <Text size="small">
+                    Requirement: {fixTarget.requirementId || '—'} | Work item: {fixTarget.workItemKey || '—'}
+                  </Text>
+                  {formatEvidenceLines(fixTarget.evidence).map((line, idx) => (
+                    <Text key={`fix-ev-${idx}`} size="small">
+                      {line}
+                    </Text>
+                  ))}
+                </Stack>
+
+                <Checkbox
+                  name="confirmCreateFixTask"
+                  label={`I confirm creating a Jira fix task in project ${projectKey}.`}
+                  isChecked={fixConfirmed}
+                  onChange={(e) => setFixConfirmed(Boolean(e.target.checked))}
+                />
+              </Stack>
+            </ModalBody>
+            <ModalFooter>
+              <Button appearance="subtle" isDisabled={fixSubmitting} onClick={closeFixModal}>
+                Cancel
+              </Button>
+              <Button
+                appearance="warning"
+                isDisabled={!fixConfirmed || fixSubmitting}
+                onClick={handleCreateFixTask}
+              >
+                {fixSubmitting ? 'Creating...' : 'Create fix task'}
+              </Button>
+            </ModalFooter>
+          </Modal>
+        ) : null}
+      </ModalTransition>
+    </Box>
+  );
+}
+
+ForgeReconciler.render(
+  <React.StrictMode>
+    <ProjectPageApp />
+  </React.StrictMode>,
+);
