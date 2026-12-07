@@ -414,3 +414,56 @@ test('UI copy: product name is always "Drift Ledger" and engineer-only jargon is
     }
   }
 });
+
+test('formatAuthor: replaces raw Notion UUIDs with "Notion editor" while keeping human names', async () => {
+  const { formatAuthor, formatEvidenceItem } = await helpers();
+  assert.equal(formatAuthor('96afb87c-909e-4d7a-a1a4-05337e207534'), 'Notion editor');
+  assert.equal(formatAuthor('Mei Chen'), 'Mei Chen');
+  assert.equal(formatAuthor('  '), null);
+  assert.equal(formatAuthor(null), null);
+  const line = formatEvidenceItem({
+    field: 'discountPct',
+    actual: 20,
+    expected: 25,
+    changedAt: '2026-12-07T15:06:00Z',
+    changedBy: '96afb87c-909e-4d7a-a1a4-05337e207534',
+  });
+  assert.ok(line.includes('by Notion editor'), line);
+  assert.ok(!line.includes('96afb87c'), line);
+});
+
+test('buildPackSeverityChartData and groupFindingsByRequirement: chart and impact radar aggregation', async () => {
+  const { buildPackSeverityChartData, groupFindingsByRequirement, structuredEvidenceRows, reworkRiskHint } = await helpers();
+  const sample = [
+    {
+      id: 'F-1',
+      severity: 'high',
+      status: 'open',
+      pack: 'campaign',
+      requirementId: 'REQ-N01',
+      workItemKey: 'DL-14',
+      evidence: [{ field: 'discountPct', actual: 20, expected: 25, url: 'https://www.notion.so/42ed941b6cd7816ca05ac81b7ccc9614', changedBy: '96afb87c-909e-4d7a-a1a4-05337e207534' }],
+    },
+    { id: 'F-2', severity: 'medium', status: 'open', pack: 'campaign', requirementId: 'REQ-N01', workItemKey: 'DL-16', evidence: [] },
+    { id: 'F-3', severity: 'low', status: 'resolved', pack: 'core', requirementId: 'REQ-X', workItemKey: 'DL-99', evidence: [] },
+  ];
+  const chart = buildPackSeverityChartData(sample);
+  assert.deepEqual(chart, [
+    { pack: 'Campaign', severity: 'High', count: 1 },
+    { pack: 'Campaign', severity: 'Medium', count: 1 },
+  ]);
+
+  const groups = groupFindingsByRequirement(sample);
+  assert.equal(groups[0].requirementId, 'REQ-N01');
+  assert.deepEqual(groups[0].workItems, ['DL-14', 'DL-16']);
+  assert.equal(groups[0].high, 1);
+  assert.equal(groups[0].medium, 1);
+  assert.equal(groups[0].notionUrl, 'https://www.notion.so/42ed941b6cd7816ca05ac81b7ccc9614');
+
+  const diffRows = structuredEvidenceRows(sample[0].evidence);
+  assert.equal(diffRows.length, 1);
+  assert.equal(diffRows[0].builtAgainst, '20');
+  assert.equal(diffRows[0].nowRequired, '25');
+  assert.equal(diffRows[0].changedBy, 'Notion editor');
+  assert.match(reworkRiskHint('campaign', 'high'), /promotion/i);
+});

@@ -58,6 +58,28 @@ export function findingStatusAppearance(status) {
   return 'new';
 }
 
+export const PACK_SHORT_LABELS = {
+  core: 'Core',
+  campaign: 'Campaign',
+  'mold-eco': 'Mold ECO',
+  'print-proof': 'Print Proof',
+  insurance: 'Insurance',
+};
+
+export function packShortLabel(packKey) {
+  return PACK_SHORT_LABELS[packKey] || packKey || 'Core';
+}
+
+const UUID_AUTHOR_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Replace raw Notion user UUIDs with a business-friendly label. */
+export function formatAuthor(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return UUID_AUTHOR_RE.test(trimmed) ? 'Notion editor' : trimmed;
+}
+
 export function packLabel(packKey) {
   return PACK_LABELS[packKey] || packKey || 'core';
 }
@@ -90,7 +112,7 @@ export function formatEvidenceItem(ev) {
   const nowRequired = displayValue(ev.expected);
   const builtAgainst = displayValue(ev.actual);
   const changedAt = formatTimestamp(ev.changedAt);
-  const changedBy = typeof ev.changedBy === 'string' && ev.changedBy ? ev.changedBy : null;
+  const changedBy = formatAuthor(ev.changedBy);
   const when = changedAt && changedBy ? ` (changed ${changedAt} by ${changedBy})` : changedAt ? ` (changed ${changedAt})` : changedBy ? ` (changed by ${changedBy})` : '';
   const prefix = typeof ev.field === 'string' && ev.field ? `${ev.field}: ` : '';
   return `${prefix}built against ${builtAgainst} → now required ${nowRequired}${when}`;
@@ -370,4 +392,109 @@ export function notionTestSummary(res) {
   const title = typeof r.databaseTitle === 'string' && r.databaseTitle ? r.databaseTitle : '(untitled database)';
   const rows = r.hasMore ? `read a sample of ${n} row(s); the database has more` : `read ${n} row(s)`;
   return `Database "${title}": ${rows}.`;
+}
+
+/** Business-level rework risk hint shown in the Finding Diff Detail modal. */
+export function reworkRiskHint(packKey, severity) {
+  if (severity === 'low') return 'Low-severity hygiene check — review during regular backlog grooming.';
+  switch (packKey) {
+    case 'campaign':
+      return 'Risk: live campaign banner, copy, or pricing may ship with outdated promotion terms.';
+    case 'mold-eco':
+      return 'Risk: tooling or CNC machining against a superseded drawing revision can cause scrap and rework.';
+    case 'print-proof':
+      return 'Risk: plate-making or printing against an older proof version risks full batch reprint cost.';
+    case 'insurance':
+      return 'Risk: quoting or issuing documents under superseded policy terms creates compliance exposure.';
+    default:
+      return 'Risk: work item is out of sync with the current requirement version.';
+  }
+}
+
+/**
+ * Build dataset for HorizontalStackBarChart: rows of `{ pack, severity, count }`
+ * ordered by total findings descending, preserving High / Medium / Low stack order.
+ */
+export function buildPackSeverityChartData(findings) {
+  const list = Array.isArray(findings) ? findings : [];
+  const buckets = new Map();
+  for (const f of list) {
+    if (!f || f.status === 'resolved') continue;
+    const key = f.pack || 'core';
+    if (!buckets.has(key)) buckets.set(key, { pack: packShortLabel(key), high: 0, medium: 0, low: 0, total: 0 });
+    const b = buckets.get(key);
+    const sev = f.severity === 'high' || f.severity === 'medium' ? f.severity : 'low';
+    b[sev] += 1;
+    b.total += 1;
+  }
+  const sorted = [...buckets.values()].sort((a, b) => b.total - a.total);
+  const data = [];
+  for (const b of sorted) {
+    if (b.high > 0) data.push({ pack: b.pack, severity: 'High', count: b.high });
+    if (b.medium > 0) data.push({ pack: b.pack, severity: 'Medium', count: b.medium });
+    if (b.low > 0) data.push({ pack: b.pack, severity: 'Low', count: b.low });
+  }
+  return data;
+}
+
+/**
+ * Group findings by requirementId for the "By requirement" impact radar view.
+ * Returns array sorted by highest severity then open finding count descending.
+ */
+export function groupFindingsByRequirement(findings) {
+  const list = Array.isArray(findings) ? findings : [];
+  const groups = new Map();
+  for (const f of list) {
+    if (!f) continue;
+    const reqId = f.requirementId || '(Unlinked work)';
+    if (!groups.has(reqId)) {
+      groups.set(reqId, {
+        requirementId: reqId,
+        pack: f.pack || 'core',
+        high: 0,
+        medium: 0,
+        low: 0,
+        total: 0,
+        workItems: new Set(),
+        notionUrl: null,
+        findings: [],
+      });
+    }
+    const g = groups.get(reqId);
+    const sev = f.severity === 'high' || f.severity === 'medium' ? f.severity : 'low';
+    g[sev] += 1;
+    g.total += 1;
+    if (f.workItemKey) g.workItems.add(f.workItemKey);
+    if (!g.notionUrl && Array.isArray(f.evidence)) {
+      for (const ev of f.evidence) {
+        const link = evidenceLink(ev);
+        if (link) {
+          g.notionUrl = link.url;
+          break;
+        }
+      }
+    }
+    g.findings.push(f);
+  }
+  return [...groups.values()]
+    .map((g) => ({
+      ...g,
+      workItems: [...g.workItems].sort(),
+      topSeverity: g.high > 0 ? 'high' : g.medium > 0 ? 'medium' : 'low',
+    }))
+    .sort((a, b) => severityRank(a.topSeverity) - severityRank(b.topSeverity) || b.high - a.high || b.total - a.total);
+}
+
+/** Extract structured side-by-side diff rows for the Finding Detail modal. */
+export function structuredEvidenceRows(evidence) {
+  const items = Array.isArray(evidence) ? evidence.filter(isEvidenceItem) : [];
+  return items.map((ev) => ({
+    field: typeof ev.field === 'string' && ev.field ? ev.field : 'Value',
+    builtAgainst: displayValue(ev.actual),
+    nowRequired: displayValue(ev.expected),
+    changedAt: formatTimestamp(ev.changedAt),
+    changedBy: formatAuthor(ev.changedBy),
+    source: typeof ev.source === 'string' && ev.source ? ev.source : null,
+    link: evidenceLink(ev),
+  }));
 }

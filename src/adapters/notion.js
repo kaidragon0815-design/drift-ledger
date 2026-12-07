@@ -18,6 +18,16 @@ const { compactId } = require('../notionId');
 const NOTION_VERSION = '2025-09-03';
 const NOTION_API = 'https://api.notion.com/v1';
 const SPECIAL_ORDER = ['REQ-ID', 'Title', 'Pack', 'Version', 'Status'];
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function resolveEditorLabel(editor, userNames) {
+  if (!editor || typeof editor !== 'object') return null;
+  if (typeof editor.name === 'string' && editor.name.trim()) return editor.name.trim();
+  const id = typeof editor.id === 'string' ? editor.id.trim() : '';
+  if (!id) return null;
+  if (userNames && typeof userNames[id] === 'string' && userNames[id].trim()) return userNames[id].trim();
+  return UUID_RE.test(id) ? 'Notion editor' : id;
+}
 
 function richText(arr) {
   return (arr || []).map((t) => t.plain_text || (t.text && t.text.content) || '').join('');
@@ -64,7 +74,7 @@ function propertyValue(p) {
  * Pure parser: Notion database query results → Requirement[].
  * Property names follow the Confluence table header (REQ-ID, Title, Pack, Version, Status, fields..., Acceptance).
  */
-function parseNotionRows(rows) {
+function parseNotionRows(rows, { userNames } = {}) {
   const out = [];
   for (const row of rows || []) {
     const props = row.properties || {};
@@ -72,12 +82,13 @@ function parseNotionRows(rows) {
     const header = [...SPECIAL_ORDER.filter((n) => names.some((x) => x.toLowerCase() === n.toLowerCase())), ...names.filter((n) => !SPECIAL_ORDER.some((s) => s.toLowerCase() === n.toLowerCase()))];
     const realName = (h) => names.find((x) => x.toLowerCase() === h.toLowerCase()) || h;
     const cells = header.map((h) => propertyValue(props[realName(h)]));
+    const editorLabel = resolveEditorLabel(row.last_edited_by, userNames);
     const reqs = rowsToRequirements(header, [cells], {
       source: 'notion',
       sourceRef: row.id ? `notion:${row.id}` : null,
       version: 1,
       updatedAt: row.last_edited_time || null,
-      updatedBy: (row.last_edited_by && row.last_edited_by.id) || null,
+      updatedBy: editorLabel,
     });
     const pageId = row.id ? compactId(row.id) : null;
     for (const r of reqs) {
@@ -88,7 +99,7 @@ function parseNotionRows(rows) {
         pageId,
         url: pageId ? pageUrl(pageId) : null,
         lastEditedTime: row.last_edited_time || null,
-        lastEditedBy: (row.last_edited_by && row.last_edited_by.id) || null,
+        lastEditedBy: editorLabel,
       });
     }
   }
@@ -173,7 +184,27 @@ function createNotionClient({ token, fetchImpl } = {}) {
     return { title: db ? db.title : null, rows, hasMore, warnings };
   }
 
-  return { retrieveDatabase, queryDataSource, fetchRows };
+  /** Best-effort lookup for a Notion user's display name (fails silently if integration lacks user scope). */
+  async function resolveUserNames(rows, { limit = 10 } = {}) {
+    const ids = [...new Set((rows || [])
+      .map((r) => (r && r.last_edited_by && !r.last_edited_by.name ? r.last_edited_by.id : null))
+      .filter((id) => typeof id === 'string' && UUID_RE.test(id)))].slice(0, limit);
+    const map = {};
+    if (!ids.length) return map;
+    await Promise.all(ids.map(async (id) => {
+      try {
+        const res = await doFetch(`${NOTION_API}/users/${id}`, { method: 'GET', headers });
+        if (!res || !res.ok) return;
+        const json = await res.json();
+        if (json && typeof json.name === 'string' && json.name.trim()) map[id] = json.name.trim();
+      } catch {
+        // Integration may be read-content-only; gracefully fall back to 'Notion editor'.
+      }
+    }));
+    return map;
+  }
+
+  return { retrieveDatabase, queryDataSource, fetchRows, resolveUserNames };
 }
 
 /**
@@ -185,10 +216,12 @@ function createNotionClient({ token, fetchImpl } = {}) {
 async function fetchNotionRequirementsWithMeta(databaseId, { token, env = process.env, fetchImpl, maxPages = 10 } = {}) {
   const t = token || (env && env.NOTION_TOKEN) || null;
   if (!t || !databaseId) return { requirements: [], hasMore: false, warnings: [] };
-  const { rows, hasMore, warnings } = await createNotionClient({ token: t, fetchImpl }).fetchRows(databaseId, { maxPages });
+  const client = createNotionClient({ token: t, fetchImpl });
+  const { rows, hasMore, warnings } = await client.fetchRows(databaseId, { maxPages });
+  const userNames = await client.resolveUserNames(rows);
   const out = [...(warnings || [])];
   if (hasMore) out.push(`Notion database has more rows than Drift Ledger reads (${maxPages} pages of 100); some requirements were not read.`);
-  return { requirements: parseNotionRows(rows), hasMore: Boolean(hasMore), warnings: out };
+  return { requirements: parseNotionRows(rows, { userNames }), hasMore: Boolean(hasMore), warnings: out };
 }
 
 /** Query a Notion database (all pages) and parse rows. Returns [] without a token. */

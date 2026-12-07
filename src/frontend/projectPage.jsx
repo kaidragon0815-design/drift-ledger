@@ -12,6 +12,7 @@ import ForgeReconciler, {
   DynamicTable,
   Form,
   Heading,
+  HorizontalStackBarChart,
   Icon,
   Inline,
   Link,
@@ -22,10 +23,15 @@ import ForgeReconciler, {
   ModalHeader,
   ModalTitle,
   ModalTransition,
+  ProgressBar,
   SectionMessage,
   Select,
   Spinner,
   Stack,
+  Tab,
+  TabList,
+  TabPanel,
+  Tabs,
   Text,
   Textfield,
   Tooltip,
@@ -40,19 +46,24 @@ import {
   JIRA_WRITE_CONFIRM_PHRASE,
   PACK_OPTIONS,
   RESET_DEMO_CONFIRM_PHRASE,
+  buildPackSeverityChartData,
   computeFallbackScore,
   errorMessage,
   evidenceView,
   findingStatusAppearance,
   findingStatusLabel,
   formatTimestamp,
+  groupFindingsByRequirement,
   packLabel,
+  packShortLabel,
   parseConfluenceIds,
   resetResultView,
+  reworkRiskHint,
   scoreView,
   severityAppearance,
   severityLabel,
   severityRank,
+  structuredEvidenceRows,
   toggleExpanded,
   trendText,
 } from './helpers.jsx';
@@ -103,15 +114,42 @@ const checklistBoxStyle = xcss({
   padding: 'space.200',
 });
 
+const diffBoxOldStyle = xcss({
+  backgroundColor: 'color.background.danger',
+  borderColor: 'color.border.danger',
+  borderStyle: 'solid',
+  borderWidth: 'border.width',
+  borderRadius: 'radius.small',
+  padding: 'space.150',
+  flexGrow: 1,
+});
+
+const diffBoxNewStyle = xcss({
+  backgroundColor: 'color.background.success',
+  borderColor: 'color.border.success',
+  borderStyle: 'solid',
+  borderWidth: 'border.width',
+  borderRadius: 'radius.small',
+  padding: 'space.150',
+  flexGrow: 1,
+});
+
 const FINDINGS_HEAD = {
   cells: [
     { key: 'severity', content: 'Severity', isSortable: true },
     { key: 'rule', content: 'What drifted', isSortable: true },
-    { key: 'pack', content: 'Check', isSortable: true },
-    { key: 'requirement', content: 'Requirement', isSortable: true },
-    { key: 'workItem', content: 'Work item', isSortable: true },
+    { key: 'linked', content: 'Req → Work', isSortable: true },
     { key: 'evidence', content: EVIDENCE_COLUMN_LABEL },
-    { key: 'status', content: 'Status', isSortable: true },
+    { key: 'actions', content: 'Actions' },
+  ],
+};
+
+const IMPACT_RADAR_HEAD = {
+  cells: [
+    { key: 'severity', content: 'Risk', isSortable: true },
+    { key: 'requirement', content: 'Requirement', isSortable: true },
+    { key: 'workItems', content: 'Affected Jira work' },
+    { key: 'breakdown', content: 'Drift breakdown' },
     { key: 'actions', content: 'Actions' },
   ],
 };
@@ -130,6 +168,9 @@ function ProjectPageApp() {
   // Evidence "Show more" state, keyed by finding id
   const [expandedEvidence, setExpandedEvidence] = useState({});
   const toggleEvidence = (id) => setExpandedEvidence((prev) => toggleExpanded(prev, id));
+
+  // Finding side-by-side diff detail modal
+  const [detailFinding, setDetailFinding] = useState(null);
 
   // Dry-run demo preview state (when set, displays preview without mutating live ledger)
   const [previewData, setPreviewData] = useState(null);
@@ -666,6 +707,8 @@ function ProjectPageApp() {
   const trendLine = isPreviewMode ? null : trendText(overview?.trend);
 
   const packEntries = Object.entries(activeSummary.byPack || {}).sort((a, b) => b[1] - a[1]);
+  const chartData = buildPackSeverityChartData(activeFindings);
+  const requirementGroups = groupFindingsByRequirement(activeFindings);
 
   const rows = activeFindings.map((finding) => {
     const statusValue = finding.status || 'open';
@@ -676,33 +719,45 @@ function ProjectPageApp() {
           // DynamicTable sorts by cell `key`, so sortable cells carry their sort value as key.
           key: `${severityRank(finding.severity)}-${finding.id}`,
           content: (
-            <Lozenge appearance={severityAppearance(finding.severity)}>
-              {severityLabel(finding.severity)}
-            </Lozenge>
+            <Stack space="space.050">
+              <Lozenge appearance={severityAppearance(finding.severity)}>
+                {severityLabel(finding.severity)}
+              </Lozenge>
+              <Lozenge appearance={findingStatusAppearance(statusValue)}>
+                {findingStatusLabel(statusValue)}
+              </Lozenge>
+            </Stack>
           ),
         },
         {
           key: `${finding.ruleId || ''}-${finding.id}`,
           content: (
-            <Stack space="space.025">
-              <Text>{finding.title || finding.ruleId}</Text>
-              <Text size="small" color="color.text.subtle">
-                {finding.ruleId}
-              </Text>
+            <Stack space="space.050">
+              <Text weight="medium">{finding.title || finding.ruleId}</Text>
+              <Inline space="space.075" alignBlock="center" shouldWrap>
+                <Lozenge appearance="default">{packShortLabel(finding.pack)}</Lozenge>
+                <Text size="small" color="color.text.subtle">
+                  {finding.ruleId}
+                </Text>
+              </Inline>
+              {finding.note ? (
+                <Text size="small" color="color.text.subtle">
+                  Note: {finding.note}
+                </Text>
+              ) : null}
             </Stack>
           ),
         },
         {
-          key: `${finding.pack || 'core'}-${finding.id}`,
-          content: <Text size="small">{packLabel(finding.pack)}</Text>,
-        },
-        {
-          key: `${finding.requirementId || ''}-${finding.id}`,
-          content: <Text>{finding.requirementId || '—'}</Text>,
-        },
-        {
-          key: `${finding.workItemKey || ''}-${finding.id}`,
-          content: <Text>{finding.workItemKey || '—'}</Text>,
+          key: `${finding.requirementId || ''}-${finding.workItemKey || ''}-${finding.id}`,
+          content: (
+            <Stack space="space.025">
+              <Text weight="medium">{finding.requirementId || '—'}</Text>
+              <Text size="small" color="color.text.subtle">
+                {finding.workItemKey ? `→ ${finding.workItemKey}` : 'Unlinked'}
+              </Text>
+            </Stack>
+          ),
         },
         {
           key: `${finding.id}-ev`,
@@ -716,38 +771,100 @@ function ProjectPageApp() {
           ),
         },
         {
-          key: `${statusValue}-${finding.id}`,
-          content: (
-            <Stack space="space.025">
-              <Lozenge appearance={findingStatusAppearance(statusValue)}>{findingStatusLabel(statusValue)}</Lozenge>
-              {finding.note ? <Text size="small">Note: {finding.note}</Text> : null}
-            </Stack>
-          ),
-        },
-        {
           key: `${finding.id}-actions`,
           content: (
-            <ButtonGroup>
-              <Button
-                appearance="subtle"
-                isDisabled={isPreviewMode}
-                onClick={() => openAckModal(finding)}
-              >
-                Acknowledge
+            <Stack space="space.050">
+              <Button appearance="subtle" spacing="compact" onClick={() => setDetailFinding(finding)}>
+                Inspect diff
               </Button>
-              <Button
-                appearance="default"
-                isDisabled={isPreviewMode}
-                onClick={() => openFixModal(finding)}
-              >
-                Create fix task
-              </Button>
-            </ButtonGroup>
+              <ButtonGroup>
+                <Button
+                  appearance="default"
+                  spacing="compact"
+                  isDisabled={isPreviewMode}
+                  onClick={() => openFixModal(finding)}
+                >
+                  Fix
+                </Button>
+                <Button
+                  appearance="subtle"
+                  spacing="compact"
+                  isDisabled={isPreviewMode}
+                  onClick={() => openAckModal(finding)}
+                >
+                  Ack
+                </Button>
+              </ButtonGroup>
+            </Stack>
           ),
         },
       ],
     };
   });
+
+  const impactRadarRows = requirementGroups.map((group) => ({
+    key: `req-group-${group.requirementId}`,
+    cells: [
+      {
+        key: `${severityRank(group.topSeverity)}-${group.requirementId}`,
+        content: (
+          <Lozenge appearance={severityAppearance(group.topSeverity)}>
+            {severityLabel(group.topSeverity)}
+          </Lozenge>
+        ),
+      },
+      {
+        key: group.requirementId,
+        content: (
+          <Stack space="space.050">
+            <Inline space="space.075" alignBlock="center" shouldWrap>
+              <Text weight="semibold">{group.requirementId}</Text>
+              <Lozenge appearance="default">{packShortLabel(group.pack)}</Lozenge>
+            </Inline>
+            {group.notionUrl ? (
+              <Link href={group.notionUrl} openNewTab>
+                Open in Notion
+              </Link>
+            ) : null}
+          </Stack>
+        ),
+      },
+      {
+        key: `${group.requirementId}-items`,
+        content: group.workItems.length ? (
+          <Inline space="space.050" shouldWrap>
+            {group.workItems.map((k) => (
+              <Lozenge key={`${group.requirementId}-${k}`} appearance="inprogress">
+                {k}
+              </Lozenge>
+            ))}
+          </Inline>
+        ) : (
+          <Text size="small" color="color.text.subtle">
+            No linked Jira work item
+          </Text>
+        ),
+      },
+      {
+        key: `${group.requirementId}-counts`,
+        content: (
+          <Inline space="space.075" alignBlock="center" shouldWrap>
+            {group.high > 0 ? <Lozenge appearance="removed">{`${group.high} HIGH`}</Lozenge> : null}
+            {group.medium > 0 ? <Lozenge appearance="moved">{`${group.medium} MED`}</Lozenge> : null}
+            {group.low > 0 ? <Lozenge appearance="default">{`${group.low} LOW`}</Lozenge> : null}
+          </Inline>
+        ),
+      },
+      {
+        key: `${group.requirementId}-action`,
+        content: group.findings[0] ? (
+          <Button appearance="subtle" spacing="compact" onClick={() => setDetailFinding(group.findings[0])}>
+            Inspect top drift
+          </Button>
+        ) : null,
+      },
+    ],
+  }));
 
   const demoWriteBlocked = !demoDryRun && demoConfirmText.trim().toUpperCase() !== JIRA_WRITE_CONFIRM_PHRASE;
   const resetConfirmBlocked = resetConfirmText.trim() !== RESET_DEMO_CONFIRM_PHRASE;
@@ -1013,6 +1130,13 @@ function ProjectPageApp() {
                           </Text>
                         </Stack>
                       </Inline>
+                      {scoreInfo.available ? (
+                        <ProgressBar
+                          ariaLabel="Drift Score health indicator"
+                          value={scoreInfo.value / 100}
+                          appearance={scoreInfo.label === 'Healthy' ? 'success' : 'default'}
+                        />
+                      ) : null}
                     </Stack>
                   </Box>
 
@@ -1070,31 +1194,45 @@ function ProjectPageApp() {
 
                   {packEntries.length > 0 ? (
                     <Box xcss={cardStyle}>
-                      <Inline space="space.150" alignBlock="center" shouldWrap>
-                        <Text size="small" weight="semibold">
-                          By check:
-                        </Text>
-                        {packEntries.map(([packKey, count]) => (
-                          <Inline key={`pack-stat-${packKey}`} space="space.075" alignBlock="center">
-                            <Text size="small">{packLabel(packKey)}</Text>
-                            <Badge appearance="default" max={false}>
-                              {count}
-                            </Badge>
-                          </Inline>
-                        ))}
-                      </Inline>
+                      <Stack space="space.150">
+                        <Inline space="space.150" alignBlock="center" shouldWrap>
+                          <Text size="small" weight="semibold">
+                            By industry check:
+                          </Text>
+                          {packEntries.map(([packKey, count]) => (
+                            <Inline key={`pack-stat-${packKey}`} space="space.075" alignBlock="center">
+                              <Text size="small">{packLabel(packKey)}</Text>
+                              <Badge appearance="default" max={false}>
+                                {count}
+                              </Badge>
+                            </Inline>
+                          ))}
+                        </Inline>
+                        {chartData.length > 0 ? (
+                          <HorizontalStackBarChart
+                            data={chartData}
+                            xAccessor="pack"
+                            yAccessor="count"
+                            colorAccessor="severity"
+                            title="Open drift by industry check & severity"
+                            height={220}
+                            showBorder={false}
+                            hideMenu
+                          />
+                        ) : null}
+                      </Stack>
                     </Box>
                   ) : null}
                 </Stack>
 
-                {/* Findings table */}
+                {/* Findings & Impact Radar Tabs */}
                 <Box xcss={cardStyle}>
                   <Stack space="space.150">
                     <Inline spread="space-between" alignBlock="center" shouldWrap>
                       <Heading size="medium">
                         {isPreviewMode
                           ? `Demo preview findings (${previewData.scenario === 'all' ? 'all scenarios' : previewData.scenario}, phase ${previewData.phase})`
-                          : 'Drift findings'}
+                          : 'Drift Ledger & impact radar'}
                       </Heading>
                       {scanning ? (
                         <Inline space="space.100" alignBlock="center">
@@ -1104,23 +1242,53 @@ function ProjectPageApp() {
                       ) : null}
                     </Inline>
 
-                    <DynamicTable
-                      head={FINDINGS_HEAD}
-                      rows={rows}
-                      rowsPerPage={15}
-                      isLoading={scanning}
-                      emptyView={
-                        <Box padding="space.300">
-                          <Stack space="space.100" alignInline="center">
-                            <Text weight="semibold">No drift found</Text>
-                            <Text size="small">
-                              Every scanned work item matches the current version of its requirement. Run scan again
-                              after a brief or spec changes.
-                            </Text>
-                          </Stack>
+                    <Tabs id="drift-ledger-views">
+                      <TabList>
+                        <Tab>{`Drift findings (${activeFindings.length})`}</Tab>
+                        <Tab>{`By requirement — Impact radar (${requirementGroups.length})`}</Tab>
+                      </TabList>
+                      <TabPanel>
+                        <Box paddingBlockStart="space.150">
+                          <DynamicTable
+                            head={FINDINGS_HEAD}
+                            rows={rows}
+                            rowsPerPage={15}
+                            isLoading={scanning}
+                            emptyView={
+                              <Box padding="space.300">
+                                <Stack space="space.100" alignInline="center">
+                                  <Text weight="semibold">No drift found</Text>
+                                  <Text size="small">
+                                    Every scanned work item matches the current version of its requirement. Run scan again
+                                    after a brief or spec changes.
+                                  </Text>
+                                </Stack>
+                              </Box>
+                            }
+                          />
                         </Box>
-                      }
-                    />
+                      </TabPanel>
+                      <TabPanel>
+                        <Box paddingBlockStart="space.150">
+                          <DynamicTable
+                            head={IMPACT_RADAR_HEAD}
+                            rows={impactRadarRows}
+                            rowsPerPage={15}
+                            isLoading={scanning}
+                            emptyView={
+                              <Box padding="space.300">
+                                <Stack space="space.100" alignInline="center">
+                                  <Text weight="semibold">All requirements are in sync</Text>
+                                  <Text size="small">
+                                    No requirements currently have drifted work items.
+                                  </Text>
+                                </Stack>
+                              </Box>
+                            }
+                          />
+                        </Box>
+                      </TabPanel>
+                    </Tabs>
                   </Stack>
                 </Box>
               </>
@@ -1523,6 +1691,109 @@ function ProjectPageApp() {
               >
                 {fixSubmitting ? 'Creating...' : 'Create fix task'}
               </Button>
+            </ModalFooter>
+          </Modal>
+        ) : null}
+      </ModalTransition>
+
+      {/* Side-by-Side Diff Detail Modal */}
+      <ModalTransition>
+        {detailFinding ? (
+          <Modal onClose={() => setDetailFinding(null)} width="large">
+            <ModalHeader>
+              <ModalTitle>{detailFinding.title || detailFinding.ruleId}</ModalTitle>
+            </ModalHeader>
+            <ModalBody>
+              <Stack space="space.200">
+                <Inline space="space.100" alignBlock="center" shouldWrap>
+                  <Lozenge appearance={severityAppearance(detailFinding.severity)}>
+                    {severityLabel(detailFinding.severity)}
+                  </Lozenge>
+                  <Lozenge appearance={findingStatusAppearance(detailFinding.status || 'open')}>
+                    {findingStatusLabel(detailFinding.status || 'open')}
+                  </Lozenge>
+                  <Lozenge appearance="default">{packLabel(detailFinding.pack)}</Lozenge>
+                  <Text size="small" color="color.text.subtle">
+                    {`${detailFinding.requirementId || '—'}${detailFinding.workItemKey ? ` → ${detailFinding.workItemKey}` : ''} · ${detailFinding.ruleId}`}
+                  </Text>
+                </Inline>
+
+                <SectionMessage appearance="warning" title="Business rework risk">
+                  <Text>{reworkRiskHint(detailFinding.pack, detailFinding.severity)}</Text>
+                </SectionMessage>
+
+                <Stack space="space.150">
+                  <Heading size="xsmall">Evidence comparison (built against vs. now required)</Heading>
+                  {structuredEvidenceRows(detailFinding.evidence).map((evRow, idx) => (
+                    <Box key={`${detailFinding.id}-diff-${idx}`} xcss={checklistBoxStyle}>
+                      <Stack space="space.100">
+                        <Inline spread="space-between" alignBlock="center" shouldWrap>
+                          <Text weight="semibold">{evRow.field}</Text>
+                          <Inline space="space.100" alignBlock="center" shouldWrap>
+                            {evRow.changedAt ? (
+                              <Text size="small" color="color.text.subtle">
+                                {`Changed ${evRow.changedAt}${evRow.changedBy ? ` by ${evRow.changedBy}` : ''}`}
+                              </Text>
+                            ) : null}
+                            {evRow.link ? (
+                              <Link href={evRow.link.url} openNewTab>
+                                {evRow.link.label}
+                              </Link>
+                            ) : null}
+                          </Inline>
+                        </Inline>
+                        <Inline space="space.150" shouldWrap>
+                          <Box xcss={diffBoxOldStyle}>
+                            <Stack space="space.050">
+                              <Text size="small" weight="semibold">
+                                Built against (stale)
+                              </Text>
+                              <Text>{evRow.builtAgainst}</Text>
+                            </Stack>
+                          </Box>
+                          <Box xcss={diffBoxNewStyle}>
+                            <Stack space="space.050">
+                              <Text size="small" weight="semibold">
+                                Now required (latest brief)
+                              </Text>
+                              <Text>{evRow.nowRequired}</Text>
+                            </Stack>
+                          </Box>
+                        </Inline>
+                      </Stack>
+                    </Box>
+                  ))}
+                </Stack>
+              </Stack>
+            </ModalBody>
+            <ModalFooter>
+              <Button appearance="subtle" onClick={() => setDetailFinding(null)}>
+                Close
+              </Button>
+              {!isPreviewMode ? (
+                <>
+                  <Button
+                    appearance="subtle"
+                    onClick={() => {
+                      const f = detailFinding;
+                      setDetailFinding(null);
+                      openAckModal(f);
+                    }}
+                  >
+                    Acknowledge
+                  </Button>
+                  <Button
+                    appearance="primary"
+                    onClick={() => {
+                      const f = detailFinding;
+                      setDetailFinding(null);
+                      openFixModal(f);
+                    }}
+                  >
+                    Create fix task
+                  </Button>
+                </>
+              ) : null}
             </ModalFooter>
           </Modal>
         ) : null}
