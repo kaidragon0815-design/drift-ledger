@@ -70,8 +70,9 @@ function pickIssueType(types) {
   return list.find((t) => /^task$/i.test(t.name)) || list.find((t) => !/^epic$/i.test(t.name)) || list[0] || null;
 }
 
-function createJiraClient({ forge = forgeApi } = {}) {
-  const asUser = () => forge().api.asUser();
+function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
+  const actor = () => (asApp ? forge().api.asApp() : forge().api.asUser());
+  const asUser = actor;
   const route = (...args) => forge().route(...args);
 
   async function requestJson(r, init, what) {
@@ -244,7 +245,30 @@ function createJiraClient({ forge = forgeApi } = {}) {
     return true;
   }
 
-  return { searchProjectIssues, getWorkItem, getLink, setLink, createIssue, transitionToCategory, getIssueTypes, canBrowseProject, isJiraAdmin, canDeleteIssues, deleteIssue };
+  /** Best-effort Jira issue link (e.g. link a newly created fix task to the drifted work item). */
+  async function linkIssues({ inwardKey, outwardKey, linkType = 'Relates' }) {
+    const inward = assertIssueKey(inwardKey);
+    const outward = assertIssueKey(outwardKey);
+    try {
+      await requestJson(
+        route`/rest/api/3/issueLink`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            type: { name: linkType },
+            inwardIssue: { key: inward },
+            outwardIssue: { key: outward },
+          }),
+        },
+        `Link ${inward} to ${outward}`,
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  return { searchProjectIssues, getWorkItem, getLink, setLink, createIssue, linkIssues, transitionToCategory, getIssueTypes, canBrowseProject, isJiraAdmin, canDeleteIssues, deleteIssue };
 }
 
 module.exports = {

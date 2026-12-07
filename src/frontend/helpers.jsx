@@ -498,3 +498,60 @@ export function structuredEvidenceRows(evidence) {
     link: evidenceLink(ev),
   }));
 }
+
+function csvCell(v) {
+  const s = String(v == null ? '' : v);
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+/** Generate a clean Markdown audit report ready to paste into Confluence, Notion, or email. */
+export function formatAuditMarkdown({ projectKey, score, lastScanAt, findings }) {
+  const list = Array.isArray(findings) ? findings : [];
+  const scoreLine = score && typeof score.value === 'number' ? `${score.value}/100 (${score.label || ''})` : 'N/A';
+  const scanLine = formatTimestamp(lastScanAt) || 'Not scanned yet';
+  const lines = [
+    `# Drift Ledger Audit Report — ${projectKey || 'Project'}`,
+    '',
+    `- **Drift Score:** ${scoreLine}`,
+    `- **Last scan:** ${scanLine}`,
+    `- **Total findings:** ${list.length}`,
+    '',
+    '| Severity | Status | Pack | Requirement | Work Item | Summary | Evidence |',
+    '|---|---|---|---|---|---|---|',
+  ];
+  for (const f of list) {
+    const evSummary = formatEvidenceLines(f.evidence).join('; ').replace(/\|/g, '\\|');
+    lines.push(
+      `| ${severityLabel(f.severity)} | ${findingStatusLabel(f.status)} | ${packShortLabel(f.pack)} | ${f.requirementId || '—'} | ${f.workItemKey || '—'} | ${String(f.title || f.ruleId || '').replace(/\|/g, '\\|')} | ${evSummary} |`,
+    );
+  }
+  return lines.join('\n');
+}
+
+/** Generate RFC-4180 CSV export of current drift findings for spreadsheets & compliance archives. */
+export function formatAuditCsv(findings) {
+  const list = Array.isArray(findings) ? findings : [];
+  const header = ['FindingID', 'Severity', 'Status', 'Pack', 'RuleID', 'RequirementID', 'WorkItemKey', 'Title', 'Evidence', 'SourceURL'];
+  const rows = [header.join(',')];
+  for (const f of list) {
+    const evText = formatEvidenceLines(f.evidence).join(' ; ');
+    const urls = [...new Set((Array.isArray(f.evidence) ? f.evidence : []).map((e) => (e && notionPageUrl(e.url)) || null).filter(Boolean))];
+    rows.push(
+      [
+        f.id || '',
+        severityLabel(f.severity),
+        findingStatusLabel(f.status),
+        packShortLabel(f.pack),
+        f.ruleId || '',
+        f.requirementId || '',
+        f.workItemKey || '',
+        f.title || '',
+        evText,
+        urls.join(' '),
+      ]
+        .map(csvCell)
+        .join(','),
+    );
+  }
+  return rows.join('\n');
+}

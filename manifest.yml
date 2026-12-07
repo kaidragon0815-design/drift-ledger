@@ -176,6 +176,15 @@ modules:
           description: Set to true ONLY after the user explicitly said yes to this exact
             write in the current conversation. Without true, nothing is written
             and a confirmation request is returned.
+  scheduledTrigger:
+    - key: drift-ledger-hourly-scan
+      function: scheduled-scan-fn
+      interval: hour
+  trigger:
+    - key: drift-ledger-issue-updated
+      function: issue-updated-fn
+      events:
+        - avi:jira:updated:issue
   function:
     - key: resolver
       handler: index.handler
@@ -189,6 +198,10 @@ modules:
       handler: index.linkRequirement
     - key: create-fix-task-fn
       handler: index.createFixTask
+    - key: scheduled-scan-fn
+      handler: index.scheduledScan
+    - key: issue-updated-fn
+      handler: index.onIssueUpdated
 
 resources:
   - key: projectPage

@@ -65,8 +65,12 @@ function keyFieldMismatch(ctx) {
   const out = [];
   for (const { item, req, pack } of linkedPairs(ctx)) {
     const snapFields = (item.snapshot && item.snapshot.fields) || {};
-    // Core pack: every field on either side, so fields added to or removed from the requirement count too.
-    const keyFields = Array.isArray(pack.keyFields) ? pack.keyFields : [...new Set([...Object.keys(req.fields), ...Object.keys(snapFields)])];
+    const watched = Array.isArray(ctx.watchedFields) ? ctx.watchedFields : [];
+    const watchedSet = new Set(watched);
+    // Core pack: every field on either side; named packs: pack keyFields + project custom watchedFields.
+    const keyFields = Array.isArray(pack.keyFields)
+      ? [...new Set([...pack.keyFields, ...watched])]
+      : [...new Set([...Object.keys(req.fields), ...Object.keys(snapFields), ...watched])];
     const checks = [];
     for (const field of keyFields) {
       if (field === 'dueDate' || field === (pack.ownerField || '')) continue;
@@ -86,10 +90,11 @@ function keyFieldMismatch(ctx) {
       checks.push({ field: 'assignee', expected: req.fields[pack.ownerField], actual: item.assignee || null, source: 'jira', ...fieldChange(req, pack.ownerField) });
     }
     for (const c of checks) {
+      const sev = watchedSet.has(c.field) ? 'high' : severityFor(pack, ruleId, c.field, 'medium');
       out.push(
         makeFinding({
           ruleId,
-          severity: severityFor(pack, ruleId, c.field, 'medium'),
+          severity: sev,
           requirementId: req.id,
           workItemKey: item.key,
           pack: req.pack,

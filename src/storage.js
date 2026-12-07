@@ -222,6 +222,18 @@ function createStore(kvsArg) {
     async setAdminDefaults(v) {
       await kvs().set('admindefaults', v);
     },
+    /** Registry of project keys monitored by background scheduled scans (capped at 50). */
+    async getAutoScanProjects() {
+      const list = await kvs().get('projects:autoscan');
+      return Array.isArray(list) ? list.filter((k) => typeof k === 'string' && k) : [];
+    },
+    async registerAutoScanProject(projectKey) {
+      const cur = await this.getAutoScanProjects();
+      if (cur.includes(projectKey)) return cur;
+      const next = [...cur, projectKey].slice(-50);
+      await kvs().set('projects:autoscan', next);
+      return next;
+    },
     /** Encrypted secret store (kvs.getSecret / setSecret / deleteSecret). */
     getSecret: (key) => kvs().getSecret(key),
     setSecret: (key, value) => kvs().setSecret(key, value),

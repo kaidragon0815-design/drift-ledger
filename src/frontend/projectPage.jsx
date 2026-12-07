@@ -9,6 +9,7 @@ import ForgeReconciler, {
   Button,
   ButtonGroup,
   Checkbox,
+  CodeBlock,
   DynamicTable,
   Form,
   Heading,
@@ -52,6 +53,9 @@ import {
   evidenceView,
   findingStatusAppearance,
   findingStatusLabel,
+  formatAuditCsv,
+  formatAuditMarkdown,
+  formatAuthor,
   formatTimestamp,
   groupFindingsByRequirement,
   packLabel,
@@ -179,10 +183,18 @@ function ProjectPageApp() {
   // Settings form state
   const [confluenceIdsInput, setConfluenceIdsInput] = useState('');
   const [notionDbInput, setNotionDbInput] = useState('');
+  const [watchedFieldsInput, setWatchedFieldsInput] = useState('');
+  const [autoScanEnabled, setAutoScanEnabled] = useState(true);
   const [selectedPacks, setSelectedPacks] = useState(PACK_OPTIONS.map((p) => p.key));
   const [savingConfig, setSavingConfig] = useState(false);
   const [configMessage, setConfigMessage] = useState(null);
   const [configError, setConfigError] = useState(null);
+
+  // Requirement version timeline & audit export modal state
+  const [historyItems, setHistoryItems] = useState([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [auditModalOpen, setAuditModalOpen] = useState(false);
+  const [auditFormat, setAuditFormat] = useState('markdown');
 
   // Load demo modal state
   const [demoModalOpen, setDemoModalOpen] = useState(false);
@@ -226,8 +238,23 @@ function ProjectPageApp() {
     if (!cfg) return;
     setConfluenceIdsInput(Array.isArray(cfg.confluencePageIds) ? cfg.confluencePageIds.join(', ') : '');
     setNotionDbInput(cfg.notionDatabaseId || '');
+    setWatchedFieldsInput(Array.isArray(cfg.watchedFields) ? cfg.watchedFields.join(', ') : '');
+    setAutoScanEnabled(cfg.autoScan !== false);
     setSelectedPacks(Array.isArray(cfg.packs) ? cfg.packs : PACK_OPTIONS.map((p) => p.key));
   }, []);
+
+  const loadRequirementHistory = useCallback(async () => {
+    if (!projectKey) return;
+    setHistoryLoading(true);
+    try {
+      const res = await invoke('getRequirementHistory', { projectKey });
+      setHistoryItems(Array.isArray(res?.items) ? res.items : []);
+    } catch {
+      // Non-blocking: timeline falls back to empty state
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [projectKey]);
 
   const loadOverview = useCallback(
     async ({ silent = false } = {}) => {
@@ -239,13 +266,14 @@ function ProjectPageApp() {
         setOverview(res);
         setWarnings(Array.isArray(res?.warnings) ? res.warnings : []);
         syncConfigFields(res?.config);
+        loadRequirementHistory();
       } catch (err) {
         setError(errorMessage(err, 'Failed to load Drift Ledger overview.'));
       } finally {
         if (!silent) setLoading(false);
       }
     },
-    [projectKey, syncConfigFields],
+    [projectKey, syncConfigFields, loadRequirementHistory],
   );
 
   useEffect(() => {
@@ -637,11 +665,14 @@ function ProjectPageApp() {
     try {
       const confluencePageIds = parseConfluenceIds(confluenceIdsInput);
       const notionDatabaseId = notionDbInput.trim() || null;
+      const watchedFields = parseConfluenceIds(watchedFieldsInput);
       const res = await invoke('saveConfig', {
         projectKey,
         confluencePageIds,
         notionDatabaseId,
         packs: selectedPacks,
+        watchedFields,
+        autoScan: autoScanEnabled,
       });
       if (res?.config) {
         syncConfigFields(res.config);
@@ -1234,18 +1265,24 @@ function ProjectPageApp() {
                           ? `Demo preview findings (${previewData.scenario === 'all' ? 'all scenarios' : previewData.scenario}, phase ${previewData.phase})`
                           : 'Drift Ledger & impact radar'}
                       </Heading>
-                      {scanning ? (
-                        <Inline space="space.100" alignBlock="center">
-                          <Spinner size="small" />
-                          <Text size="small">Checking work items against requirements...</Text>
-                        </Inline>
-                      ) : null}
+                      <Inline space="space.100" alignBlock="center">
+                        {scanning ? (
+                          <Inline space="space.100" alignBlock="center">
+                            <Spinner size="small" />
+                            <Text size="small">Checking work items against requirements...</Text>
+                          </Inline>
+                        ) : null}
+                        <Button appearance="subtle" onClick={() => setAuditModalOpen(true)}>
+                          Export audit report
+                        </Button>
+                      </Inline>
                     </Inline>
 
                     <Tabs id="drift-ledger-views">
                       <TabList>
                         <Tab>{`Drift findings (${activeFindings.length})`}</Tab>
                         <Tab>{`By requirement — Impact radar (${requirementGroups.length})`}</Tab>
+                        <Tab>{`Version timeline (${historyItems.length})`}</Tab>
                       </TabList>
                       <TabPanel>
                         <Box paddingBlockStart="space.150">
@@ -1286,6 +1323,64 @@ function ProjectPageApp() {
                               </Box>
                             }
                           />
+                        </Box>
+                      </TabPanel>
+                      <TabPanel>
+                        <Box paddingBlockStart="space.150">
+                          {historyLoading ? (
+                            <Inline space="space.100" alignBlock="center">
+                              <Spinner size="small" />
+                              <Text size="small">Loading Notion version history...</Text>
+                            </Inline>
+                          ) : historyItems.length === 0 ? (
+                            <Box padding="space.300">
+                              <Stack space="space.100" alignInline="center">
+                                <Text weight="semibold">No observed Notion history yet</Text>
+                                <Text size="small">
+                                  Run a scan with a Notion database connected to start recording requirement versions (v1, v2, ...).
+                                </Text>
+                              </Stack>
+                            </Box>
+                          ) : (
+                            <Stack space="space.150">
+                              {historyItems.map((item) => (
+                                <Box key={`hist-${item.reqId}`} xcss={checklistBoxStyle}>
+                                  <Stack space="space.100">
+                                    <Inline spread="space-between" alignBlock="center" shouldWrap>
+                                      <Inline space="space.100" alignBlock="center" shouldWrap>
+                                        <Text weight="semibold">{`${item.reqId} — ${item.title}`}</Text>
+                                        <Lozenge appearance="default">{packShortLabel(item.pack)}</Lozenge>
+                                        <Lozenge appearance={item.currentVersion > 1 ? 'moved' : 'success'}>
+                                          {`v${item.currentVersion} current`}
+                                        </Lozenge>
+                                      </Inline>
+                                      {item.url ? (
+                                        <Link href={item.url} openNewTab>
+                                          Open in Notion
+                                        </Link>
+                                      ) : null}
+                                    </Inline>
+                                    {item.versions.map((ver) => (
+                                      <Inline key={`${item.reqId}-v${ver.version}`} space="space.100" alignBlock="baseline" shouldWrap>
+                                        <Lozenge appearance={ver.version === item.currentVersion ? 'inprogress' : 'default'}>
+                                          {`v${ver.version}`}
+                                        </Lozenge>
+                                        <Text size="small" color="color.text.subtle">
+                                          {formatTimestamp(ver.lastEditedTime || ver.observedAt) || 'Observed'}
+                                          {formatAuthor(ver.lastEditedBy) ? ` by ${formatAuthor(ver.lastEditedBy)}` : ''}
+                                        </Text>
+                                        <Text size="small">
+                                          {ver.changes && ver.changes.length > 0
+                                            ? ver.changes.map((c) => `${c.field}: ${c.from ?? '(none)'} → ${c.to ?? '(none)'}`).join(' · ')
+                                            : 'Baseline version recorded'}
+                                        </Text>
+                                      </Inline>
+                                    ))}
+                                  </Stack>
+                                </Box>
+                              ))}
+                            </Stack>
+                          )}
                         </Box>
                       </TabPanel>
                     </Tabs>
@@ -1365,6 +1460,29 @@ function ProjectPageApp() {
                           onChange={(e) => handleTogglePack(pack.key, Boolean(e.target.checked))}
                         />
                       ))}
+                    </Stack>
+
+                    <Stack space="space.050">
+                      <Text weight="semibold">Custom high-risk fields (optional, comma-separated)</Text>
+                      <Textfield
+                        name="watchedFields"
+                        value={watchedFieldsInput}
+                        placeholder="e.g. budgetCap, supplierCode, approvalLevel"
+                        onChange={(e) => setWatchedFieldsInput(e.target.value)}
+                      />
+                      <Text size="small" color="color.text.subtle">
+                        Any requirement field listed here always raises a HIGH drift alert when changed.
+                      </Text>
+                    </Stack>
+
+                    <Stack space="space.050">
+                      <Text weight="semibold">Automatic background monitoring</Text>
+                      <Checkbox
+                        name="autoScan"
+                        label="Run hourly scheduled scan and check drift automatically when Jira work items are updated"
+                        isChecked={autoScanEnabled}
+                        onChange={(e) => setAutoScanEnabled(Boolean(e.target.checked))}
+                      />
                     </Stack>
 
                     <Inline space="space.100" alignBlock="center">
@@ -1712,7 +1830,7 @@ function ProjectPageApp() {
                   <Lozenge appearance={findingStatusAppearance(detailFinding.status || 'open')}>
                     {findingStatusLabel(detailFinding.status || 'open')}
                   </Lozenge>
-                  <Lozenge appearance="default">{packLabel(detailFinding.pack)}</Lozenge>
+                  <Lozenge appearance="default">{packShortLabel(detailFinding.pack)}</Lozenge>
                   <Text size="small" color="color.text.subtle">
                     {`${detailFinding.requirementId || '—'}${detailFinding.workItemKey ? ` → ${detailFinding.workItemKey}` : ''} · ${detailFinding.ruleId}`}
                   </Text>
@@ -1794,6 +1912,53 @@ function ProjectPageApp() {
                   </Button>
                 </>
               ) : null}
+            </ModalFooter>
+          </Modal>
+        ) : null}
+      </ModalTransition>
+
+      {/* Audit Report Export Modal (Markdown / CSV) */}
+      <ModalTransition>
+        {auditModalOpen ? (
+          <Modal onClose={() => setAuditModalOpen(false)} width="x-large">
+            <ModalHeader>
+              <ModalTitle>{`Audit report export — ${projectKey || ''}`}</ModalTitle>
+            </ModalHeader>
+            <ModalBody>
+              <Stack space="space.150">
+                <Inline space="space.100" alignBlock="center">
+                  <Button
+                    appearance={auditFormat === 'markdown' ? 'primary' : 'default'}
+                    onClick={() => setAuditFormat('markdown')}
+                  >
+                    Markdown report
+                  </Button>
+                  <Button
+                    appearance={auditFormat === 'csv' ? 'primary' : 'default'}
+                    onClick={() => setAuditFormat('csv')}
+                  >
+                    CSV spreadsheet
+                  </Button>
+                </Inline>
+                <CodeBlock
+                  language={auditFormat === 'csv' ? 'text' : 'markdown'}
+                  text={
+                    auditFormat === 'csv'
+                      ? formatAuditCsv(activeFindings)
+                      : formatAuditMarkdown({
+                          projectKey,
+                          score: rawScore,
+                          lastScanAt: overview?.lastScanAt,
+                          findings: activeFindings,
+                        })
+                  }
+                />
+              </Stack>
+            </ModalBody>
+            <ModalFooter>
+              <Button appearance="primary" onClick={() => setAuditModalOpen(false)}>
+                Done
+              </Button>
             </ModalFooter>
           </Modal>
         ) : null}

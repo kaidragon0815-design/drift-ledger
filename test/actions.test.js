@@ -90,6 +90,7 @@ test('resolver handlers use extension context and default loadDemo to dryRun', a
       'createNotionDemoItems',
       'getIssueTrace',
       'getOverview',
+      'getRequirementHistory',
       'linkRequirement',
       'loadDemo',
       'runScan',

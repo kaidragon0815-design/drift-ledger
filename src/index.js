@@ -8,6 +8,14 @@
 require('./timing');
 const { handler } = require('./resolvers');
 const actions = require('./actions');
+const { createService } = require('./service');
+const { withTiming } = require('./timing');
+
+const scheduledScan = async () =>
+  withTiming('scheduledScan', () => createService({ asApp: true }), (svc) => svc.runScheduledScans());
+
+const onIssueUpdated = async (event) =>
+  withTiming('onIssueUpdated', () => createService({ asApp: true }), (svc) => svc.handleIssueUpdatedEvent(event));
 
 module.exports = {
   handler,
@@ -16,4 +24,6 @@ module.exports = {
   traceIssue: actions.traceIssue,
   linkRequirement: actions.linkRequirement,
   createFixTask: actions.createFixTask,
+  scheduledScan,
+  onIssueUpdated,
 };

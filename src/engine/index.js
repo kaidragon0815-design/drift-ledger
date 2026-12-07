@@ -50,9 +50,9 @@ function summarize(findings) {
  *   sourcesComplete=false (some requirement source failed to load) suppresses DANGLING_LINK.
  * @returns {{findings:object[], summary:object}}
  */
-function scan({ requirements = [], workItems = [], packs, now, sourcesComplete = true } = {}) {
+function scan({ requirements = [], workItems = [], packs, now, sourcesComplete = true, watchedFields = [] } = {}) {
   const registry = resolvePacks(packs);
-  const ctx = buildContext({ requirements, workItems, packs: registry, now, sourcesComplete });
+  const ctx = buildContext({ requirements, workItems, packs: registry, now, sourcesComplete, watchedFields });
   const rules = [...CORE_RULES];
   for (const pack of registry.values()) for (const r of pack.extraRules || []) rules.push(r);
   const byId = new Map();

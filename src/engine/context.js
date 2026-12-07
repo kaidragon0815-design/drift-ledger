@@ -10,7 +10,7 @@ const { normalizeRequirement, normalizeWorkItem, valuesEqual, SEVERITIES } = req
  * Build the evaluation context shared by all rules.
  * @param {{requirements:object[], workItems:object[], packs:Map<string,object>, now?:string, sourcesComplete?:boolean}} input
  */
-function buildContext({ requirements = [], workItems = [], packs, now, sourcesComplete = true } = {}) {
+function buildContext({ requirements = [], workItems = [], packs, now, sourcesComplete = true, watchedFields = [] } = {}) {
   const reqs = requirements.map(normalizeRequirement).filter((r) => r.id);
   const items = workItems.map(normalizeWorkItem).filter((w) => w.key);
   const reqById = new Map();
@@ -27,6 +27,7 @@ function buildContext({ requirements = [], workItems = [], packs, now, sourcesCo
   }
   const packMap = packs instanceof Map ? packs : new Map();
   const nowIso = now || new Date().toISOString();
+  const watched = [...new Set((Array.isArray(watchedFields) ? watchedFields : []).map((f) => String(f || '').trim()).filter(Boolean))];
   return {
     requirements: [...reqById.values()],
     workItems: items,
@@ -35,6 +36,7 @@ function buildContext({ requirements = [], workItems = [], packs, now, sourcesCo
     packs: packMap,
     now: nowIso,
     sourcesComplete: sourcesComplete !== false,
+    watchedFields: watched,
   };
 }
 

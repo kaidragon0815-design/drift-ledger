@@ -122,7 +122,22 @@ function normalizeConfig(input = {}) {
   if (rawDb && !notionDatabaseId) throw new Error(INVALID_NOTION_ID);
   const packs = Array.isArray(input.packs) ? [...new Set(input.packs.map(String))] : [...ALL_PACK_KEYS];
   for (const p of packs) if (!PACKS_BY_KEY.has(p)) throw new Error(`Unknown pack (expected one of ${ALL_PACK_KEYS.join(', ')})`);
-  return { confluencePageIds, notionDatabaseId, packs };
+  const out = { confluencePageIds, notionDatabaseId, packs };
+  if (input.watchedFields !== undefined) {
+    const rawWatched = Array.isArray(input.watchedFields)
+      ? input.watchedFields
+      : String(input.watchedFields || '')
+          .split(/[\s,]+/)
+          .filter(Boolean);
+    const watchedFields = [...new Set(rawWatched.map((f) => String(f).trim()).filter(Boolean))];
+    for (const f of watchedFields) if (!/^[A-Za-z][A-Za-z0-9_.-]{0,49}$/.test(f)) throw new Error('Invalid custom watched field name (letters, digits, _, ., - only)');
+    if (watchedFields.length > 20) throw new Error('At most 20 custom watched fields are supported');
+    out.watchedFields = watchedFields;
+  }
+  if (input.autoScan !== undefined) {
+    out.autoScan = Boolean(input.autoScan);
+  }
+  return out;
 }
 
 function withState(s) {
@@ -144,7 +159,7 @@ function createService(deps = {}) {
     deps.store ||
     createStore(createMemoKvs(() => deps.kvs || require('@forge/kvs').kvs, { track: (p) => timings.track('kvs', p) }));
   let jiraClient = deps.jira || null;
-  const jira = () => jiraClient || (jiraClient = createJiraClient());
+  const jira = () => jiraClient || (jiraClient = createJiraClient({ asApp: Boolean(deps.asApp) }));
   const confluence = () => deps.confluence || confluenceAdapter();
   const notion = () => deps.notion || notionAdapter();
   const clock = deps.clock || (() => new Date().toISOString());
@@ -324,17 +339,119 @@ function createService(deps = {}) {
     };
   }
 
-  async function runScan({ projectKey }, { by } = {}) {
-    const pk = await authorize(projectKey);
+  async function runScan({ projectKey }, { by, background = false } = {}) {
+    const pk = background ? assertProjectKey(projectKey) : await authorize(projectKey);
     const config = await getConfig(pk);
     const { requirements, warnings } = await loadRequirements(pk, config);
     const workItems = await timings.track('jira', jira().searchProjectIssues(pk));
     const now = clock();
-    const { findings } = timings.sync('engine', () => engine.scan({ requirements, workItems, packs: config.packs, now, sourcesComplete: warnings.length === 0 }));
+    const { findings } = timings.sync('engine', () =>
+      engine.scan({ requirements, workItems, packs: config.packs, watchedFields: config.watchedFields || [], now, sourcesComplete: warnings.length === 0 }),
+    );
     const entries = await store.readLedger(pk);
-    const newEntries = engine.applyScan(entries, findings, { by: by || 'drift-ledger', now });
+    const newEntries = engine.applyScan(entries, findings, { by: by || (background ? 'drift-ledger:auto' : 'drift-ledger'), now });
     await store.appendLedger(pk, newEntries, entries);
+    if (!background && typeof store.registerAutoScanProject === 'function') {
+      await store.registerAutoScanProject(pk).catch(() => {});
+    }
+    if (background) {
+      return { ok: true, projectKey: pk, scannedAt: now, findingCount: findings.length, warnings };
+    }
     return getOverview({ projectKey: pk }, { warnings });
+  }
+
+  /**
+   * Read observed Notion version history for every tracked requirement in this project.
+   * Returns an array sorted by most-recently-updated first, with per-version field diffs.
+   */
+  async function getRequirementHistory({ projectKey }) {
+    const pk = await authorize(projectKey);
+    const [index, cache] = await Promise.all([store.getReqHistIndex(pk), store.getReqCache(pk)]);
+    const ids = Object.keys((index && index.seen) || {}).sort();
+    const urlById = new Map();
+    const titleById = new Map();
+    const packById = new Map();
+    for (const r of (cache && cache.requirements) || []) {
+      if (!r || !r.id) continue;
+      if (r.url) urlById.set(r.id, r.url);
+      if (r.title) titleById.set(r.id, r.title);
+      if (r.pack) packById.set(r.id, r.pack);
+    }
+    const histories = await mapLimit(ids, HISTORY_CONCURRENCY, async (reqId) => {
+      const h = await store.getReqHistory(pk, reqId);
+      if (!h || !Array.isArray(h.versions) || !h.versions.length) return null;
+      const versions = h.versions.map((v, i) => {
+        const prev = i > 0 ? h.versions[i - 1] : null;
+        const changes = [];
+        if (prev) {
+          const allFields = new Set([...Object.keys(prev.fields || {}), ...Object.keys(v.fields || {})]);
+          for (const f of [...allFields].sort()) {
+            const oldVal = (prev.fields || {})[f];
+            const newVal = (v.fields || {})[f];
+            if (JSON.stringify(oldVal ?? null) !== JSON.stringify(newVal ?? null)) {
+              changes.push({ field: f, from: oldVal ?? null, to: newVal ?? null });
+            }
+          }
+          if (JSON.stringify(prev.acceptance || []) !== JSON.stringify(v.acceptance || [])) {
+            changes.push({ field: 'acceptance', from: (prev.acceptance || []).length + ' line(s)', to: (v.acceptance || []).length + ' line(s)' });
+          }
+          if (prev.status !== v.status) {
+            changes.push({ field: 'status', from: prev.status || 'active', to: v.status || 'active' });
+          }
+        }
+        return {
+          version: v.version,
+          observedAt: v.observedAt || null,
+          lastEditedTime: v.lastEditedTime || null,
+          lastEditedBy: v.lastEditedBy || null,
+          status: v.status || 'active',
+          changes,
+        };
+      });
+      const latest = versions[versions.length - 1];
+      return {
+        reqId,
+        title: titleById.get(reqId) || reqId,
+        pack: packById.get(reqId) || 'core',
+        url: urlById.get(reqId) || null,
+        currentVersion: latest.version,
+        lastObservedAt: latest.observedAt || latest.lastEditedTime || null,
+        versions: versions.reverse(),
+      };
+    });
+    const items = histories.filter(Boolean).sort((a, b) => b.currentVersion - a.currentVersion || String(b.lastObservedAt || '').localeCompare(String(a.lastObservedAt || '')));
+    return { projectKey: pk, items };
+  }
+
+  /** Background hourly scheduled scan across all registered auto-scan projects. */
+  async function runScheduledScans() {
+    const projects = typeof store.getAutoScanProjects === 'function' ? await store.getAutoScanProjects() : [];
+    const results = [];
+    for (const pk of projects) {
+      try {
+        const cfg = await getConfig(pk);
+        if (cfg.autoScan === false) continue;
+        if (!cfg.notionDatabaseId && !(cfg.confluencePageIds && cfg.confluencePageIds.length)) continue;
+        const r = await runScan({ projectKey: pk }, { by: 'drift-ledger:scheduled', background: true });
+        results.push(r);
+      } catch (e) {
+        results.push({ ok: false, projectKey: pk, error: sanitizeMessage(e) });
+      }
+    }
+    return { scanned: results.length, results };
+  }
+
+  /** Background Jira event trigger: re-scan the project when a linked issue is updated. */
+  async function handleIssueUpdatedEvent(event) {
+    const issueKey = event && event.issue && event.issue.key ? String(event.issue.key) : null;
+    const pk = issueKey ? projectKeyOf(issueKey) : null;
+    if (!pk) return { skipped: true, reason: 'no project key in event' };
+    const cfg = await getConfig(pk);
+    if (cfg.autoScan === false) return { skipped: true, reason: 'autoScan disabled' };
+    if (!cfg.notionDatabaseId && !(cfg.confluencePageIds && cfg.confluencePageIds.length)) {
+      return { skipped: true, reason: 'no requirement sources configured' };
+    }
+    return runScan({ projectKey: pk }, { by: 'drift-ledger:issue-event', background: true });
   }
 
   /** Requirements from an already-read cache + demo record (no extra KVS read). */
@@ -402,10 +519,13 @@ function createService(deps = {}) {
     return { ok: true };
   }
 
-  async function saveConfig({ projectKey, confluencePageIds, notionDatabaseId, packs }) {
-    const config = normalizeConfig({ confluencePageIds, notionDatabaseId, packs });
+  async function saveConfig({ projectKey, confluencePageIds, notionDatabaseId, packs, watchedFields, autoScan }) {
+    const config = normalizeConfig({ confluencePageIds, notionDatabaseId, packs, watchedFields, autoScan });
     const pk = await authorize(projectKey);
     await store.setConfig(pk, config);
+    if (typeof store.registerAutoScanProject === 'function') {
+      await store.registerAutoScanProject(pk).catch(() => {});
+    }
     return { ok: true, config };
   }
 
@@ -531,16 +651,23 @@ function createService(deps = {}) {
     const { pk, fid, entries, state } = await findFinding(projectKey, findingId);
     if (!state) throw new Error(`Finding ${fid} not found in project ${pk}`);
     const f = state.finding;
+    const notionUrls = [...new Set((f.evidence || []).map((e) => e && e.url).filter(Boolean))];
+    const linkFooter = notionUrls.length ? `\n\nSource brief: ${notionUrls.join(' ')}` : '';
     const issueKey = await jira().createIssue({
       projectKey: pk,
       summary: `Fix drift: ${f.title}`,
-      descriptionText: `${engine.explain(f)}\n\nDrift Ledger finding ${f.id}.`,
+      descriptionText: `${engine.explain(f)}${linkFooter}\n\nDrift Ledger finding ${f.id}.`,
       labels: ['drift-ledger-fix'],
     });
+    let linkedTo = null;
+    if (f.workItemKey && typeof jira().linkIssues === 'function') {
+      const linked = await jira().linkIssues({ inwardKey: issueKey, outwardKey: f.workItemKey, linkType: 'Relates' });
+      if (linked) linkedTo = f.workItemKey;
+    }
     if (state.status === 'open') {
       await store.appendLedger(pk, engine.acknowledge(entries, f.id, { by, note: `Fix task ${issueKey} created`, now: clock() }), entries);
     }
-    return { issueKey };
+    return { issueKey, linkedTo };
   }
 
   /**
@@ -738,6 +865,9 @@ function createService(deps = {}) {
     getConfig,
     getOverview,
     runScan,
+    getRequirementHistory,
+    runScheduledScans,
+    handleIssueUpdatedEvent,
     getIssueTrace,
     acknowledgeFinding,
     saveConfig,

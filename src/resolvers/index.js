@@ -55,6 +55,7 @@ function buildHandlers(serviceFactory = () => createService()) {
   const handlers = {
     getOverview: async ({ payload, context, svc }) => svc().getOverview({ projectKey: projectKeyFrom(payload, context) }),
     runScan: async ({ payload, context, svc }) => svc().runScan({ projectKey: projectKeyFrom(payload, context) }, who(context)),
+    getRequirementHistory: async ({ payload, context, svc }) => svc().getRequirementHistory({ projectKey: projectKeyFrom(payload, context) }),
     getIssueTrace: async ({ payload, context, svc }) => svc().getIssueTrace({ issueKey: issueKeyFrom(payload, context) }),
     acknowledgeFinding: async ({ payload, context, svc }) =>
       svc().acknowledgeFinding({ projectKey: projectKeyFrom(payload, context), findingId: payload && payload.findingId, note: payload && payload.note }, who(context)),
@@ -64,6 +65,8 @@ function buildHandlers(serviceFactory = () => createService()) {
         confluencePageIds: payload && payload.confluencePageIds,
         notionDatabaseId: payload && payload.notionDatabaseId,
         packs: payload && payload.packs,
+        watchedFields: payload && payload.watchedFields,
+        autoScan: payload && payload.autoScan,
       }),
     loadDemo: async ({ payload, context, svc }) =>
       svc().loadDemo(
