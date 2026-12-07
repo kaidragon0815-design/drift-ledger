@@ -8,6 +8,13 @@
 #     keywords: [drift, requirement, ledger]
 app:
   id: ari:cloud:ecosystem::app/0ce1e202-10a1-499b-9984-041157935f5f
+  rovo:
+    tag: driftldg
+    description: Deterministic, evidence-backed ledger of Jira work drifting from its requirement
+    keywords:
+      - drift
+      - requirement
+      - ledger
   runtime:
     name: nodejs24.x
     architecture: arm64

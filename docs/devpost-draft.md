@@ -20,13 +20,15 @@ Plenty of tools sync Notion and Jira. None of them can tell you *which work was 
 - **Notion as a first-class source** (plus Confluence out of the box). Notion has no property-history API, so Drift Ledger records its own version snapshots on every scan. The Notion token is entered once by a Jira admin, stored in Forge encrypted secret storage and never shown again.
 - **Deterministic rules, not AI guesses.** Seven core rules (changed after work started, key-field mismatch, done-but-deprecated, orphan work, uncovered requirement, acceptance changed, dangling link) and four **industry rule packs** that understand *effective versions*: campaign briefs, mold drawing revisions / ECOs, approved print proofs, and insurance policy terms.
 - **An append-only ledger.** Findings are opened, acknowledged and resolved — never silently overwritten — so the history is auditable.
-- **Drift Score and trend.** A 0–100 score with a plain formula, counts by severity and pack, and what changed since the last scan.
+- **Drift Score, visual dashboard, and impact radar.** A 0–100 score with progress bar, a stacked horizontal bar chart by industry pack and severity, a clean 5-column zero-horizontal-scroll table, a side-by-side red/green **Inspect diff** modal with business rework risk hints, and a **By requirement — Impact radar** tab showing every Jira item affected by a changed brief.
+- **Version timeline & one-click audit export.** Browse the full observed `v1 → v2 → vN` version timeline for every Notion requirement (with per-version field diffs) and export a structured **Markdown** or **CSV** audit report for compliance and stakeholder review.
+- **Continuous background monitoring & custom high-risk fields.** An hourly Forge `scheduledTrigger` plus an `avi:jira:updated:issue` event trigger keep the ledger current automatically, while teams can add custom watched fields (e.g. `budgetCap`, `supplierCode`) that always raise a HIGH alert when changed. Creating a fix task automatically links it (`Relates`) back to the drifted Jira work item with the Notion source URL.
 - **Built for a 10-minute evaluation.** Load demo (preview or real, idempotent), Reset demo (removes only demo-labelled issues), a first-run checklist, and a judge guide (JUDGES.md).
 - **Three doors, one engine.** Jira project page, issue panel and issue-context summary (UI Kit); a Rovo agent that only reports what the ledger proves and asks before writing; and a `rovo:mcp` server with read-only tools (`list-drift`, `explain-drift`, `trace-issue`).
 
 ## How we built it
 - Atlassian Forge, Node.js 24 runtime, UI Kit (`@forge/react`), `@forge/resolver`, Forge KVS.
-- A pure-JavaScript rule engine with no Forge dependencies, covered by `node:test` unit tests (87 passing as of 2026-12-06, plus ESLint and offline manifest validation).
+- A pure-JavaScript rule engine with no Forge dependencies, covered by `node:test` unit tests (**161 passing** as of 2026-12-07, plus ESLint and `forge lint` with 0 errors and 0 warnings).
 - Rovo `action` modules shared by the `rovo:agent` and the `rovo:mcp` module, so Rovo chat and external MCP clients call exactly the same code.
 - Reads run as the current user (`asUser`) with minimal scopes; writes (link requirement, create fix task, demo loader) always require explicit confirmation.
 - No Forge LLM calls: every finding is reproducible from data, which keeps cost at zero for the customer's AI budget beyond normal Rovo usage and makes findings auditable.
@@ -64,13 +66,14 @@ Plenty of tools sync Notion and Jira. None of them can tell you *which work was 
 
 **Important note on Rovo.** The Rovo agent, the five Rovo actions and the `rovo:mcp` module were validated by offline Forge manifest validation, ESLint and unit tests (input handling, confirmation gate, read-only MCP surface). They have **not** yet been exercised live: Rovo Chat is not available on our free developer site (it is only offered there via a Teamwork Collection Premium trial). Per an organizer forum reply by Janet Fang, judges' test sites have Rovo, the Teamwork Graph API and Forge LLM ([Will judges' test environments have Rovo enabled?](https://codegeist2026.devpost.com/forum_topics/45901-will-judges-test-environments-have-rovo-enabled)). Steps 7–8 can therefore be tested on the judges' sites, but have not been live-tested by us.
 
-### Live test results so far (owner, 2026-12-06)
+### Live test results so far (owner, 2026-12-07, version 2.6.0)
 
-Site `https://driftledger417.atlassian.net`, team-managed Scrum project `DL`:
-- ✅ Project page loads; Load demo **preview**; **write mode with `CONFIRM`**.
-- ✅ Demo phase 1 + 2 produced **55 findings**; issues **DL-1 … DL-12** were created.
-- ✅ **Run scan**; **8-column findings table**; **issue panel**; **link requirement confirmation**.
-- ⏳ Not yet live-tested: Rovo agent / actions / MCP (no Rovo Chat on the free site; see the organizer forum reply linked above). The issue-context module, evidence collapse, and panel skeleton were retested on development version 2.1.0 (2026-12-06, Taipei): sidebar issue context, evidence Show more/less, and skeleton-first render all passed. First issue-panel open still took ~8 s end-to-end (resolver itself 0.3–1.5 s; the rest is Forge UI Kit iframe / function cold start — see README).
+Site `https://driftledger417.atlassian.net`, team-managed Scrum project `DL`, live Notion database `Drift Ledger Demo (Codegeist 2026)`:
+- ✅ Project page loads with Drift Score progress bar, stacked horizontal bar chart, 5-column zero-overflow table, **Inspect diff** side-by-side modal, **By requirement — Impact radar**, **Version timeline**, and **Export audit report** (Markdown & CSV).
+- ✅ **Notion live demo** created 6 work items (`DL-13`–`DL-18`) linked to `REQ-N01`–`REQ-N05` at v1 (0 findings right after creation; Drift Score `24 → 26`).
+- ✅ Live edit in Notion on `REQ-N01` (`discountPct` `20 → 25`, `offerPrice` `1280 → 1200`, new acceptance line) → **Run scan** (`2.32 s`, rule engine `58 ms`) immediately detected **+9 findings** (`7 HIGH`, `2 MEDIUM`), dropping Drift Score `26 → 19`, with `Open in Notion` links and `v1 → v2` timeline recorded.
+- ✅ Demo phase 1 + 2, **issue context**, **issue panel**, **link requirement confirmation**, and **custom high-risk fields / auto-scan settings** verified live.
+- ⏳ Rovo agent / MCP live demo: next step on a Rovo-enabled test site (offline manifest validation, `forge lint` 0 warnings, and unit tests all passing).
 
 ## Built with
 atlassian-forge · jira · confluence · rovo · mcp · ui-kit · javascript · node.js · forge-kvs · notion-api (optional)
