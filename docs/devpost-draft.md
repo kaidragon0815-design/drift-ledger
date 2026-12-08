@@ -7,8 +7,9 @@
 
 **Category:** Apps for Business Teams
 **Bonus prizes targeted:** Best Rovo Agent · Best app with Atlassian MCP · [TODO: Teamwork Graph only if implemented]
-**App ID:** `ari:cloud:ecosystem::app/0ce1e202-10a1-499b-9984-041157935f5f` (registered; [TODO: confirm production deployment/distribution link])
-**Test site / install link:** [TODO]
+**App ID:** `ari:cloud:ecosystem::app/0ce1e202-10a1-499b-9984-041157935f5f` (Production v2.0.0 deployed & sharing enabled)
+**GitHub repository:** https://github.com/kaidragon0815-design/drift-ledger
+**Install link (Jira + Confluence):** https://developer.atlassian.com/console/install/0ce1e202-10a1-499b-9984-041157935f5f?signature=AYABeMmya8gm1gocoPxhOWJh7D8AAAADAAdhd3Mta21zAEthcm46YXdzOmttczp1cy13ZXN0LTI6NzA5NTg3ODM1MjQzOmtleS83MDVlZDY3MC1mNTdjLTQxYjUtOWY5Yi1lM2YyZGNjMTQ2ZTcAuAECAQB4CxqLTo9l4lqXuFjNim1xJM%2Bp%2F3TVP9xHS2BrU5DRRucBCfdnFp16u3xh44Vulf7hkgAAAH4wfAYJKoZIhvcNAQcGoG8wbQIBADBoBgkqhkiG9w0BBwEwHgYJYIZIAWUDBAEuMBEEDOGPacA2I2z%2BIu4RpgIBEIA7OsnYETqm1oGrrAUt6Z36yU%2FnCqQSXRi%2B5r0Tc8dcV%2BvA4iH0%2FkziOvLp6RhFqhnfnp0CHI2rJtBzJnwAB2F3cy1rbXMAS2Fybjphd3M6a21zOmV1LXdlc3QtMTo3MDk1ODc4MzUyNDM6a2V5LzQ2MzBjZTZiLTAwYzMtNGRlMi04NzdiLTYyN2UyMDYwZTVjYwC4AQICAHi9bVMAkme4qVQX1fQHo6ePw3H40A7cGfz7yrmSfBWMXgFourcUFl2XgCDszl4e3XD%2BAAAAfjB8BgkqhkiG9w0BBwagbzBtAgEAMGgGCSqGSIb3DQEHATAeBglghkgBZQMEAS4wEQQMGrg6vpabUHusvFcKAgEQgDul5k6wimzoN4G1N6NUTSvbB4jIsUMLpRbdGFi2erYuCzh4ryzy3MSpIfclorDOGOQyRXMAy%2BLsngV%2BAgAHYXdzLWttcwBLYXJuOmF3czprbXM6dXMtZWFzdC0xOjcwOTU4NzgzNTI0MzprZXkvNmMxMjBiYTAtNGNkNS00OTg1LWI4MmUtNDBhMDQ5NTJjYzU3ALgBAgIAeDYASx0XCjkny4iLV6vz%2BKtEGSGT6kdt0QRpkn6D%2FlVEAchWPjqRtNytmFLIvbCSFCoAAAB%2BMHwGCSqGSIb3DQEHBqBvMG0CAQAwaAYJKoZIhvcNAQcBMB4GCWCGSAFlAwQBLjARBAwp87oyHTdrb7xNfZ8CARCAO%2FTBcSmaaJgC0EGjy%2F58dGbiCYGUbcXlmUGL%2FmVSqtf8teQiG6pJ1LuRsCRiQthBsiMeXlRA23kuzRWUAgAAAAAMAAAQAAAAAAAAAAAAAAAAAJfw3qd6jEqdBLfHmrsiUL3%2F%2F%2F%2F%2FAAAAAQAAAAAAAAAAAAAAAQAAADKgA0MEX1qLew18txdRAAoTeclD2hq9TBEP0sLBv0JxZO1Him27eSEYLVqXbHam129MDAVyPd5KXC3Ibd5U3rroBBg%3D&product=jira&product=confluence
 
 ## Inspiration
 Business teams write the brief in one tool and do the work in another. The brief changes after the work has started — and nobody downstream finds out. A cosmetics team moves its 12.12 discount from 20% to 25% in the Notion campaign brief on Friday evening; the hero banner in Jira was already approved at 20%. A mold shop machines a cavity against drawing Rev C after ECO-0417 made Rev D effective. A print plant makes plates from proof v3 when the client approved v4. A broker quotes last quarter's policy terms. Each time, the source of truth and the Jira work item silently disagree, and the cost shows up as rework, scrap, reprints or a compliance problem.
@@ -55,7 +56,7 @@ Plenty of tools sync Notion and Jira. None of them can tell you *which work was 
 
 ## Testing instructions (for judges)
 
-1. **Install** Drift Ledger on your Jira site ([TODO: installation / distribution link]).
+1. **Install** Drift Ledger on your Jira site using the one-click Production install link above (or via `JUDGES.md`).
 2. **Create or open a project.** We recommend a **team-managed Scrum** software project (any key, e.g. `DL`).
 3. **Add Drift Ledger to the project navigation:** in the project's tab bar click **+** → **Apps** → **Drift Ledger** → **Add to navigation**. In team-managed projects the tab and its URL are not available until this is done. In company-managed projects the tab may already be present.
 4. **Preview without writes:** open the **Drift Ledger** tab → **Load demo** → keep *Preview only* checked → choose *All scenarios*, **Phase 1**, then run again with **Phase 2**. Findings appear with `expected -> actual` evidence. Nothing is written to Jira.
