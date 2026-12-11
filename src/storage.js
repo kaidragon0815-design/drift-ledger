@@ -325,6 +325,11 @@ function createStore(kvsArg) {
   return {
     readLedger,
     appendLedger,
+    async getLedgerHead(projectKey, { fresh = false } = {}) {
+      const key = `ledgerhead:${projectKey}`;
+      if (fresh && typeof kvs().invalidateKey === 'function') kvs().invalidateKey(key);
+      return (await kvs().get(key)) || null;
+    },
     async getConfig(projectKey) {
       return (await kvs().get(`config:${projectKey}`)) || null;
     },
@@ -464,6 +469,7 @@ function createStore(kvsArg) {
       return out;
     },
     async getPortfolioSummary({ projectKeys = null } = {}) {
+      if (Array.isArray(projectKeys) && projectKeys.length === 0) return {};
       const keys = Array.isArray(projectKeys) ? projectKeys : await this.getPortfolioProjectKeys();
       if (!keys.length) return (await kvs().get('portfolio:summary').catch(() => null)) || {};
       const legacy = await kvs().get('portfolio:summary').catch(() => null);

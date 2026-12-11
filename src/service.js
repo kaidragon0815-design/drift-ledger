@@ -61,6 +61,7 @@ const CLEAR_DATA_CONFIRM = 'DELETE <PROJECT_KEY>';
 const NOTION_DEMO_CONFIRM = 'CONFIRM';
 const AUTOSCAN_COOLDOWN_MS = 60000;
 const SCHEDULED_BUDGET_MS = 25000;
+const SCHEDULED_SAFETY_MARGIN_MS = 5000;
 const RELEVANT_CHANGELOG_FIELDS = new Set(['summary', 'status', 'assignee', 'duedate', 'labels', 'fixversions', 'attachment']);
 const INVALID_NOTION_ID = 'Invalid Notion database id (expected 32 hex characters, dashes optional)';
 const REJECTED_RESOLUTIONS = new Set(["won't do", 'wont do', 'duplicate', 'declined', 'cannot reproduce', 'invalid', "won't fix"]);
@@ -659,7 +660,7 @@ function createService(deps = {}) {
    * Delta-sync per-issue drift summary to Jira Issue Property `drift-ledger.status` (no 100-item hard cap).
    * Writes only when an issue's gate signature changed vs `gatecache:<pk>` and surfaces failed keys as warnings.
    */
-  async function syncIssueDriftStatuses(pk, targetKeys, ledgerEntries, config, { background = false, workItemsByKey } = {}) {
+  async function syncIssueDriftStatuses(pk, targetKeys, ledgerEntries, config, { background = false, workItemsByKey, stateOverride = null } = {}) {
     const client = jira();
     const hasSetProp = typeof client.setDriftStatus === 'function';
     const hasSyncLabels = !background && Boolean(config && config.syncLabels) && typeof client.syncDriftLabels === 'function';
@@ -667,7 +668,7 @@ function createService(deps = {}) {
     const keys = [...new Set((targetKeys || []).filter((k) => k && projectKeyOf(k) === pk))];
     if (!keys.length) return { syncedCount: 0, failedKeys: [] };
     const now = clock();
-    const replayed = engine.replay(ledgerEntries, { now });
+    const replayed = stateOverride || engine.replay(ledgerEntries, { now });
     const byItem = new Map();
     for (const st of replayed.values()) {
       if (!st || st.status === 'resolved' || !st.finding || !st.finding.workItemKey) continue;
@@ -796,20 +797,117 @@ function createService(deps = {}) {
     return cp;
   }
 
+  function hydrateSnapshotState(activeStates, now) {
+    const map = new Map();
+    const nowMsVal = Date.parse(now);
+    for (const raw of activeStates || []) {
+      if (!raw || !raw.findingId) continue;
+      const s = { ...raw };
+      if (
+        s.status === 'acknowledged' &&
+        s.expiresAt &&
+        !Number.isNaN(Date.parse(s.expiresAt)) &&
+        !Number.isNaN(nowMsVal) &&
+        nowMsVal >= Date.parse(s.expiresAt)
+      ) {
+        s.status = 'open';
+        s.expiredAcknowledgement = true;
+      }
+      map.set(s.findingId, s);
+    }
+    return map;
+  }
+
+  async function persistLedgerSnapshot(pk, entries, { hmacKey = null, lastScanAt = null, now = clock(), warnings = null } = {}) {
+    if (typeof store.setLedgerSnapshot !== 'function') return;
+    try {
+      if (!entries || !entries.length) {
+        await store.setLedgerSnapshot(pk, null);
+        return;
+      }
+      const replayed = engine.replay(entries, { now });
+      const activeStates = [...replayed.values()].filter((s) => s && s.status !== 'resolved' && s.finding);
+      const snapLast = entries[entries.length - 1];
+      await store.setLedgerSnapshot(pk, {
+        schemaVersion: 1,
+        lastSeq: engine.lastSeq ? engine.lastSeq(entries) : entries.reduce((m, e) => Math.max(m, e.seq || 0), 0),
+        totalEntries: entries.length,
+        headHash: (snapLast && snapLast.hash) || null,
+        hmacActive: Boolean(hmacKey),
+        lastScanAt: lastScanAt || engine.lastScanAt(entries),
+        trend: trend(entries),
+        ledgerIntegrity: engine.verifyLedgerIntegrity(entries, { hmacKey }),
+        activeStates,
+      });
+    } catch (e) {
+      if (Array.isArray(warnings)) {
+        warnings.push(`Ledger snapshot persistence warning: ${sanitizeMessage(e)}`);
+      }
+    }
+  }
+
+  async function readLedgerViewFast(pk, { hmacKey = undefined, hmacKeyP = null, now = clock(), signal = null, fresh = false } = {}) {
+    const resolveHmac = () => {
+      if (hmacKey !== undefined) return Promise.resolve(hmacKey);
+      if (hmacKeyP) return hmacKeyP;
+      return readSiteHmacKey(store);
+    };
+    const canFast = typeof store.getLedgerHead === 'function' && typeof store.getLedgerSnapshot === 'function';
+    let resolvedHmacKey;
+    if (canFast) {
+      const [hk, head, snap] = await Promise.all([resolveHmac(), store.getLedgerHead(pk, { fresh }), store.getLedgerSnapshot(pk)]);
+      resolvedHmacKey = hk;
+      const headMatch =
+        head &&
+        Number.isInteger(head.lastSeq) &&
+        head.lastSeq > 0 &&
+        snap &&
+        snap.schemaVersion === 1 &&
+        snap.lastSeq === head.lastSeq &&
+        snap.headHash === head.lastHash &&
+        snap.hmacActive === Boolean(resolvedHmacKey) &&
+        Array.isArray(snap.activeStates) &&
+        snap.ledgerIntegrity;
+      if (headMatch) {
+        return {
+          fromSnapshot: true,
+          hmacKey: resolvedHmacKey,
+          state: hydrateSnapshotState(snap.activeStates, now),
+          lastScanAt: snap.lastScanAt || null,
+          trend: snap.trend || null,
+          ledgerIntegrity: snap.ledgerIntegrity,
+          entries: null,
+        };
+      }
+    } else {
+      resolvedHmacKey = await resolveHmac();
+    }
+    const entries = await store.readLedger(pk, { signal, fresh });
+    return {
+      fromSnapshot: false,
+      hmacKey: resolvedHmacKey,
+      state: engine.replay(entries, { now }),
+      lastScanAt: engine.lastScanAt(entries),
+      trend: trend(entries),
+      ledgerIntegrity: engine.verifyLedgerIntegrity(entries, { hmacKey: resolvedHmacKey }),
+      entries,
+    };
+  }
+
   async function getOverview({ projectKey }, extra = {}) {
     const pk = await authorize(projectKey);
     const hmacKey = await readSiteHmacKey(store);
     const now = clock();
-    const [config, entries, demo, notionStatus, scanStatus, cache, permissions] = await Promise.all([
+    const [config, ledgerView, demo, notionStatus, scanStatus, cache, permissions] = await Promise.all([
       getConfig(pk),
-      store.readLedger(pk),
+      readLedgerViewFast(pk, { hmacKey, now }),
       store.getDemo(pk),
       notionAuth.status(),
       typeof store.getScanStatus === 'function' ? store.getScanStatus(pk) : Promise.resolve(null),
       store.getReqCache(pk),
       extra.skipPermissions ? Promise.resolve(null) : currentPermissions(pk),
     ]);
-    const state = engine.replay(entries, { now });
+    const state = ledgerView.state;
     const reqTitles = {};
     for (const r of [...((cache && cache.requirements) || []), ...((demo && demo.requirements) || [])]) {
       if (r && r.id && r.title) reqTitles[r.id] = r.title;
@@ -820,12 +918,12 @@ function createService(deps = {}) {
       .map((s) => withState(s))
       .sort(compareFindings);
     const findings = enrichFindings(rawFindings, workMeta, reqTitles);
-    const lastScanAt = (scanStatus && scanStatus.lastScanAt) || engine.lastScanAt(entries);
+    const lastScanAt = (scanStatus && scanStatus.lastScanAt) || ledgerView.lastScanAt;
     const demoLoaded = Boolean(demo && demo.items && Object.keys(demo.items).length);
     const persistedWarnings = scanStatus && Array.isArray(scanStatus.warnings) ? scanStatus.warnings : [];
     const warnings = extra.warnings !== undefined ? extra.warnings : persistedWarnings;
     const configStale = Boolean(config.configChangedAt && (!lastScanAt || config.configChangedAt > lastScanAt));
-    const ledgerIntegrity = engine.verifyLedgerIntegrity(entries, { hmacKey });
+    const ledgerIntegrity = ledgerView.ledgerIntegrity;
     return {
       config,
       summary: engine.summarize(findings),
@@ -833,7 +931,7 @@ function createService(deps = {}) {
       lastScanAt,
       demoLoaded,
       score: scoreFindings(findings),
-      trend: trend(entries),
+      trend: ledgerView.trend,
       ledgerIntegrity,
       onboarding: {
         demoLoaded,
@@ -867,14 +965,16 @@ function createService(deps = {}) {
     const jiraTruncated = Boolean(workItems && workItems.hasMore);
     const securitySkipped = background ? Number(workItems && workItems.securitySkippedCount) || 0 : 0;
     if (jiraTruncated) {
-      warnings.push('Jira project has more than 500 issues; scan truncated at 500 items so uncovered/dangling checks stay guarded.');
+      warnings.push(
+        `Jira project has more than ${workItems.length} issues; scan truncated at ${workItems.length} items so uncovered/dangling checks stay guarded.`,
+      );
     }
     if (securitySkipped > 0) {
       warnings.push(`Background scan skipped ${securitySkipped} security-restricted Jira issue(s); existing findings stay open until a manual scan.`);
     }
     const reqSourcesComplete = warnings.every(
       (w) =>
-        w.startsWith('Jira project has more than 500') ||
+        w.startsWith('Jira project has more than ') ||
         w.startsWith('Background scan skipped ') ||
         w.startsWith('Audit checkpoint comment '),
     );
@@ -934,18 +1034,7 @@ function createService(deps = {}) {
     if (newEntries.some((e) => e.type !== engine.ENTRY_TYPES.SCAN)) {
       await maybeWriteCheckpoint(pk, config, latestLedger, background ? 'background-scan' : 'manual-scan', actorBy, warnings);
     }
-    if (typeof store.setLedgerSnapshot === 'function') {
-      const snapLast = latestLedger.length ? latestLedger[latestLedger.length - 1] : null;
-      await store
-        .setLedgerSnapshot(pk, {
-          lastSeq: (snapLast && snapLast.seq) || 0,
-          headHash: (snapLast && snapLast.hash) || null,
-          lastScanAt: now,
-          trend: trend(latestLedger),
-          ledgerIntegrity: engine.verifyLedgerIntegrity(latestLedger, { hmacKey }),
-        })
-        .catch(() => {});
-    }
+    await persistLedgerSnapshot(pk, latestLedger, { hmacKey, lastScanAt: now, now, warnings });
     await buildAndSavePortfolioProject(pk, latestLedger, warnings, now);
     if (typeof store.setScanStatus === 'function') {
       await store
@@ -958,7 +1047,9 @@ function createService(deps = {}) {
           findingCount: findings.length,
           workMeta,
         })
-        .catch(() => {});
+        .catch((e) => {
+          warnings.push(`Scan status persistence warning: ${sanitizeMessage(e)}`);
+        });
     }
     if (typeof store.setAutoScanCooldown === 'function') {
       await store.setAutoScanCooldown(pk, { until: nowMs() + AUTOSCAN_COOLDOWN_MS, at: nowMs() }).catch(() => {});
@@ -1074,7 +1165,7 @@ function createService(deps = {}) {
     let lastProcessed = null;
     const SCHEDULED_CONCURRENCY = 3;
     for (let i = 0; i < ordered.length; i += SCHEDULED_CONCURRENCY) {
-      if (nowMs() - startedAt > SCHEDULED_BUDGET_MS) {
+      if (nowMs() - startedAt > Math.max(1000, SCHEDULED_BUDGET_MS - SCHEDULED_SAFETY_MARGIN_MS)) {
         timedOut = true;
         break;
       }
@@ -1148,8 +1239,31 @@ function createService(deps = {}) {
       scanFn,
     });
     const hmacKey = await ensureSiteHmacKey(store);
-    const entries = await store.readLedger(pk, { fresh: true });
+    const fastView = await readLedgerViewFast(pk, { hmacKey, now, fresh: true });
     const nextMap = new Map(t.findings.filter((f) => f.ruleId !== 'UNCOVERED_REQUIREMENT').map((f) => [f.id, f]));
+    const hasIncrementalDelta = (replayed) => {
+      const existingForIssue = [...replayed.values()].filter(
+        (s) => s && s.status !== 'resolved' && s.finding && s.finding.workItemKey === issueKey,
+      );
+      for (const [id] of nextMap) {
+        const prev = replayed.get(id);
+        const ackExpired = prev && prev.status === 'acknowledged' && prev.expiresAt && Date.parse(now) >= Date.parse(prev.expiresAt);
+        if (!prev || prev.status === 'resolved' || ackExpired) return true;
+      }
+      for (const prev of existingForIssue) {
+        if (!nextMap.has(prev.findingId)) return true;
+      }
+      return false;
+    };
+    if (!hasIncrementalDelta(fastView.state)) {
+      await syncIssueDriftStatuses(pk, [issueKey], [], config, {
+        background,
+        workItemsByKey: new Map([[issueKey, item]]),
+        stateOverride: fastView.state,
+      });
+      return { ok: true, mode: 'o1_incremental', issueKey, findingCount: nextMap.size, updatedEntries: 0 };
+    }
+    const entries = fastView.entries || (await store.readLedger(pk, { fresh: true }));
     const buildIncremental = (baseEntries) => {
       const replayed = engine.replay(baseEntries, { now });
       const existingForIssue = [...replayed.values()].filter(
@@ -1173,6 +1287,9 @@ function createService(deps = {}) {
     };
     const sealed = buildIncremental(entries);
     const latestLedger = sealed.length ? await store.appendLedger(pk, sealed, entries, { hmacKey, rebase: buildIncremental }) : entries;
+    if (sealed.length) {
+      await persistLedgerSnapshot(pk, latestLedger, { hmacKey, now });
+    }
     await syncIssueDriftStatuses(pk, [issueKey], latestLedger, config, { background, workItemsByKey: new Map([[issueKey, item]]) });
     if (sealed.length) {
       await maybeWriteCheckpoint(pk, config, latestLedger, 'incremental-update', by, null);
@@ -1201,8 +1318,8 @@ function createService(deps = {}) {
         const fixItem = await jira().getWorkItem(issueKey).catch(() => null);
         const resName = String((fixItem && fixItem.resolution) || '').toLowerCase().trim();
         if (fixItem && fixItem.statusCategory === 'done' && !REJECTED_RESOLUTIONS.has(resName)) {
-          const entries = await store.readLedger(pk, { fresh: true });
-          const state = engine.replay(entries, { now: clock() });
+          const fastView = await readLedgerViewFast(pk, { now: clock(), fresh: true });
+          const state = fastView.state;
           const matched = [...state.values()].find((s) => s && s.status !== 'resolved' && s.fixIssueKey === issueKey && s.finding && s.finding.workItemKey && s.finding.requirementId);
           if (matched) {
             const origKey = matched.finding.workItemKey;
@@ -1303,7 +1420,12 @@ function createService(deps = {}) {
     const itemP = timings.track('workItem', Promise.resolve().then(() => jira().getWorkItem(key)));
     const permsP = currentPermissions(pk);
     const cancel = new AbortController();
-    const kvsP = Promise.all([getConfig(pk), store.readLedger(pk, { signal: cancel.signal }), store.getReqCache(pk), store.getDemo(pk)]);
+    const kvsP = Promise.all([
+      getConfig(pk),
+      readLedgerViewFast(pk, { hmacKeyP, now: clock(), signal: cancel.signal }),
+      store.getReqCache(pk),
+      store.getDemo(pk),
+    ]);
     // Speculative reads must never surface as unhandled rejections when authorization fails first.
     itemP.catch(() => {});
     permsP.catch(() => {});
@@ -1315,7 +1437,7 @@ function createService(deps = {}) {
       cancel.abort(); // stop starting further ledger chunk reads; the error drops all speculative results
       throw e;
     }
-    const [item, [config, entries, cache, demo], permissions, hmacKey] = await Promise.all([itemP, kvsP, permsP, hmacKeyP]);
+    const [item, [config, ledgerView, cache, demo], permissions] = await Promise.all([itemP, kvsP, permsP]);
     const { requirements, warnings } = cache ? requirementsFrom(cache, demo) : await loadRequirements(pk, config, { persist: false });
     const now = clock();
     const result = timings.sync('engine', () => {
@@ -1335,7 +1457,7 @@ function createService(deps = {}) {
         now,
         scanFn,
       });
-      const state = engine.replay(entries, { now });
+      const state = ledgerView.state;
       const reqTitles = {};
       const availableMap = new Map();
       for (const r of requirements || []) {
@@ -1380,7 +1502,7 @@ function createService(deps = {}) {
         suggestedCandidates = matched.suggestedCandidates;
       }
       const shipGate = computeShipGate(findings);
-      const ledgerIntegrity = engine.verifyLedgerIntegrity(entries, { hmacKey });
+      const ledgerIntegrity = ledgerView.ledgerIntegrity;
       return {
         item: t.item,
         requirement,
@@ -1400,17 +1522,25 @@ function createService(deps = {}) {
 
   async function ensureFindingInLedger(pk, fid, workItemKey, { by, hmacKey } = {}) {
     const now = clock();
-    const entries = await store.readLedger(pk, { fresh: true });
-    let state = engine.replay(entries, { now }).get(fid);
-    if (state && state.finding) return { entries, state };
-    if (!workItemKey) return { entries, state: null };
+    const fastView = await readLedgerViewFast(pk, { hmacKey, now, fresh: true });
+    let state = fastView.state.get(fid);
+    if (state && state.finding) return { entries: fastView.entries, state };
+    if (!workItemKey) return { entries: fastView.entries || [], state: null };
     const key = assertIssueKey(workItemKey);
-    if (projectKeyOf(key) !== pk) return { entries, state: null };
+    if (projectKeyOf(key) !== pk) return { entries: fastView.entries || [], state: null };
     const traceRes = await getIssueTrace({ issueKey: key });
     const matched = (traceRes.findings || []).find((f) => f.id === fid);
-    if (!matched) return { entries, state: null };
-    const openBatch = engine.openSingleFinding(entries, matched, { by: by || 'drift-ledger', note: 'opened from issue trace', now, hmacKey });
-    const updated = await store.appendLedger(pk, openBatch, entries, { hmacKey });
+    if (!matched) return { entries: fastView.entries || [], state: null };
+    const entries = fastView.entries || (await store.readLedger(pk, { fresh: true }));
+    const buildOpen = (curEntries) => {
+      const st = engine.replay(curEntries, { now }).get(fid);
+      return st && st.finding
+        ? []
+        : engine.openSingleFinding(curEntries, matched, { by: by || 'drift-ledger', note: 'opened from issue trace', now, hmacKey });
+    };
+    const openBatch = buildOpen(entries);
+    const updated = openBatch.length ? await store.appendLedger(pk, openBatch, entries, { hmacKey, rebase: buildOpen }) : entries;
+    if (openBatch.length) await persistLedgerSnapshot(pk, updated, { hmacKey, now });
     state = engine.replay(updated, { now }).get(fid);
     return { entries: updated, state: state && state.finding ? state : null };
   }
@@ -1422,12 +1552,20 @@ function createService(deps = {}) {
       throw new Error('Invalid expiry date (expected YYYY-MM-DD or ISO date)');
     }
     const hmacKey = await ensureSiteHmacKey(store);
-    const { entries, state } = await ensureFindingInLedger(pk, fid, workItemKey, { by, hmacKey });
+    const { entries: initEntries, state } = await ensureFindingInLedger(pk, fid, workItemKey, { by, hmacKey });
     if (!state) return { ok: false, error: 'Finding not found or already resolved' };
+    const entries = initEntries || (await store.readLedger(pk, { fresh: true }));
     const cleanNote = note === undefined ? undefined : note === null ? null : String(note).slice(0, 500);
-    const add = engine.acknowledge(entries, fid, { by, note: cleanNote, now: clock(), expiresAt, reasonCode, hmacKey });
+    const ackNow = clock();
+    const buildAck = (curEntries) => {
+      const st = engine.replay(curEntries, { now: ackNow }).get(fid);
+      if (!st || st.status === 'resolved') return [];
+      return engine.acknowledge(curEntries, fid, { by, note: cleanNote, now: ackNow, expiresAt, reasonCode, hmacKey });
+    };
+    const add = buildAck(entries);
     if (!add.length) return { ok: false, error: 'Finding not found or already resolved' };
-    const updated = await store.appendLedger(pk, add, entries, { hmacKey });
+    const updated = await store.appendLedger(pk, add, entries, { hmacKey, rebase: buildAck });
+    await persistLedgerSnapshot(pk, updated, { hmacKey, now: ackNow });
     const targetItemKey = state.finding && state.finding.workItemKey;
     const config = await getConfig(pk);
     if (targetItemKey) {
@@ -1448,25 +1586,34 @@ function createService(deps = {}) {
     let entries = await store.readLedger(pk, { fresh: true });
     const now = clock();
     const cleanNote = note === undefined ? undefined : note === null ? null : String(note).slice(0, 500);
-    const touchedItems = new Set();
-    const batch = [];
-    for (const fid of ids) {
-      const virtual = [...entries, ...batch];
-      const st = engine.replay(virtual, { now }).get(fid);
-      if (!st || st.status === 'resolved') continue;
-      const add = engine.acknowledge(virtual, fid, { by, note: cleanNote, now, expiresAt, reasonCode, hmacKey });
-      if (add.length) {
-        batch.push(...add);
-        if (st.finding && st.finding.workItemKey) touchedItems.add(st.finding.workItemKey);
+    let touchedItems = new Set();
+    const buildBulkAck = (curEntries) => {
+      const localTouched = new Set();
+      const batch = [];
+      for (const fid of ids) {
+        const virtual = [...curEntries, ...batch];
+        const st = engine.replay(virtual, { now }).get(fid);
+        if (!st || st.status === 'resolved') continue;
+        const add = engine.acknowledge(virtual, fid, { by, note: cleanNote, now, expiresAt, reasonCode, hmacKey });
+        if (add.length) {
+          batch.push(...add);
+          if (st.finding && st.finding.workItemKey) localTouched.add(st.finding.workItemKey);
+        }
       }
-    }
-    if (batch.length) {
-      entries = await store.appendLedger(pk, batch, entries, { hmacKey });
+      touchedItems = localTouched;
+      return batch;
+    };
+    const initialBatch = buildBulkAck(entries);
+    let appliedCount = 0;
+    if (initialBatch.length) {
+      entries = await store.appendLedger(pk, initialBatch, entries, { hmacKey, rebase: buildBulkAck });
+      appliedCount = touchedItems.size > 0 ? initialBatch.length : 0;
+      await persistLedgerSnapshot(pk, entries, { hmacKey, now });
       const config = await getConfig(pk);
       await syncIssueDriftStatuses(pk, [...touchedItems], entries, config, { background: false });
       await maybeWriteCheckpoint(pk, config, entries, 'bulk-acknowledge', by, null);
     }
-    return { ok: true, count: batch.length };
+    return { ok: true, count: appliedCount };
   }
 
   async function saveConfig({ projectKey, confluencePageIds, notionDatabaseId, notionDatabaseIds, packs, watchedFields, reqIdPrefixes, syncLabels, ignoreOrphans, autoScan, auditCheckpointIssueKey, autoRebaselineOnFixDone }, { by } = {}) {
@@ -1628,24 +1775,11 @@ function createService(deps = {}) {
       linkedBy: by || null,
     });
     const hmacKey = await ensureSiteHmacKey(store);
-    let entries = await store.readLedger(pk, { fresh: true });
-    const rebaselineEntry = engine.recordRebaseline(entries, {
-      workItemKey: key,
-      requirementId: req.id,
-      fromVersion: prevLink && prevLink.observedVersion ? prevLink.observedVersion : null,
-      toVersion: req.version,
-      by: by || 'drift-ledger',
-      note: note || (prevLink && prevLink.requirementId === req.id ? `Re-baselined ${req.id} to v${req.version}` : `Linked ${key} to ${req.id} v${req.version}`),
-      now,
-      hmacKey,
-    });
-    entries = await store.appendLedger(pk, rebaselineEntry, entries, { hmacKey });
-
-    // Run real single-issue rule evaluation so deprecated/missing-attachment issues never falsely write ready.
+    // Run real single-issue rule evaluation first so REBASELINED + OPENED/RESOLVED commit atomically in one appendLedger call.
     const fetchedItem = typeof jira().getWorkItem === 'function' ? await jira().getWorkItem(key).catch(() => null) : null;
-    let shipGate = null;
-    if (fetchedItem && fetchedItem.key) {
-      const evalItem = { ...fetchedItem, requirementId: req.id, snapshot };
+    const evalItem = fetchedItem && fetchedItem.key ? { ...fetchedItem, requirementId: req.id, snapshot } : null;
+    let activeForItem = null;
+    if (evalItem) {
       const reqPool = Array.isArray(allReqs) && allReqs.length ? allReqs : [req];
       const traceRes = engine.trace(key, {
         workItems: [evalItem],
@@ -1656,9 +1790,24 @@ function createService(deps = {}) {
         now,
         scanFn: (input) => engine.scan({ ...input, watchedFields: config.watchedFields || [], ignoreOrphans: Boolean(config.ignoreOrphans) }),
       });
-      const state = engine.replay(entries, { now });
-      const activeForItem = new Map(traceRes.findings.filter((f) => f.ruleId !== 'UNCOVERED_REQUIREMENT').map((f) => [f.id, f]));
-      let seq = engine.lastSeq ? engine.lastSeq(entries) : entries.reduce((m, e) => Math.max(m, e.seq || 0), 0);
+      activeForItem = new Map(traceRes.findings.filter((f) => f.ruleId !== 'UNCOVERED_REQUIREMENT').map((f) => [f.id, f]));
+    }
+    const baseEntries = await store.readLedger(pk, { fresh: true });
+    const buildLinkLedger = (curEntries) => {
+      const reb = engine.recordRebaseline(curEntries, {
+        workItemKey: key,
+        requirementId: req.id,
+        fromVersion: prevLink && prevLink.observedVersion ? prevLink.observedVersion : null,
+        toVersion: req.version,
+        by: by || 'drift-ledger',
+        note: note || (prevLink && prevLink.requirementId === req.id ? `Re-baselined ${req.id} to v${req.version}` : `Linked ${key} to ${req.id} v${req.version}`),
+        now,
+        hmacKey,
+      });
+      if (!activeForItem) return reb;
+      const withReb = [...curEntries, ...reb];
+      const state = engine.replay(withReb, { now });
+      let seq = engine.lastSeq ? engine.lastSeq(withReb) : withReb.reduce((m, e) => Math.max(m, e.seq || 0), 0);
       const rawDelta = [];
       for (const [id, f] of activeForItem) {
         const s = state.get(id);
@@ -1671,10 +1820,13 @@ function createService(deps = {}) {
           rawDelta.push({ seq: ++seq, at: now, type: engine.ENTRY_TYPES.RESOLVED, findingId: s.findingId, workItemKey: key, by: by || 'drift-ledger', note: 'resolved on link/re-baseline' });
         }
       }
-      if (rawDelta.length) {
-        const sealedDelta = engine.attachHashChain(rawDelta, entries, { hmacKey });
-        entries = await store.appendLedger(pk, sealedDelta, entries, { hmacKey });
-      }
+      if (!rawDelta.length) return reb;
+      return [...reb, ...engine.attachHashChain(rawDelta, withReb, { hmacKey })];
+    };
+    const entries = await store.appendLedger(pk, buildLinkLedger(baseEntries), baseEntries, { hmacKey, rebase: buildLinkLedger });
+    await persistLedgerSnapshot(pk, entries, { hmacKey, now });
+    let shipGate = null;
+    if (evalItem) {
       const nextState = engine.replay(entries, { now });
       const currentFindings = [...nextState.values()]
         .filter((s) => s && s.status !== 'resolved' && s.finding && s.finding.workItemKey === key)
@@ -1720,16 +1872,21 @@ function createService(deps = {}) {
     const hmacKey = await ensureSiteHmacKey(store);
     const now = clock();
     let entries = await store.readLedger(pk, { fresh: true });
-    const state = engine.replay(entries, { now });
-    let seq = engine.lastSeq ? engine.lastSeq(entries) : entries.reduce((m, e) => Math.max(m, e.seq || 0), 0);
-    const resolves = [];
-    for (const s of state.values()) {
-      if (s && s.status !== 'resolved' && s.finding && s.finding.workItemKey === key && s.finding.ruleId !== 'ORPHAN_WORK_ITEM') {
-        resolves.push({ seq: ++seq, at: now, type: engine.ENTRY_TYPES.RESOLVED, findingId: s.findingId, workItemKey: key, by: by || 'drift-ledger', note: 'requirement link undone' });
+    const buildUnlinkResolves = (curEntries) => {
+      const state = engine.replay(curEntries, { now });
+      let seq = engine.lastSeq ? engine.lastSeq(curEntries) : curEntries.reduce((m, e) => Math.max(m, e.seq || 0), 0);
+      const resolves = [];
+      for (const s of state.values()) {
+        if (s && s.status !== 'resolved' && s.finding && s.finding.workItemKey === key && s.finding.ruleId !== 'ORPHAN_WORK_ITEM') {
+          resolves.push({ seq: ++seq, at: now, type: engine.ENTRY_TYPES.RESOLVED, findingId: s.findingId, workItemKey: key, by: by || 'drift-ledger', note: 'requirement link undone' });
+        }
       }
-    }
+      return resolves.length ? engine.attachHashChain(resolves, curEntries, { hmacKey }) : [];
+    };
+    const resolves = buildUnlinkResolves(entries);
     if (resolves.length) {
-      entries = await store.appendLedger(pk, engine.attachHashChain(resolves, entries, { hmacKey }), entries, { hmacKey });
+      entries = await store.appendLedger(pk, resolves, entries, { hmacKey, rebase: buildUnlinkResolves });
+      await persistLedgerSnapshot(pk, entries, { hmacKey, now });
     }
     const config = await getConfig(pk);
     await syncIssueDriftStatuses(pk, [key], entries, config, { background: false });
@@ -1758,17 +1915,22 @@ function createService(deps = {}) {
     const hmacKey = await ensureSiteHmacKey(store);
     const now = clock();
     let entries = await store.readLedger(pk, { fresh: true });
-    const state = engine.replay(entries, { now });
-    let seq = engine.lastSeq ? engine.lastSeq(entries) : entries.reduce((m, e) => Math.max(m, e.seq || 0), 0);
     const updatedSet = new Set(updated.length ? updated : keys);
-    const resolves = [];
-    for (const s of state.values()) {
-      if (s && s.status !== 'resolved' && s.finding && s.finding.workItemKey && updatedSet.has(s.finding.workItemKey) && s.finding.ruleId === 'ORPHAN_WORK_ITEM') {
-        resolves.push({ seq: ++seq, at: now, type: engine.ENTRY_TYPES.RESOLVED, findingId: s.findingId, workItemKey: s.finding.workItemKey, by: by || 'drift-ledger', note: 'marked no-req' });
+    const buildNoReqResolves = (curEntries) => {
+      const state = engine.replay(curEntries, { now });
+      let seq = engine.lastSeq ? engine.lastSeq(curEntries) : curEntries.reduce((m, e) => Math.max(m, e.seq || 0), 0);
+      const resolves = [];
+      for (const s of state.values()) {
+        if (s && s.status !== 'resolved' && s.finding && s.finding.workItemKey && updatedSet.has(s.finding.workItemKey) && s.finding.ruleId === 'ORPHAN_WORK_ITEM') {
+          resolves.push({ seq: ++seq, at: now, type: engine.ENTRY_TYPES.RESOLVED, findingId: s.findingId, workItemKey: s.finding.workItemKey, by: by || 'drift-ledger', note: 'marked no-req' });
+        }
       }
-    }
+      return resolves.length ? engine.attachHashChain(resolves, curEntries, { hmacKey }) : [];
+    };
+    const resolves = buildNoReqResolves(entries);
     if (resolves.length) {
-      entries = await store.appendLedger(pk, engine.attachHashChain(resolves, entries, { hmacKey }), entries, { hmacKey });
+      entries = await store.appendLedger(pk, resolves, entries, { hmacKey, rebase: buildNoReqResolves });
+      await persistLedgerSnapshot(pk, entries, { hmacKey, now });
       const config = await getConfig(pk);
       await syncIssueDriftStatuses(pk, [...updatedSet], entries, config, { background: false });
       await maybeWriteCheckpoint(pk, config, entries, 'bulk-no-req', by, null);
@@ -1783,20 +1945,26 @@ function createService(deps = {}) {
     const now = clock();
     const hmacKey = await ensureSiteHmacKey(store);
     const prepared = [];
+    const failedKeys = [];
     await mapLimit(pairRequests, 5, async ({ workItemKey, req, note }) => {
-      const prevLink = typeof jira().getLink === 'function' ? await jira().getLink(workItemKey).catch(() => null) : null;
-      const snapshot = buildSnapshot(req, now);
-      await jira().setLink(workItemKey, {
-        requirementId: req.id,
-        snapshot,
-        requirementSource: req.source || null,
-        observedVersion: req.version,
-        linkedAt: now,
-        linkedBy: by || null,
-      });
-      const fetchedItem = typeof jira().getWorkItem === 'function' ? await jira().getWorkItem(workItemKey).catch(() => null) : null;
-      prepared.push({ workItemKey, req, note, prevLink, snapshot, fetchedItem });
+      try {
+        const prevLink = typeof jira().getLink === 'function' ? await jira().getLink(workItemKey).catch(() => null) : null;
+        const snapshot = buildSnapshot(req, now);
+        await jira().setLink(workItemKey, {
+          requirementId: req.id,
+          snapshot,
+          requirementSource: req.source || null,
+          observedVersion: req.version,
+          linkedAt: now,
+          linkedBy: by || null,
+        });
+        const fetchedItem = typeof jira().getWorkItem === 'function' ? await jira().getWorkItem(workItemKey).catch(() => null) : null;
+        prepared.push({ workItemKey, req, note, prevLink, snapshot, fetchedItem });
+      } catch (e) {
+        failedKeys.push({ key: workItemKey, error: sanitizeMessage(e) });
+      }
     });
+    if (!prepared.length) return { updatedKeys: [], entries: await store.readLedger(pk, { fresh: true }), failedKeys };
     const reqPool = Array.isArray(allReqs) && allReqs.length ? allReqs : prepared.map((p) => p.req);
     const baseEntries = await store.readLedger(pk, { fresh: true });
     const buildBatchLedger = (curEntries) => {
@@ -1849,12 +2017,13 @@ function createService(deps = {}) {
     };
     const sealed = buildBatchLedger(baseEntries);
     const updatedLedger = sealed.length ? await store.appendLedger(pk, sealed, baseEntries, { hmacKey, rebase: buildBatchLedger }) : baseEntries;
+    if (sealed.length) await persistLedgerSnapshot(pk, updatedLedger, { hmacKey, now });
     const workItemsByKey = new Map(prepared.filter((p) => p.fetchedItem && p.fetchedItem.key).map((p) => [p.workItemKey, { ...p.fetchedItem, requirementId: p.req.id, snapshot: p.snapshot }]));
     const updatedKeys = prepared.map((p) => p.workItemKey);
     await syncIssueDriftStatuses(pk, updatedKeys, updatedLedger, config, { background: false, workItemsByKey });
     await maybeWriteCheckpoint(pk, config, updatedLedger, reason, by, null);
     await buildAndSavePortfolioProject(pk, updatedLedger, [], now);
-    return { updatedKeys, entries: updatedLedger };
+    return { updatedKeys, entries: updatedLedger, ...(failedKeys.length ? { failedKeys } : {}) };
   }
 
   async function batchAutoLink({ projectKey, dryRun = true }, { by } = {}) {
@@ -1912,9 +2081,10 @@ function createService(deps = {}) {
     const pk = await authorizeEditIssues(projectKey);
     const ids = [...new Set((Array.isArray(findingIds) ? findingIds : []).map((id) => assertFindingId(id)))].slice(0, 50);
     if (!ids.length) return { ok: true, count: 0, updatedWorkItems: [] };
-    const [config, entries, { requirements }] = await Promise.all([
+    const now = clock();
+    const [config, ledgerView, { requirements }] = await Promise.all([
       getConfig(pk),
-      store.readLedger(pk, { fresh: true }),
+      readLedgerViewFast(pk, { now, fresh: true }),
       cachedRequirements(pk),
     ]);
     const latestReqMap = new Map();
@@ -1925,14 +2095,14 @@ function createService(deps = {}) {
         latestReqMap.set(id, r);
       }
     }
-    const state = engine.replay(entries, { now: clock() });
+    const state = ledgerView.state;
     const pairByKey = new Map();
     for (const fid of ids) {
       const s = state.get(fid);
       if (!s || s.status === 'resolved' || !s.finding) continue;
       const wk = s.finding.workItemKey;
       const reqId = s.finding.requirementId ? String(s.finding.requirementId).trim().toUpperCase() : null;
-      if (!wk || !reqId || pairByKey.has(wk)) continue;
+      if (!wk || projectKeyOf(wk) !== pk || !reqId || pairByKey.has(wk)) continue;
       const req = latestReqMap.get(reqId);
       if (!req) continue;
       pairByKey.set(wk, { workItemKey: wk, req, note: `Bulk re-baselined (${s.finding.ruleId || 'drift'})` });
@@ -2039,9 +2209,9 @@ function createService(deps = {}) {
   async function findFinding(projectKey, findingId) {
     const pk = await authorize(projectKey);
     const fid = assertFindingId(findingId);
-    const entries = await store.readLedger(pk);
-    const s = engine.replay(entries).get(fid);
-    return { pk, fid, entries, state: s && s.finding ? s : null };
+    const ledgerView = await readLedgerViewFast(pk, { now: clock() });
+    const s = ledgerView.state.get(fid);
+    return { pk, fid, entries: ledgerView.entries, state: s && s.finding ? s : null };
   }
 
   async function previewFixTask({ projectKey, findingId, workItemKey }) {
@@ -2101,18 +2271,22 @@ function createService(deps = {}) {
     }
     // Bypass per-invocation memo and re-read fresh ledger AFTER Jira writes so concurrent scans are preserved.
     const hmacKey = await ensureSiteHmacKey(store);
+    const fixNow = clock();
     const latestEntries = await store.readLedger(pk, { fresh: true });
-    const latestState = engine.replay(latestEntries, { now: clock() }).get(fid);
-    if (latestState && latestState.status !== 'resolved') {
-      const add = engine.recordFixTask(latestEntries, f.id, { fixIssueKey: issueKey, by, note: `Fix task ${issueKey} created`, now: clock(), hmacKey });
-      if (add.length) {
-        const updatedLedger = await store.appendLedger(pk, add, latestEntries, { hmacKey });
-        const config = await getConfig(pk);
-        if (f.workItemKey) {
-          await syncIssueDriftStatuses(pk, [f.workItemKey], updatedLedger, config, { background: false });
-        }
-        await maybeWriteCheckpoint(pk, config, updatedLedger, 'create-fix-task', by, null);
+    const buildFixRecord = (curEntries) => {
+      const st = engine.replay(curEntries, { now: fixNow }).get(fid);
+      if (!st || st.status === 'resolved') return [];
+      return engine.recordFixTask(curEntries, f.id, { fixIssueKey: issueKey, by, note: `Fix task ${issueKey} created`, now: fixNow, hmacKey });
+    };
+    const add = buildFixRecord(latestEntries);
+    if (add.length) {
+      const updatedLedger = await store.appendLedger(pk, add, latestEntries, { hmacKey, rebase: buildFixRecord });
+      await persistLedgerSnapshot(pk, updatedLedger, { hmacKey, now: fixNow });
+      const config = await getConfig(pk);
+      if (f.workItemKey) {
+        await syncIssueDriftStatuses(pk, [f.workItemKey], updatedLedger, config, { background: false });
       }
+      await maybeWriteCheckpoint(pk, config, updatedLedger, 'create-fix-task', by, null);
     }
     return { issueKey, linkedTo, linked, ...(linkWarning ? { linkWarning } : {}) };
   }
@@ -2237,7 +2411,10 @@ function createService(deps = {}) {
       const pk = assertProjectKey(String(item).trim().toUpperCase());
       if (!out.includes(pk)) out.push(pk);
     }
-    return out.slice(0, 500);
+    if (out.length > 500) {
+      throw new Error('Allowed projects list supports at most 500 projects');
+    }
+    return out;
   }
 
   async function getAdminSettings() {

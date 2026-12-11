@@ -1015,3 +1015,187 @@ test('v3.3.1 critical hardening: 850-1149B boundary self-corruption fixed, HMAC 
   const sched = await multiDbSvc.runScheduledScans();
   assert.ok(sched.results.some((r) => r && r.projectKey === 'MDB' && r.ok !== false));
 });
+
+test('v3.3.2 O(1) hot ledger snapshots, 11/11 CAS rebase, atomic link write, empty portfolio pagination & allowlist bound', async () => {
+  // 1) O(1) hot snapshot hit: 0 chunk reads on getOverview / getIssueTrace / findFinding / no-delta incremental
+  const kvs = createMemoryKvs();
+  const reqs = [
+    { id: 'REQ-H1', title: 'Hot snap spec', pack: 'campaign', version: 2, status: 'active', fields: { discountPct: 25 } },
+  ];
+  const jira = makeFakeJira();
+  jira._issues.set('HOT-1', {
+    key: 'HOT-1',
+    summary: 'Promo work',
+    status: 'In Progress',
+    statusCategory: 'indeterminate',
+    labels: [],
+    requirementId: 'REQ-H1',
+    snapshot: { requirementId: 'REQ-H1', requirementVersion: 1, fields: { discountPct: 10 } },
+  });
+  let clockIso = '2026-12-11T10:00:00.000Z';
+  const svc1 = createService({
+    kvs,
+    jira,
+    confluence: { fetchRequirementsFromPage: async () => reqs },
+    clock: () => clockIso,
+  });
+  await svc1.saveConfig({ projectKey: 'HOT', confluencePageIds: ['1001'], packs: ['campaign'], autoScan: true });
+  const scanRes = await svc1.runScan({ projectKey: 'HOT' });
+  assert.equal(scanRes.findings.length, 1);
+  const fid = scanRes.findings[0].id;
+
+  const ledgerChunkReads = [];
+  const trackedKvs = {
+    ...kvs,
+    get: async (k) => {
+      if (/^ledger:HOT($|:)/.test(String(k))) ledgerChunkReads.push(k);
+      return kvs.get(k);
+    },
+    set: (...args) => kvs.set(...args),
+    delete: (...args) => kvs.delete(...args),
+    getSecret: (...args) => kvs.getSecret(...args),
+    setSecret: (...args) => kvs.setSecret(...args),
+    deleteSecret: (...args) => kvs.deleteSecret(...args),
+  };
+  const svcWarm = createService({
+    kvs: trackedKvs,
+    jira,
+    confluence: { fetchRequirementsFromPage: async () => reqs },
+    clock: () => clockIso,
+  });
+  const ovWarm = await svcWarm.getOverview({ projectKey: 'HOT' });
+  const trWarm = await svcWarm.getIssueTrace({ issueKey: 'HOT-1' });
+  const expWarm = await svcWarm.explainDrift({ projectKey: 'HOT', findingId: fid });
+  const incWarm = await svcWarm.handleIssueUpdatedEvent({
+    issue: { key: 'HOT-1', fields: { labels: [] } },
+    changelog: { items: [{ field: 'summary' }] },
+  });
+  assert.equal(ovWarm.findings.length, 1);
+  assert.equal(ovWarm.ledgerIntegrity.verified, true);
+  assert.equal(trWarm.findings.length, 1);
+  assert.ok(expWarm && expWarm.explanation);
+  assert.equal(incWarm.mode, 'o1_incremental');
+  assert.equal(incWarm.updatedEntries, 0);
+  assert.equal(ledgerChunkReads.length, 0, 'warm hot-snapshot reads must perform 0 ledger chunk reads');
+
+  // 2) Hot snapshot live ack-expiry evaluation without full chunk replay
+  await svcWarm.acknowledgeFinding({ projectKey: 'HOT', findingId: fid, expiresAt: '2026-12-11T12:00:00.000Z', note: 'temp' }, { by: 'lead' });
+  clockIso = '2026-12-11T13:00:00.000Z';
+  const expiredTraceCountBefore = ledgerChunkReads.length;
+  const svcExpired = createService({
+    kvs: trackedKvs,
+    jira,
+    confluence: { fetchRequirementsFromPage: async () => reqs },
+    clock: () => clockIso,
+  });
+  const ovExpired = await svcExpired.getOverview({ projectKey: 'HOT' });
+  assert.equal(ovExpired.findings[0].status, 'open');
+  assert.equal(ovExpired.findings[0].expiresAt, '2026-12-11T12:00:00.000Z');
+  assert.equal(ledgerChunkReads.length, expiredTraceCountBefore, 'expired ack on hot snapshot still avoids chunk reads');
+
+  // 3) Stale head fallback + HMAC key change fallback
+  const curHead = await kvs.get('ledgerhead:HOT');
+  await kvs.set('ledgerhead:HOT', { ...curHead, lastSeq: (curHead.lastSeq || 0) + 1 });
+  const svcStaleHead = createService({
+    kvs: trackedKvs,
+    jira,
+    confluence: { fetchRequirementsFromPage: async () => reqs },
+    clock: () => clockIso,
+  });
+  await svcStaleHead.getOverview({ projectKey: 'HOT' });
+  assert.ok(ledgerChunkReads.length > 0, 'stale snapshot vs ledgerhead must fall back to readLedger');
+  await kvs.set('ledgerhead:HOT', curHead);
+
+  // Also trigger fallback when HMAC key availability changes externally (true -> false)
+  const prevReadCount = ledgerChunkReads.length;
+  await kvs.deleteSecret('ledger:hmac-key');
+  const svcHmacMismatch = createService({
+    kvs: trackedKvs,
+    jira,
+    confluence: { fetchRequirementsFromPage: async () => reqs },
+    clock: () => clockIso,
+  });
+  const ovMismatch = await svcHmacMismatch.getOverview({ projectKey: 'HOT' });
+  assert.ok(ledgerChunkReads.length > prevReadCount, 'hmacActive change must invalidate hot snapshot');
+  assert.equal(ovMismatch.ledgerIntegrity.hmacVerifiedCount, 0);
+
+  // 4) Semantic CAS rebase across acknowledgeFinding + createFixTask + atomic applyLinkSnapshot
+  const casKvs = createMemoryKvs();
+  const casJira = makeFakeJira();
+  const casReqs = [{ id: 'REQ-C1', title: 'CAS spec', pack: 'campaign', version: 2, status: 'active', fields: { discountPct: 30 } }];
+  casJira._issues.set('CAS-1', {
+    key: 'CAS-1',
+    summary: 'Task 1',
+    status: 'In Progress',
+    statusCategory: 'indeterminate',
+    labels: [],
+    requirementId: 'REQ-C1',
+    snapshot: { requirementId: 'REQ-C1', requirementVersion: 1, fields: { discountPct: 10 } },
+  });
+  let injectOnPreWriteCheck = false;
+  let ackHeadReads = 0;
+  const origCasSet = casKvs.set.bind(casKvs);
+  const raceKvs = {
+    ...casKvs,
+    set: async (k, v) => origCasSet(k, v),
+    get: async (k) => {
+      if (k === 'ledgerhead:CAS' && injectOnPreWriteCheck) {
+        ackHeadReads += 1;
+        if (ackHeadReads === 3) {
+          injectOnPreWriteCheck = false;
+          const head = await casKvs.get('ledgerhead:CAS');
+          const curChunks = (await casKvs.get('ledger:CAS')) || [];
+          const hmac = await casKvs.getSecret('ledger:hmac-key');
+          const openEntry = curChunks.find((e) => e.findingId);
+          if (head && openEntry) {
+            const resSealed = engine.attachHashChain(
+              [{ seq: head.lastSeq + 1, at: '2026-12-11T10:05:00.000Z', type: engine.ENTRY_TYPES.RESOLVED, findingId: openEntry.findingId, workItemKey: 'CAS-1', by: 'bg-scan', note: 'resolved concurrently' }],
+              curChunks,
+              { hmacKey: hmac },
+            );
+            await origCasSet('ledger:CAS', [...curChunks, ...resSealed]);
+            await origCasSet('ledgerhead:CAS', { lastSeq: head.lastSeq + 1, lastHash: resSealed[0].hash });
+            return { lastSeq: head.lastSeq + 1, lastHash: resSealed[0].hash };
+          }
+        }
+      }
+      return casKvs.get(k);
+    },
+  };
+  const svcCasPrep = createService({ kvs: casKvs, jira: casJira, confluence: { fetchRequirementsFromPage: async () => casReqs } });
+  await svcCasPrep.saveConfig({ projectKey: 'CAS', confluencePageIds: ['2001'], packs: ['campaign'] });
+  const casScan = await svcCasPrep.runScan({ projectKey: 'CAS' });
+  const casFid = casScan.findings[0].id;
+  injectOnPreWriteCheck = true;
+  const svcCasRace = createService({ kvs: raceKvs, jira: casJira, confluence: { fetchRequirementsFromPage: async () => casReqs } });
+  await svcCasRace.acknowledgeFinding({ projectKey: 'CAS', findingId: casFid, note: 'late ack' }, { by: 'user' });
+  const finalCasEntries = await createStore(casKvs).readLedger('CAS');
+  assert.ok(ackHeadReads >= 3, 'CAS pre-write race window must trigger');
+  assert.equal(finalCasEntries.filter((e) => e.type === engine.ENTRY_TYPES.ACKNOWLEDGED).length, 0, 'concurrently resolved finding must not get ACKed on rebase');
+
+  // atomic applyLinkSnapshot via linkRequirement: counts single appendLedger even with active finding
+  const linkKvs = createMemoryKvs();
+  const linkJira = makeFakeJira();
+  const linkReqs = [{ id: 'REQ-L1', title: 'Link spec', pack: 'campaign', version: 2, status: 'active', fields: { discountPct: 30, launchDate: '2026-12-20' } }];
+  linkJira._issues.set('LNK-1', { key: 'LNK-1', summary: 'Work L1', status: 'In Progress', statusCategory: 'indeterminate', labels: [], dueDate: '2026-12-25' });
+  let headWrites = 0;
+  const countLinkKvs = {
+    ...linkKvs,
+    set: async (k, v) => {
+      if (k === 'ledgerhead:LNK') headWrites += 1;
+      return linkKvs.set(k, v);
+    },
+  };
+  const svcLink = createService({ kvs: countLinkKvs, jira: linkJira, confluence: { fetchRequirementsFromPage: async () => linkReqs } });
+  await svcLink.saveConfig({ projectKey: 'LNK', confluencePageIds: ['3001'], packs: ['campaign'] });
+  headWrites = 0;
+  await svcLink.linkRequirement({ issueKey: 'LNK-1', requirementId: 'REQ-L1' }, { by: 'lead' });
+  assert.equal(headWrites, 1, 'linkRequirement must commit REBASELINED + delta findings in 1 atomic ledger write');
+
+  // 5) Empty portfolioKeys must not leak legacy summary & allowedProjects > 500 throws
+  await kvs.set('portfolio:summary', { LEGACY: { projectKey: 'LEGACY', openHigh: 99 } });
+  const emptyPage = await createStore(kvs).getPortfolioSummary({ projectKeys: [] });
+  assert.deepEqual(emptyPage, {});
+  const tooMany = Array.from({ length: 501 }, (_, i) => `P${i}`);
+  await assert.rejects(() => svc1.saveAdminPolicy({ allowedProjects: tooMany }), /at most 500 projects/i);
+});

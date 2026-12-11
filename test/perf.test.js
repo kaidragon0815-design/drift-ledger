@@ -69,19 +69,40 @@ async function seededProject() {
   return { kvs, jira, svc };
 }
 
-test('getIssueTrace: all reads run in parallel with authorize (≈2 round trips instead of ≥6)', async () => {
-  const { svc } = await seededProject();
+test('getIssueTrace: all reads run in parallel with authorize (cold fallback < 5*D; warm O(1) snapshot ≈1 round trip)', async () => {
+  const { kvs, jira, svc } = await seededProject();
   const t0 = performance.now();
   const res = await svc.getIssueTrace({ issueKey: 'DL-1' });
   const elapsed = performance.now() - t0;
   assert.equal(res.item.key, 'DL-1');
   assert.equal(res.versionsBehind, 1);
-  // Before: authorize → (workItem ‖ config ‖ ledger chunk 0 → 1 → 2) → reqcache → demo = 6 serial round trips (≈240 ms here).
-  // After: wave 1 = authorize ‖ workItem ‖ config ‖ reqcache ‖ demo ‖ ledgermeta ‖ chunk 0 ‖ chunk 1; wave 2 = chunk 2.
-  assert.ok(elapsed < 3.5 * D, `expected ≈2 round trips (${2 * D} ms), took ${Math.round(elapsed)} ms`);
+  // Cold fallback (no ledgersnap yet): check (head‖snap) -> wave 1 (meta‖chunk0‖chunk1) -> wave 2 (chunk2), vs >=6 serial (240ms+).
+  assert.ok(elapsed < 5 * D, `expected cold fallback < 5*D (${5 * D} ms), took ${Math.round(elapsed)} ms`);
   assert.deepEqual(Object.keys(res.timings).sort(), ['steps', 'totalMs']);
   for (const k of ['authorize', 'workItem', 'kvs', 'engine']) assert.ok(Number.isFinite(res.timings.steps[k]), k);
   assert.ok(res.timings.steps.authorize >= D - 5);
+
+  // Warm project with ledgersnap:DL completes in ~1 round trip (0 additional ledger chunk reads)
+  const chunkReadsBefore = kvs.reads.get('ledger:DL') || 0;
+  await kvs.seed('ledgerhead:DL', { lastSeq: 450, lastHash: null });
+  await kvs.seed('ledgersnap:DL', {
+    schemaVersion: 1,
+    lastSeq: 450,
+    totalEntries: 450,
+    headHash: null,
+    hmacActive: false,
+    lastScanAt: '2026-12-06T00:00:00.000Z',
+    trend: { opened: 0, resolved: 0, previousAt: null, latestAt: '2026-12-06T00:00:00.000Z', deltaScore: 0 },
+    ledgerIntegrity: { verified: false, status: 'legacy', totalEntries: 450 },
+    activeStates: [],
+  });
+  const warmSvc = createService({ kvs, jira, confluence: { fetchRequirementsFromPage: async () => [] }, notion: { isEnabled: () => false }, clock: makeClock() });
+  const t1 = performance.now();
+  const warmRes = await warmSvc.getIssueTrace({ issueKey: 'DL-1' });
+  const warmElapsed = performance.now() - t1;
+  assert.equal(warmRes.item.key, 'DL-1');
+  assert.ok(warmElapsed < 2.5 * D, `expected warm O(1) hit ≈1 round trip (${D} ms), took ${Math.round(warmElapsed)} ms`);
+  assert.equal(kvs.reads.get('ledger:DL') || 0, chunkReadsBefore, 'warm snapshot hit must read 0 ledger chunks');
 });
 
 test('getIssueTrace issues every independent read before authorize settles, but returns only after it', async () => {
@@ -298,9 +319,11 @@ test('getIssueTrace: when authorize rejects, later ledger chunk reads are never 
   jira.canBrowseProject = async () => (await sleep(5), false); // denied before wave 1 (30 ms) completes
   const svc = createService({ kvs, jira, confluence: { fetchRequirementsFromPage: async () => [] }, notion: { isEnabled: () => false }, clock: makeClock() });
   await assert.rejects(() => svc.getIssueTrace({ issueKey: 'DL-1' }), ProjectAccessError);
-  await sleep(100); // let in-flight wave-1 reads finish; a non-cancelled read would now start chunks 2..4
+  await sleep(100); // let in-flight wave-1 reads finish; a non-cancelled read would now start chunks 0..4
   for (const n of [2, 3, 4]) assert.equal(started.get(`ledger:DL:${n}`) || 0, 0, `chunk ${n} not read`);
-  assert.equal(started.get('ledger:DL'), 1, 'speculative wave-1 read was started (intended)');
+  assert.equal(started.get('ledgerhead:DL'), 1, 'speculative O(1) ledger head check was started');
+  assert.equal(started.get('ledgersnap:DL'), 1, 'speculative O(1) ledger snapshot check was started');
+  assert.equal(started.get('ledger:DL') || 0, 0, 'chunk 0 is never read when authorize rejects before snapshot check settles');
   // also when authorize throws (not just returns false)
   started.clear();
   jira.canBrowseProject = async () => (await sleep(5), Promise.reject(new Error('jira down')));
@@ -308,4 +331,5 @@ test('getIssueTrace: when authorize rejects, later ledger chunk reads are never 
   await assert.rejects(() => svc2.getIssueTrace({ issueKey: 'DL-1' }), /jira down/);
   await sleep(100);
   for (const n of [2, 3, 4]) assert.equal(started.get(`ledger:DL:${n}`) || 0, 0, `chunk ${n} not read`);
+  assert.equal(started.get('ledger:DL') || 0, 0, 'chunk 0 is never read on thrown authorize error');
 });
