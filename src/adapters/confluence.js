@@ -24,10 +24,14 @@ function isHeaderRow(cells) {
   return cells.length >= 2 && ['reqId', 'requirementId'].includes(toFieldKey(Array.isArray(cells[0]) ? cells[0].join(' ') : cells[0]));
 }
 
+const MAX_XHTML_BYTES = 2 * 1024 * 1024;
+
 /** Extract tables from storage-format XHTML as arrays of rows of cell values. */
 function storageTables(xhtml) {
+  const src = String(xhtml);
+  if (src.length > MAX_XHTML_BYTES) throw new Error('Confluence page body exceeds 2 MB limit');
   const tables = [];
-  for (const t of String(xhtml).matchAll(/<table\b[^>]*>([\s\S]*?)<\/table>/gi)) {
+  for (const t of src.matchAll(/<table\b[^>]*>([\s\S]*?)<\/table>/gi)) {
     const rows = [];
     for (const tr of t[1].matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
       const cells = [...tr[1].matchAll(/<t([hd])\b[^>]*>([\s\S]*?)<\/t\1>/gi)].map((c) => cellValue(c[2]));
@@ -110,15 +114,26 @@ function parseRequirementTable(body, pageMeta = {}) {
   return out;
 }
 
-/** Fetch a page as the current user and parse its requirement table. */
-async function fetchRequirementsFromPage(pageId) {
+/** Fetch a page (as the current user or app in background triggers) and parse its requirement table. */
+async function fetchRequirementsFromPage(pageId, { asApp = false } = {}) {
   if (!/^\d{1,20}$/.test(String(pageId))) throw new Error(`Invalid Confluence page id "${pageId}"`);
   const { api, route } = forgeApi();
-  const res = await api.asUser().requestConfluence(route`/wiki/api/v2/pages/${pageId}?body-format=storage`, {
+  const actor = asApp ? api.asApp() : api.asUser();
+  // Prefer atlas_doc_format (structured JSON immune to nested XHTML regex issues), falling back to storage if needed.
+  let res = await actor.requestConfluence(route`/wiki/api/v2/pages/${pageId}?body-format=atlas_doc_format`, {
     headers: { Accept: 'application/json' },
   });
   await ensureOk(res, `Confluence page ${pageId}`);
-  const page = await res.json();
+  let page = await res.json();
+  let body = (page.body && page.body.atlas_doc_format && page.body.atlas_doc_format.value) || null;
+  if (!body) {
+    res = await actor.requestConfluence(route`/wiki/api/v2/pages/${pageId}?body-format=storage`, {
+      headers: { Accept: 'application/json' },
+    });
+    await ensureOk(res, `Confluence page ${pageId}`);
+    page = await res.json();
+    body = page.body && page.body.storage ? page.body.storage.value : '';
+  }
   const meta = {
     pageId: String(page.id || pageId),
     title: page.title,
@@ -126,8 +141,7 @@ async function fetchRequirementsFromPage(pageId) {
     lastUpdated: (page.version && page.version.createdAt) || null,
     lastUpdatedBy: (page.version && page.version.authorId) || null,
   };
-  const storage = page.body && page.body.storage ? page.body.storage.value : '';
-  return parseRequirementTable(storage, meta);
+  return parseRequirementTable(body, meta);
 }
 
 module.exports = { parseRequirementTable, fetchRequirementsFromPage, storageTables, adfTables };

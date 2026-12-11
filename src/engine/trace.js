@@ -23,7 +23,13 @@ function trace(itemKey, ctx = {}) {
   }
   let findings = ctx.findings;
   if (!findings && typeof ctx.scanFn === 'function') {
-    findings = ctx.scanFn({ requirements: ctx.requirements || [], workItems: ctx.workItems || [], packs: ctx.packs, now: ctx.now }).findings;
+    findings = ctx.scanFn({
+      requirements: ctx.requirements || [],
+      workItems: ctx.workItems || [],
+      packs: ctx.packs,
+      watchedFields: ctx.watchedFields,
+      now: ctx.now,
+    }).findings;
   }
   findings = (findings || []).filter((f) => f.workItemKey === itemKey);
   return { item, requirement, versionsBehind, findings };

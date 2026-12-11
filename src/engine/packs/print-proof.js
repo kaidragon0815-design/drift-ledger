@@ -4,21 +4,24 @@
  */
 'use strict';
 
-const { makeFinding, valuesEqual } = require('../model');
-const { linkedPairs, severityFor, fieldChange } = require('../context');
+const { makeFinding, normalizeValue, valuesEqual, displayValue } = require('../model');
+const { linkedPairs, severityFor, fieldChange, isSet } = require('../context');
 
 const RULE_ID = 'UNAPPROVED_PROOF_IN_PRODUCTION';
+const UNAPPROVED_PROOF_RE = /^(none|n\/a|na|tbd|pending|draft|unapproved|-)$/i;
 
-/** Item in production (in progress) or done references a proof version that is not the approved one. */
+/** Item in production (in progress) or done references a proof version that is missing or not the approved one. */
 function unapprovedProofInProduction(ctx) {
   const out = [];
   for (const { item, req, pack } of linkedPairs(ctx)) {
-    if (req.pack !== 'print-proof') continue;
-    if (item.statusCategory === 'new') continue;
-    const snap = (item.snapshot && item.snapshot.fields) || {};
+    if (req.pack !== 'print-proof' || item.statusCategory === 'new' || !item.snapshot) continue;
+    const snap = item.snapshot.fields || {};
     const approved = req.fields.approvedProofVersion;
-    const used = snap.approvedProofVersion;
-    if (!approved || !used || valuesEqual(approved, used)) continue;
+    const used = isSet(snap.approvedProofVersion) ? snap.approvedProofVersion : null;
+    const missingApproved = !isSet(approved) || UNAPPROVED_PROOF_RE.test(String(approved).trim());
+    if (!missingApproved && isSet(used) && valuesEqual(approved, used)) continue;
+    const verb = item.statusCategory === 'done' ? 'produced' : 'in production';
+    const expectedVal = missingApproved ? 'customer-approved proof version' : approved;
     out.push(
       makeFinding({
         ruleId: RULE_ID,
@@ -26,10 +29,14 @@ function unapprovedProofInProduction(ctx) {
         requirementId: req.id,
         workItemKey: item.key,
         pack: 'print-proof',
-        title: `${item.key} is ${item.statusCategory === 'done' ? 'produced' : 'in production'} with proof ${used}; approved proof is ${approved}`,
-        evidenceKey: `proof=${approved}`,
+        title: missingApproved
+          ? `${item.key} is ${verb} without an approved customer proof on ${req.id}`
+          : isSet(used)
+            ? `${item.key} is ${verb} with proof ${displayValue(used)}; approved proof is ${displayValue(approved)}`
+            : `${item.key} is ${verb} without an approved proof recorded (required: ${displayValue(approved)})`,
+        evidenceKey: `proof=${missingApproved ? 'missing' : normalizeValue(approved)}`,
         detectedAt: ctx.now,
-        evidence: [{ field: 'approvedProofVersion', expected: approved, actual: used, source: req.source, ...fieldChange(req, 'approvedProofVersion') }],
+        evidence: [{ field: 'approvedProofVersion', expected: expectedVal, actual: used, source: req.source, ...fieldChange(req, 'approvedProofVersion') }],
       }),
     );
   }
@@ -42,6 +49,7 @@ module.exports = {
   keyFields: ['approvedProofVersion', 'spotColor', 'dieline', 'quantity'],
   ownerField: null,
   severityOverrides: {
+    DONE_BUT_DEPRECATED: 'high',
     'KEY_FIELD_MISMATCH:spotColor': 'high',
     'KEY_FIELD_MISMATCH:dieline': 'high',
   },

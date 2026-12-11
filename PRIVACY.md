@@ -1,22 +1,26 @@
 <!-- Drift Ledger — Privacy Policy. Created 2026-12-06. -->
 # Drift Ledger — Privacy Policy
 
-**Last updated:** 2026-12-07
+**Last updated:** 2026-12-11
 
 Drift Ledger is an Atlassian Forge app that detects requirement drift between Confluence / Notion requirement specifications and Jira work items.
 
 ## 1. Data We Process
-- **Jira & Confluence data:** Read and written via Atlassian Forge APIs using the permissions granted during app installation (`read:jira-work`, `write:jira-work`, `read:page:confluence`). Interactive actions execute in the context of the calling user (`api.asUser()`).
-- **Notion data (optional):** When a Jira administrator configures a read-only Notion internal integration token, Drift Ledger queries only the Notion database ID configured per project via `https://api.notion.com`. Drift Ledger never writes to Notion.
-- **No personal data collection:** Drift Ledger does not collect, sell, or share personal data with third parties, and does not send customer data to external LLM APIs.
+- **Interactive Jira & Confluence data (`api.asUser()`):** All interactive reads, scans, requirement linking, finding acknowledgements, fix-task creation, project configuration, and admin operations execute strictly under the permissions and identity of the signed-in Atlassian user (`api.asUser()`), using `read:jira-work`, `write:jira-work`, and `read:page:confluence`.
+- **Opt-in background auto-scan (`api.asApp()`):** When a project administrator configures a requirement source and keeps automatic scanning enabled (`autoScan`, opt-in per project), Drift Ledger runs read-only background scans on the hourly schedule (`scheduledTrigger`) and issue-update events (`avi:jira:updated:issue`) via `api.asApp()`. Background auto-scans never write to Jira issues or Notion and only read Jira work items and configured Confluence pages to update the project drift ledger.
+- **Notion data (optional, read-only):** When a Jira administrator configures a read-only Notion internal integration token, Drift Ledger queries only the Notion database ID configured per project via `https://api.notion.com`. To display readable author names in drift evidence, Drift Ledger also performs best-effort `GET /v1/users/{id}` display-name lookups (falling back to `"Notion editor"` when user access is not granted). Drift Ledger never writes to Notion.
+- **No external AI / third-party sharing:** Drift Ledger runs 100% deterministic JavaScript rules inside Forge. It does not collect, sell, or share customer data with third parties, and never sends Jira, Confluence, or Notion data to external LLM APIs.
 
 ## 2. Storage & Security
-- All ledger records, configuration, and observed requirement snapshots are stored inside Atlassian-managed **Forge Key-Value Storage (`storage:app`)** scoped to your Atlassian site.
-- The optional Notion integration token is stored exclusively in **Forge encrypted secret storage (`kvs.setSecret`)**. It is never returned to the browser, never written to logs, and can be cleared at any time by a Jira administrator.
+- **Minimal Forge KVS data (`storage:app`):** Drift Ledger stores only the minimal identifiers and snapshots needed to compute and explain drift inside Atlassian-managed **Forge Key-Value Storage** scoped to your Atlassian site: project configuration (source IDs, packs, custom watched fields, auto-scan flag), chunked ledger audit entries, cached requirements, observed version snapshots (including resolved editor display names when available), and demo issue tracking keys.
+- **Encrypted Notion secret (`kvs.setSecret`):** The optional Notion integration token is stored exclusively in **Forge encrypted secret storage**. It is never returned to the browser, never written to logs, redacted from error strings, and can be cleared at any time by a Jira administrator.
+- **Role-based access control (RBAC):** Project configuration and data deletion require Jira project administrator permission (`ADMINISTER_PROJECTS`); global Notion token settings require Jira site administrator permission (`ADMINISTER`); acknowledgements, requirement linking, and fix-task creation require `EDIT_ISSUES`; all project views require `BROWSE_PROJECTS`.
 
 ## 3. Data Retention & Deletion
-- Project demo data and Drift Ledger history can be cleared at any time using **Reset demo** or by uninstalling the app from your Jira site.
+- **Reset demo:** Removes demo-labelled Jira issues created by Drift Ledger and clears the project ledger and requirement cache while preserving project settings.
+- **Clear all project data:** A project administrator can permanently delete all stored data for a project (project settings, ledger chunks, requirement cache, observed version history, demo tracking records, and auto-scan registration) in **Settings & Demo → Clear all project data** by typing `DELETE ALL`.
+- **Uninstalling the app:** Removing Drift Ledger from your Jira site stops all triggers and renders app storage inaccessible per Atlassian Forge platform lifecycle.
 
 ## 4. Contact
-For questions or support, please open an issue at:
+For questions, privacy requests, or support, please open an issue at:
 https://github.com/kaidragon0815-design/drift-ledger/issues

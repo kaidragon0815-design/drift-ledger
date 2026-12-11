@@ -126,7 +126,7 @@ test('saveNotionToken stores the token only as a secret and never returns or log
   assert.equal(saved.notion.last4, TOKEN.slice(-4));
   assert.equal(saved.notion.configured, true);
   assert.deepEqual(settings.notion, { configured: true, last4: TOKEN.slice(-4), savedAt: saved.notion.savedAt, savedBy: 'acc-admin', source: 'secret' });
-  assert.deepEqual(settings.defaults, { notionDatabaseId: null });
+  assert.deepEqual(settings.defaults, { notionDatabaseId: null, allowedProjects: [] });
   for (const out of [saved, settings]) assert.ok(!JSON.stringify(out).includes(TOKEN), 'token never returned');
   assert.ok(!logs.includes(TOKEN), 'token never logged');
   assert.ok(logs.includes('saveNotionToken'), 'timing line still emitted');
@@ -356,7 +356,7 @@ test('scoreFindings: diminishing-returns weights 4/1.5/0.5, acknowledged half, c
   assert.equal(scoreFindings([f('high'), f('medium'), f('medium')]).value, 79, '1H+2M: raw 93, capped 79');
   assert.equal(scoreFindings(many(5, 'medium')).value, 93, '5M: W=7.5 → 92.8 → 93 (under the 94 cap)');
   assert.equal(scoreFindings([f('medium')]).value, 94, '1M: raw 99, capped 94');
-  assert.equal(scoreFindings([f('low')]).value, 100, '1L: W=0.5 → 99.5 → 100, low findings are not capped');
+  assert.equal(scoreFindings([f('low')]).value, 99, '1L: W=0.5 → raw 100, capped at 99 so only zero open drift reads 100');
   assert.equal(scoreValue(100), 37, 'W = 100 → 36.8 → 37');
   // Live dev-site state: 26 high + 26 medium + 1 low → W = 104 + 39 + 0.5 = 143.5 → 23.8 → 24
   const live = [...many(26, 'high'), ...many(26, 'medium'), f('low')];
@@ -378,30 +378,30 @@ test('scoreFindings: diminishing-returns weights 4/1.5/0.5, acknowledged half, c
   }
   assert.equal(scoreFindings(many(25, 'high')).value, 37);
   assert.equal(scoreFindings(many(25, 'high')).label, 'At risk');
-  assert.match(scoreFindings([]).formula, /high 4, medium 1\.5, low 0\.5.*half.*79.*94.*Healthy ≥ 80/);
+  assert.match(scoreFindings([]).formula, /High-risk drift.*79 or below.*94 or below.*99 or below.*half.*Healthy >= 80/);
 });
 
 test('trend: last two SCAN entries → opened/resolved counts and score delta', () => {
   const F = (id, severity) => ({ id, severity, ruleId: 'R', title: id, evidence: [] });
-  assert.deepEqual(trend([]), { previousScanAt: null, openedSinceLast: 0, resolvedSinceLast: 0, scoreDelta: null });
+  assert.deepEqual(trend([]), { previousScanAt: null, openedSinceLast: 0, resolvedSinceLast: 0, updatedSinceLast: 0, scoreDelta: null });
   let entries = applyScan([], [F('a', 'high'), F('b', 'low')], { now: 't1' });
-  assert.deepEqual(trend(entries), { previousScanAt: null, openedSinceLast: 2, resolvedSinceLast: 0, scoreDelta: null });
+  assert.deepEqual(trend(entries), { previousScanAt: null, openedSinceLast: 2, resolvedSinceLast: 0, updatedSinceLast: 0, scoreDelta: null });
   entries = [...entries, ...acknowledge(entries, 'a', { now: 't1b' })];
   entries = [...entries, ...applyScan(entries, [F('a', 'high'), F('c', 'medium')], { now: 't2' })];
   // scan 1: a high open (4) + b low (0.5) → 96, high cap → 79; scan 2 (ack in between): a ack (2) + c medium (1.5) → 97, medium cap → 94
-  assert.deepEqual(trend(entries), { previousScanAt: 't1', openedSinceLast: 1, resolvedSinceLast: 1, scoreDelta: 15 });
+  assert.deepEqual(trend(entries), { previousScanAt: 't1', openedSinceLast: 1, resolvedSinceLast: 1, updatedSinceLast: 0, scoreDelta: 15 });
   entries = [...entries, ...applyScan(entries, [], { now: 't3' })];
-  assert.deepEqual(trend(entries), { previousScanAt: 't2', openedSinceLast: 0, resolvedSinceLast: 2, scoreDelta: 6 });
+  assert.deepEqual(trend(entries), { previousScanAt: 't2', openedSinceLast: 0, resolvedSinceLast: 2, updatedSinceLast: 0, scoreDelta: 6 });
 });
 
 test('getOverview exposes score, trend and onboarding', async () => {
   const { svc } = setup();
   let ov = await svc.getOverview({ projectKey: 'DL' });
   assert.deepEqual(ov.score.value, 100);
-  assert.deepEqual(ov.trend, { previousScanAt: null, openedSinceLast: 0, resolvedSinceLast: 0, scoreDelta: null });
+  assert.deepEqual(ov.trend, { previousScanAt: null, openedSinceLast: 0, resolvedSinceLast: 0, updatedSinceLast: 0, scoreDelta: null });
   assert.deepEqual(ov.onboarding, { demoLoaded: false, hasScan: false, sourcesConfigured: false, notionConfigured: false });
-  await svc.loadDemo({ projectKey: 'DL', phase: 1, dryRun: false });
-  await svc.loadDemo({ projectKey: 'DL', phase: 2, dryRun: false });
+  await svc.loadDemo({ projectKey: 'DL', phase: 1, dryRun: false, confirm: 'CONFIRM' });
+  await svc.loadDemo({ projectKey: 'DL', phase: 2, dryRun: false, confirm: 'CONFIRM' });
   ov = await svc.getOverview({ projectKey: 'DL' });
   assert.equal(ov.onboarding.demoLoaded, true);
   assert.equal(ov.onboarding.hasScan, true);
@@ -414,7 +414,7 @@ test('getOverview exposes score, trend and onboarding', async () => {
 
 test('resetDemo requires confirm RESET and does nothing without it', async () => {
   const { svc, jira } = setup();
-  await svc.loadDemo({ projectKey: 'DL', phase: 1, dryRun: false });
+  await svc.loadDemo({ projectKey: 'DL', phase: 1, dryRun: false, confirm: 'CONFIRM' });
   const before = jira.calls.length;
   for (const confirm of [undefined, 'reset', 'yes', true]) {
     await assert.rejects(() => svc.resetDemo({ projectKey: 'DL', confirm }), /Type RESET/);
@@ -426,8 +426,8 @@ test('resetDemo requires confirm RESET and does nothing without it', async () =>
 test('resetDemo deletes only recorded issues that still carry the demo label, then clears project KVS', async () => {
   const { svc, jira, kvs } = setup();
   await svc.saveConfig({ projectKey: 'DL', packs: ['campaign', 'insurance'] });
-  await svc.loadDemo({ projectKey: 'DL', phase: 1, dryRun: false });
-  await svc.loadDemo({ projectKey: 'DL', phase: 2, dryRun: false });
+  await svc.loadDemo({ projectKey: 'DL', phase: 1, dryRun: false, confirm: 'CONFIRM' });
+  await svc.loadDemo({ projectKey: 'DL', phase: 2, dryRun: false, confirm: 'CONFIRM' });
   await kvs.set('reqhist:DL:REQ-N01', { versions: [] });
   await kvs.set('reqhistindex:DL', ['REQ-N01']);
   await kvs.set('reqhist:OTHER:REQ-N01', { versions: [] });
@@ -461,7 +461,7 @@ test('resetDemo deletes only recorded issues that still carry the demo label, th
 
 test('resetDemo keeps issues it may not delete recorded for a retry; denied project is refused', async () => {
   const { svc, jira, kvs } = setup({ cannotDelete: ['DL-1'] });
-  await svc.loadDemo({ projectKey: 'DL', scenario: 'print-proof', phase: 1, dryRun: false });
+  await svc.loadDemo({ projectKey: 'DL', scenario: 'print-proof', phase: 1, dryRun: false, confirm: 'CONFIRM' });
   const r = await svc.resetDemo({ projectKey: 'DL', confirm: 'RESET' });
   assert.equal(r.ok, false);
   assert.deepEqual(r.deleted, ['DL-2']);
@@ -477,20 +477,20 @@ test('resetDemo keeps issues it may not delete recorded for a retry; denied proj
 
 test('loadDemo: phase 1 after phase 2 creates nothing; phase 2 again is a no-op', async () => {
   const { svc, jira, kvs } = setup();
-  await svc.loadDemo({ projectKey: 'DL', phase: 1, dryRun: false });
-  const p2 = await svc.loadDemo({ projectKey: 'DL', phase: 2, dryRun: false });
+  await svc.loadDemo({ projectKey: 'DL', phase: 1, dryRun: false, confirm: 'CONFIRM' });
+  const p2 = await svc.loadDemo({ projectKey: 'DL', phase: 2, dryRun: false, confirm: 'CONFIRM' });
   assert.equal(p2.noop, false);
   const ledgerAfterP2 = (await svc.store.readLedger('DL')).length;
   const demoAfterP2 = await kvs.get('demo:DL');
 
-  const again = await svc.loadDemo({ projectKey: 'DL', phase: 2, dryRun: false });
+  const again = await svc.loadDemo({ projectKey: 'DL', phase: 2, dryRun: false, confirm: 'CONFIRM' });
   assert.equal(again.noop, true);
   assert.equal(again.created.length, 0);
   assert.equal((await svc.store.readLedger('DL')).length, ledgerAfterP2, 'no scan, no ledger write');
   assert.deepEqual(await kvs.get('demo:DL'), demoAfterP2, 'demo record unchanged');
   assert.deepEqual(again.findingsPreview.summary, p2.findingsPreview.summary);
 
-  const back = await svc.loadDemo({ projectKey: 'DL', phase: 1, dryRun: false });
+  const back = await svc.loadDemo({ projectKey: 'DL', phase: 1, dryRun: false, confirm: 'CONFIRM' });
   assert.equal(back.created.length, 0);
   assert.equal(back.noop, true, 'phases never go backwards');
   assert.equal(jira.issues.size, 12);
@@ -505,13 +505,13 @@ test('loadDemo: an interrupted run is repaired on retry without duplicate issues
     if (failures-- > 0) throw new Error('Write link failed: HTTP 500');
     return realSetLink(...a);
   };
-  await assert.rejects(() => svc.loadDemo({ projectKey: 'DL', phase: 1, dryRun: false }), /HTTP 500/);
+  await assert.rejects(() => svc.loadDemo({ projectKey: 'DL', phase: 1, dryRun: false, confirm: 'CONFIRM' }), /HTTP 500/);
   // Items run 4 at a time: the first failure stops new items, in-flight ones finish and are recorded.
   const createdFirst = jira.issues.size;
   assert.ok(createdFirst >= 1 && createdFirst <= 4, String(createdFirst));
   const recorded = Object.values((await svc.store.getDemo('DL')).items);
   assert.deepEqual(recorded.sort(), [...jira.issues.keys()].sort(), 'every created issue is recorded');
-  const retry = await svc.loadDemo({ projectKey: 'DL', phase: 1, dryRun: false });
+  const retry = await svc.loadDemo({ projectKey: 'DL', phase: 1, dryRun: false, confirm: 'CONFIRM' });
   assert.equal(jira.issues.size, 12);
   assert.equal(retry.created.length, 12 - createdFirst);
   assert.equal(jira.issues.get('DL-1').requirementId, 'REQ-C01', 'first issue linked on retry');

@@ -7,8 +7,8 @@
 
 const MAX_LEN = 200;
 
-/** Token-shaped substrings (Notion ntn_/secret_ tokens, Bearer credentials) are masked before anything else. */
-const SECRET_PATTERNS = [/\b(?:ntn|secret)_[A-Za-z0-9_-]{6,}/g, /\bBearer\s+[^\s"',;]+/gi];
+/** Token-shaped substrings (Notion ntn_/secret_ tokens, Bearer/Basic credentials) are masked before anything else. */
+const SECRET_PATTERNS = [/(?:ntn|secret)(?:_|%5f)[A-Za-z0-9_%-]{6,}/gi, /Bearer\s+[^\s"',;]+/gi, /Basic\s+[A-Za-z0-9+/=]{8,}/gi];
 
 function maskSecrets(s) {
   return SECRET_PATTERNS.reduce((acc, re) => acc.replace(re, '***'), String(s));

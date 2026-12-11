@@ -4,9 +4,9 @@
  * Created 2026-12-06.
  */
 import React from 'react';
-import ForgeReconciler, { Inline, Lozenge, SectionMessage, Stack, Text, useProductContext } from '@forge/react';
+import ForgeReconciler, { Box, Inline, Link, Lozenge, SectionMessage, Stack, Text, useProductContext } from '@forge/react';
 import { TraceSkeleton, useIssueTrace } from './issueTrace.jsx';
-import { severityCounts, versionsBehindView } from './helpers.jsx';
+import { notionPageUrl, severityCounts, truncateText, versionsBehindView } from './helpers.jsx';
 
 function IssueContextApp() {
   const context = useProductContext();
@@ -33,25 +33,77 @@ function IssueContextApp() {
 
   const findings = Array.isArray(trace?.findings) ? trace.findings : [];
   const counts = severityCounts(findings);
+  const requirement = trace?.requirement || null;
   const requirementId = trace?.item?.requirementId || null;
-  const behind = versionsBehindView(trace?.versionsBehind, requirementId);
+  const linkStatus = trace?.linkStatus || (!requirementId ? 'unlinked' : requirement ? 'linked' : 'dangling');
+  const versionsBehind = trace?.versionsBehind ?? null;
+  const behind = versionsBehindView(versionsBehind, requirementId);
+  const notionUrl = notionPageUrl(requirement?.url);
+  const openFindingsCount = findings.filter((f) => (f?.status || 'open') === 'open').length;
+  const acknowledgedCount = findings.filter((f) => f?.status === 'acknowledged').length;
+  const isFullySynced = Boolean(requirement?.id) && versionsBehind === 0 && openFindingsCount === 0 && acknowledgedCount === 0;
 
   return (
     <Stack space="space.100">
       <Inline space="space.075" alignBlock="center" shouldWrap>
-        <Lozenge appearance="removed">{`HIGH ${counts.high}`}</Lozenge>
-        <Lozenge appearance="moved">{`MEDIUM ${counts.medium}`}</Lozenge>
-        <Lozenge appearance="default">{`LOW ${counts.low}`}</Lozenge>
+        {linkStatus === 'exempt_no_req' ? (
+          <Lozenge appearance="default">No requirement needed</Lozenge>
+        ) : linkStatus === 'unlinked' ? (
+          <Lozenge appearance="default">Not linked</Lozenge>
+        ) : linkStatus === 'dangling' ? (
+          <Lozenge appearance="moved">Requirement not found</Lozenge>
+        ) : isFullySynced ? (
+          <>
+            <Lozenge appearance="success">In sync</Lozenge>
+            <Text size="small" color="color.text.subtle">
+              {`v${requirement.version}`}
+            </Text>
+          </>
+        ) : openFindingsCount === 0 && acknowledgedCount > 0 ? (
+          <>
+            <Lozenge appearance="inprogress">{`${acknowledgedCount} acknowledged`}</Lozenge>
+            {versionsBehind !== 0 ? <Lozenge appearance={behind.appearance}>{behind.text}</Lozenge> : null}
+          </>
+        ) : (
+          <>
+            {counts.openHigh > 0 ? <Lozenge appearance="removed">{`HIGH ${counts.openHigh}`}</Lozenge> : null}
+            {counts.openMedium > 0 ? <Lozenge appearance="moved">{`MEDIUM ${counts.openMedium}`}</Lozenge> : null}
+            {counts.openLow > 0 ? <Lozenge appearance="default">{`LOW ${counts.openLow}`}</Lozenge> : null}
+            {acknowledgedCount > 0 ? <Lozenge appearance="inprogress">{`${acknowledgedCount} ack`}</Lozenge> : null}
+            <Lozenge appearance={behind.appearance}>{behind.text}</Lozenge>
+          </>
+        )}
       </Inline>
-      <Inline space="space.075" alignBlock="center" shouldWrap>
-        <Lozenge appearance={behind.appearance}>{behind.text}</Lozenge>
-        {requirementId ? <Text size="small">{requirementId}</Text> : null}
-      </Inline>
-      <Text size="small" color="color.text.subtle">
-        {counts.total === 0 && requirementId
-          ? 'No active drift findings for this issue.'
-          : 'For evidence and requirement linking, open the full Drift Ledger panel: View app actions (next to the issue title) → Drift Ledger.'}
-      </Text>
+      {requirementId ? (
+        <Stack space="space.050">
+          <Inline space="space.075" alignBlock="center" shouldWrap>
+            <Text size="small" weight="semibold">
+              {requirementId}
+            </Text>
+            {requirement?.title ? (
+              <Text size="small" color="color.text.subtle">
+                {truncateText(requirement.title, 44)}
+              </Text>
+            ) : null}
+          </Inline>
+          {notionUrl ? (
+            <Box>
+              <Link href={notionUrl} openNewTab>
+                Open in Notion
+              </Link>
+            </Box>
+          ) : requirement?.source === 'confluence' ? (
+            <Text size="small" color="color.text.subtle">
+              Source: Confluence
+            </Text>
+          ) : null}
+        </Stack>
+      ) : null}
+      {!isFullySynced ? (
+        <Text size="small" color="color.text.subtle">
+          Open View app actions → Drift Ledger to inspect details or fix drift.
+        </Text>
+      ) : null}
     </Stack>
   );
 }

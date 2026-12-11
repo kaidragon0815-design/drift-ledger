@@ -1,9 +1,9 @@
 {
   "name": "drift-ledger",
-  "version": "0.1.0",
+  "version": "3.0.0",
   "private": true,
   "description": "Drift Ledger - deterministic requirement drift ledger for Jira business teams (Codegeist 2026). Created 2026-12-06.",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "type": "commonjs",
   "engines": {
     "node": ">=22"

@@ -9,7 +9,7 @@ const { buildContext } = require('./context');
 const { CORE_RULES } = require('./rules');
 const { resolvePacks, ALL_PACKS, PACK_RULE_IDS } = require('./packs');
 const ledger = require('./ledger');
-const { explain, suggestFix } = require('./explain');
+const { explain, suggestFix, proofChain } = require('./explain');
 const traceMod = require('./trace');
 const health = require('./health');
 const history = require('./history');
@@ -27,7 +27,7 @@ function attachSourceUrls(findings, requirements) {
   }
   if (!urls.size) return findings;
   return findings.map((f) => {
-    const url = f.requirementId ? urls.get(f.requirementId) : null;
+    const url = f.requirementId ? urls.get(String(f.requirementId).trim().toUpperCase()) : null;
     if (!url) return f;
     return { ...f, evidence: f.evidence.map((e) => (e.source === 'notion' ? { ...e, url } : e)) };
   });
@@ -72,11 +72,13 @@ module.exports = {
   summarize,
   applyScan: ledger.applyScan,
   acknowledge: ledger.acknowledge,
+  recordFixTask: ledger.recordFixTask,
   replay: ledger.replay,
   lastScanAt: ledger.lastScanAt,
   chunkEntries: ledger.chunkEntries,
   explain,
   suggestFix,
+  proofChain,
   trace,
   ALL_PACKS,
   PACK_RULE_IDS,

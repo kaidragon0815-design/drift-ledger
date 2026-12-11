@@ -8,6 +8,7 @@
 const { createService } = require('../service');
 const { projectKeyOf, assertProjectKey, assertIssueKey } = require('../adapters/jira');
 const { assertFindingId } = require('../service');
+const { proofChain, suggestFix } = require('../engine');
 const { sanitizeMessage } = require('../errors');
 const { withTiming } = require('../timing');
 
@@ -24,7 +25,12 @@ function ctxOf(payload) {
 
 function jiraCtx(payload) {
   const c = ctxOf(payload);
-  return c.jira || {};
+  const j = c.jira || {};
+  return {
+    ...j,
+    ...(j.projectKey ? { projectKey: String(j.projectKey).trim().toUpperCase() } : {}),
+    ...(j.issueKey ? { issueKey: String(j.issueKey).trim().toUpperCase() } : {}),
+  };
 }
 
 function clip(v) {
@@ -77,9 +83,21 @@ function isConfirmed(payload) {
   return Boolean(payload) && payload.confirmed === true;
 }
 
-function accountId(payload) {
+function accountId(payload, runtimeContext) {
   const c = ctxOf(payload);
-  return c.accountId || c.principal?.accountId || null;
+  const rc = runtimeContext || {};
+  return c.accountId || c.principal?.accountId || rc.accountId || rc.principal?.accountId || null;
+}
+
+function classifyErrorCode(e) {
+  if (e && typeof e.code === 'string' && e.code) return e.code;
+  const msg = String((e && e.message) || e || '').toLowerCase();
+  if (msg.includes('permission') || msg.includes('forbidden') || msg.includes('administrators')) return 'FORBIDDEN';
+  if (msg.includes('not found') || msg.includes('does not exist')) return 'NOT_FOUND';
+  if (msg.includes('already resolved')) return 'CONFLICT';
+  if (msg.includes('does not match')) return 'CONTEXT_MISMATCH';
+  if (msg.includes('invalid') || msg.includes('must be one of')) return 'INVALID_INPUT';
+  return 'ACTION_ERROR';
 }
 
 /** Run an action with one lazily created service; never throws; logs one timing line. */
@@ -88,25 +106,30 @@ function safe(name, fn) {
     try {
       return await fn(svc);
     } catch (e) {
-      return { error: sanitizeMessage(e) };
+      return { ok: false, errorCode: classifyErrorCode(e), error: sanitizeMessage(e) };
     }
   });
 }
 
-const NEED_PROJECT = { error: 'projectKey is required (open a Jira project or pass projectKey).' };
+const NEED_PROJECT = { ok: false, errorCode: 'MISSING_PROJECT_KEY', error: 'projectKey is required (open a Jira project or pass projectKey).' };
 
-async function listDrift(payload) {
+async function listDrift(payload, runtimeContext) {
   return safe('listDrift', async (svc) => {
     const projectKey = resolveProjectKey(payload);
     if (!projectKey) return NEED_PROJECT;
-    return svc().listDrift({ projectKey, severity: payload && payload.severity }, { by: accountId(payload) });
+    const args = { projectKey, severity: payload && payload.severity };
+    if (payload && payload.status !== undefined) args.status = payload.status;
+    if (payload && payload.pack !== undefined) args.pack = payload.pack;
+    if (payload && payload.limit !== undefined) args.limit = payload.limit;
+    if (payload && payload.offset !== undefined) args.offset = payload.offset;
+    return svc().listDrift(args, { by: accountId(payload, runtimeContext) });
   });
 }
 
 async function explainDrift(payload) {
   return safe('explainDrift', async (svc) => {
     const findingId = resolveFindingId(payload);
-    if (!findingId) return { error: 'findingId is required.' };
+    if (!findingId) return { ok: false, errorCode: 'MISSING_FINDING_ID', error: 'findingId is required.' };
     const projectKey = resolveProjectKey(payload);
     if (!projectKey) return NEED_PROJECT;
     return svc().explainDrift({ projectKey, findingId });
@@ -116,8 +139,27 @@ async function explainDrift(payload) {
 async function traceIssue(payload) {
   return safe('traceIssue', async (svc) => {
     const issueKey = resolveIssueKey(payload);
-    if (!issueKey) return { error: 'issueKey is required (open a Jira issue or pass issueKey).' };
-    return svc().getIssueTrace({ issueKey });
+    if (!issueKey) return { ok: false, errorCode: 'MISSING_ISSUE_KEY', error: 'issueKey is required (open a Jira issue or pass issueKey).' };
+    const raw = await svc().getIssueTrace({ issueKey });
+    if (!raw || typeof raw !== 'object') return raw;
+    const out = { ...raw };
+    delete out.timings;
+    if (out.requirement && Array.isArray(out.requirement.history)) {
+      const h = out.requirement.history;
+      out.requirement = {
+        ...out.requirement,
+        historyCount: h.length,
+        history: h.slice(-3).map((v) => ({ version: v.version, at: v.at || null, by: v.by || null })),
+      };
+    }
+    if (Array.isArray(out.findings)) {
+      out.findings = out.findings.map((f) => ({
+        ...f,
+        suggestedFix: f.suggestedFix || suggestFix(f),
+        proofChain: f.proofChain || proofChain(f),
+      }));
+    }
+    return out;
   });
 }
 
@@ -131,26 +173,34 @@ function confirmationRequest(action, details) {
   };
 }
 
-async function linkRequirement(payload) {
+async function linkRequirement(payload, runtimeContext) {
   return safe('linkRequirement', async (svc) => {
     const issueKey = resolveIssueKey(payload);
     const raw = payload && payload.requirementId;
-    if (!issueKey || !raw) return { error: 'issueKey and requirementId are required.' };
+    if (!issueKey || !raw) return { ok: false, errorCode: 'INVALID_INPUT', error: 'issueKey and requirementId are required.' };
     const requirementId = String(raw).trim().toUpperCase();
-    if (!/^REQ-[A-Z0-9_-]{1,40}$/.test(requirementId)) return { error: 'Invalid requirement id (expected REQ-...).' };
-    if (!isConfirmed(payload)) return confirmationRequest('link-requirement', { issueKey, requirementId });
-    return svc().linkRequirement({ issueKey, requirementId }, { by: accountId(payload) });
+    if (!/^REQ-[A-Z0-9_-]{1,60}$/.test(requirementId)) return { ok: false, errorCode: 'INVALID_INPUT', error: 'Invalid requirement id (expected REQ-...).' };
+    if (!isConfirmed(payload)) {
+      const s = svc();
+      const preview = typeof s.previewLinkRequirement === 'function' ? await s.previewLinkRequirement({ issueKey, requirementId }) : { issueKey, requirementId };
+      return confirmationRequest('link-requirement', preview);
+    }
+    return svc().linkRequirement({ issueKey, requirementId }, { by: accountId(payload, runtimeContext) });
   });
 }
 
-async function createFixTask(payload) {
+async function createFixTask(payload, runtimeContext) {
   return safe('createFixTask', async (svc) => {
     const findingId = resolveFindingId(payload);
-    if (!findingId) return { error: 'findingId is required.' };
+    if (!findingId) return { ok: false, errorCode: 'MISSING_FINDING_ID', error: 'findingId is required.' };
     const projectKey = resolveProjectKey(payload);
     if (!projectKey) return NEED_PROJECT;
-    if (!isConfirmed(payload)) return confirmationRequest('create-fix-task', { findingId, projectKey });
-    return svc().createFixTask({ projectKey, findingId }, { by: accountId(payload) });
+    if (!isConfirmed(payload)) {
+      const s = svc();
+      const preview = typeof s.previewFixTask === 'function' ? await s.previewFixTask({ projectKey, findingId }) : { findingId, projectKey };
+      return confirmationRequest('create-fix-task', preview);
+    }
+    return svc().createFixTask({ projectKey, findingId }, { by: accountId(payload, runtimeContext) });
   });
 }
 

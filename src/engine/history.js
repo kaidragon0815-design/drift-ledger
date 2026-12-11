@@ -10,21 +10,23 @@
  */
 'use strict';
 
-const { stableHash, normalizeValue, hashAcceptance } = require('./model');
+const { stableHash, normalizeValue, valuesEqual, hashAcceptance } = require('./model');
 
 const MAX_VERSIONS = 50;
 /** How many versions are embedded in requirement.history (used for "when did this field change"). */
 const EMBEDDED_HISTORY = 5;
+const REQHIST_BYTE_LIMIT = 180 * 1024;
 
-/** Content hash of the parts of a requirement that define a version: fields, acceptance and status. */
+/** Content hash of the parts of a requirement that define a version: title, fields, acceptance and status. */
 function contentHash(req) {
   const fields = (req && req.fields) || {};
   const normFields = Object.keys(fields)
     .sort()
     .map((k) => [k, normalizeValue(fields[k])])
     .filter(([, v]) => v !== '');
+  const title = normalizeValue((req && req.title) || '');
   const status = String((req && req.status) || 'active').toLowerCase() === 'deprecated' ? 'deprecated' : 'active';
-  return stableHash(JSON.stringify({ f: normFields, a: hashAcceptance(req && req.acceptance), s: status }), 16);
+  return stableHash(JSON.stringify({ t: title, f: normFields, a: hashAcceptance(req && req.acceptance), s: status }), 16);
 }
 
 /**
@@ -34,12 +36,16 @@ function contentHash(req) {
  */
 function observeVersion(stored, req, observedAt) {
   const versions = stored && Array.isArray(stored.versions) ? [...stored.versions] : [];
+  const fieldMeta = stored && stored.fieldMeta && typeof stored.fieldMeta === 'object' ? { ...stored.fieldMeta } : {};
   const hash = contentHash(req);
   const last = versions[versions.length - 1];
-  if (last && last.hash === hash) return { history: { reqId: req.id, versions }, changed: false, version: last };
+  if (last && last.hash === hash) {
+    return { history: { reqId: req.id, versions, ...(Object.keys(fieldMeta).length ? { fieldMeta } : {}) }, changed: false, version: last };
+  }
   const v = {
     version: (last ? Number(last.version) || versions.length : 0) + 1,
     hash,
+    title: req && req.title ? String(req.title) : '',
     fields: { ...(req.fields || {}) },
     acceptance: [...(req.acceptance || [])],
     status: req.status || 'active',
@@ -47,8 +53,24 @@ function observeVersion(stored, req, observedAt) {
     lastEditedTime: req.lastEditedTime || req.updatedAt || null,
     lastEditedBy: req.lastEditedBy || req.updatedBy || null,
   };
+  const at = effectiveEditTime(v) || observedAt || null;
+  const by = v.lastEditedBy || null;
+  const prevFields = (last && last.fields) || {};
+  const curFields = v.fields || {};
+  for (const k of new Set([...Object.keys(prevFields), ...Object.keys(curFields)])) {
+    if (!last || !valuesEqual(prevFields[k], curFields[k])) {
+      fieldMeta[k] = { at, by, version: v.version };
+    }
+  }
   versions.push(v);
-  return { history: { reqId: req.id, versions: versions.slice(-MAX_VERSIONS) }, changed: true, version: v };
+  let trimmed = versions.slice(-MAX_VERSIONS);
+  const packOut = () => ({ reqId: req.id, versions: trimmed, fieldMeta });
+  let out = packOut();
+  while (trimmed.length > 1 && Buffer.byteLength(JSON.stringify(out), 'utf8') > REQHIST_BYTE_LIMIT) {
+    trimmed = trimmed.slice(1);
+    out = packOut();
+  }
+  return { history: out, changed: true, version: v };
 }
 
 /**
@@ -81,6 +103,7 @@ function withObservedVersion(req, history) {
     version: cur.version,
     updatedAt: effectiveEditTime(cur) || req.updatedAt || null,
     updatedBy: cur.lastEditedBy || req.updatedBy || null,
+    ...(history && history.fieldMeta ? { fieldMeta: history.fieldMeta } : {}),
     history: versions.slice(-EMBEDDED_HISTORY).map((v) => ({ version: v.version, at: effectiveEditTime(v), by: v.lastEditedBy || null, fields: v.fields || {} })),
   };
 }

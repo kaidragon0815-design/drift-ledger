@@ -73,8 +73,39 @@ test('toggleExpanded is per finding id and immutable', async () => {
 
 test('severityCounts and versionsBehindView', async () => {
   const { severityCounts, versionsBehindView } = await helpers();
-  assert.deepEqual(severityCounts([{ severity: 'high' }, { severity: 'medium' }, { severity: 'low' }, { severity: 'high' }, {}]), { high: 2, medium: 1, low: 2, total: 5 });
-  assert.deepEqual(severityCounts(null), { high: 0, medium: 0, low: 0, total: 0 });
+  assert.deepEqual(severityCounts([{ severity: 'high' }, { severity: 'medium' }, { severity: 'low' }, { severity: 'high' }, {}]), {
+    high: 2,
+    medium: 1,
+    low: 2,
+    openHigh: 2,
+    openMedium: 1,
+    openLow: 2,
+    open: 5,
+    acknowledged: 0,
+    total: 5,
+  });
+  assert.deepEqual(severityCounts([{ severity: 'high', status: 'acknowledged' }, { severity: 'medium', status: 'resolved' }, { severity: 'low' }]), {
+    high: 1,
+    medium: 1,
+    low: 1,
+    openHigh: 0,
+    openMedium: 0,
+    openLow: 1,
+    open: 1,
+    acknowledged: 1,
+    total: 3,
+  });
+  assert.deepEqual(severityCounts(null), {
+    high: 0,
+    medium: 0,
+    low: 0,
+    openHigh: 0,
+    openMedium: 0,
+    openLow: 0,
+    open: 0,
+    acknowledged: 0,
+    total: 0,
+  });
   assert.deepEqual(versionsBehindView(null, null), { appearance: 'default', text: 'Not linked' });
   assert.deepEqual(versionsBehindView(null, 'REQ-1'), { appearance: 'moved', text: 'Requirement not found' });
   assert.equal(versionsBehindView(0, 'REQ-1').appearance, 'success');
@@ -105,7 +136,11 @@ test('issue panel and issue context: one getIssueTrace call on load, no other re
   const ctx = fs.readFileSync(path.join(dir, 'issueContext.jsx'), 'utf8');
   assert.ok(!/invoke\(/.test(ctx), 'issue context only uses the shared hook');
   const panel = fs.readFileSync(path.join(dir, 'issuePanel.jsx'), 'utf8');
-  assert.deepEqual([...panel.matchAll(/invoke\('([A-Za-z]+)'/g)].map((m) => m[1]), ['linkRequirement'], 'panel only invokes linkRequirement (on user action)');
+  assert.deepEqual(
+    [...panel.matchAll(/invoke\('([A-Za-z]+)'/g)].map((m) => m[1]).sort(),
+    ['acknowledgeFinding', 'createFixTask', 'linkRequirement'],
+    'panel only invokes user-action resolvers (getIssueTrace comes from useIssueTrace)',
+  );
   assert.match(panel, /useIssueTrace\(issueKey\)/);
 });
 
@@ -114,7 +149,7 @@ test('evidence helpers ignore invalid elements instead of throwing or printing "
   const mixed = [null, undefined, 'oops', 42, [], {}, { foo: 1 }, ev('price', 100, 120), { expected: 'a', actual: 'b' }];
   const lines = formatEvidenceLines(mixed);
   assert.equal(lines.length, 2);
-  assert.equal(lines[0], 'price: built against 120 → now required 100 (changed 2026-12-01 10:00 UTC by pm)');
+  assert.equal(lines[0], 'Price: built against 120 → now required 100 (changed 2026-12-01 10:00 UTC by pm)');
   assert.equal(lines[1], 'built against b → now required a');
   for (const l of lines) assert.ok(!l.includes('undefined'), l);
   assert.deepEqual(formatEvidenceLines([null, 'x', {}]), ['No evidence recorded']);
@@ -305,8 +340,8 @@ test('evidence orientation: expected = now required, actual = built against (old
   const { formatEvidenceItem, EVIDENCE_COLUMN_LABEL } = await helpers();
   assert.equal(EVIDENCE_COLUMN_LABEL, 'Evidence (built against → now required)');
   const line = formatEvidenceItem({ field: 'offerPrice', expected: 899, actual: 999, changedAt: '2026-12-06T09:00:00.000Z', changedBy: 'alice' });
-  assert.equal(line, 'offerPrice: built against 999 → now required 899 (changed 2026-12-06 09:00 UTC by alice)');
-  assert.equal(formatEvidenceItem({ field: 'f', expected: 'new', actual: 'old', changedBy: 'bob' }), 'f: built against old → now required new (changed by bob)');
+  assert.equal(line, 'Offer price: built against 999 → now required 899 (changed 2026-12-06 09:00 UTC by alice)');
+  assert.equal(formatEvidenceItem({ field: 'f', expected: 'new', actual: 'old', changedBy: 'bob' }), 'F: built against old → now required new (changed by bob)');
 });
 
 test('notionPageUrl: trims and accepts only backend Notion page URLs', async () => {
@@ -462,8 +497,73 @@ test('buildPackSeverityChartData and groupFindingsByRequirement: chart and impac
 
   const diffRows = structuredEvidenceRows(sample[0].evidence);
   assert.equal(diffRows.length, 1);
+  assert.equal(diffRows[0].fieldLabel, 'Discount (%)');
   assert.equal(diffRows[0].builtAgainst, '20');
   assert.equal(diffRows[0].nowRequired, '25');
   assert.equal(diffRows[0].changedBy, 'Notion editor');
-  assert.match(reworkRiskHint('campaign', 'high'), /promotion/i);
+  const risk = reworkRiskHint('campaign', 'high');
+  assert.equal(risk.appearance, 'error');
+  assert.match(risk.text, /promotion/i);
+});
+
+test('v3.0 frontend helpers: formatRuleLabel, parseWatchedFields, strict 32-hex Notion URL, trendText updated & mdCell escaping', async () => {
+  const { formatRuleLabel, parseWatchedFields, notionPageUrl, trendText, formatAuditMarkdown, formatAuditCsv } = await helpers();
+
+  assert.equal(formatRuleLabel('REQ_CHANGED_AFTER_START'), 'Brief updated after start');
+  assert.equal(formatRuleLabel('CAMPAIGN_CREATIVE_STALE'), 'Stale finished creative');
+  assert.equal(formatRuleLabel('CUSTOM_NEW_CHECK'), 'Custom new check');
+
+  assert.deepEqual(
+    parseWatchedFields('Steel Grade, budgetCap\nDiscount (%), __proto__, constructor, prototype, steel grade'),
+    ['steelGrade', 'budgetCap', 'discountPct'],
+  );
+
+  assert.equal(notionPageUrl('https://www.notion.so/shortid'), null);
+  assert.equal(notionPageUrl('https://www.notion.so/abcdef0123456789abcdef0123456789'), 'https://www.notion.so/abcdef0123456789abcdef0123456789');
+
+  assert.equal(
+    trendText({ previousScanAt: '2026-12-07T00:00:00Z', openedSinceLast: 1, resolvedSinceLast: 2, updatedSinceLast: 3, scoreDelta: -5 }),
+    '+1 new, -2 resolved, 3 updated since 2026-12-07 00:00 UTC (score -5)',
+  );
+
+  const md = formatAuditMarkdown({
+    projectKey: 'DL`|<test>',
+    score: { value: 79, label: 'Watch' },
+    lastScanAt: '2026-12-07T00:00:00Z',
+    findings: [
+      {
+        id: 'F-1',
+        severity: 'high',
+        status: 'open',
+        pack: 'campaign',
+        ruleId: 'KEY_FIELD_MISMATCH',
+        requirementId: 'REQ-N01',
+        workItemKey: 'DL-14',
+        workItemSummary: 'Hero banner `v1`',
+        workItemStatus: 'Done',
+        workItemAssignee: 'Mei Chen',
+        evidence: [{ field: 'offerPrice', actual: 1280, expected: 1200 }],
+      },
+    ],
+  });
+  assert.ok(md.includes('DL\\`\\|\\<test\\>'), md);
+  assert.ok(md.includes('Mei Chen') && md.includes('Hero banner \\`v1\\` (Done)'), md);
+
+  const csv = formatAuditCsv([
+    {
+      id: 'F-1',
+      severity: 'high',
+      status: 'open',
+      pack: 'campaign',
+      ruleId: 'KEY_FIELD_MISMATCH',
+      requirementId: 'REQ-N01',
+      workItemKey: 'DL-14',
+      workItemSummary: 'Hero banner',
+      workItemStatus: 'Done',
+      workItemAssignee: 'Mei Chen',
+      evidence: [{ field: 'offerPrice', actual: 1280, expected: 1200 }],
+    },
+  ]);
+  assert.ok(csv.includes('WorkItemSummary,WorkItemStatus,WorkItemAssignee') && csv.includes('RecommendedAction'), csv);
+  assert.ok(csv.includes('Mei Chen') && csv.includes('Offer price'), csv);
 });

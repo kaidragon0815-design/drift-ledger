@@ -4,8 +4,8 @@
  */
 'use strict';
 
-const { makeFinding, valuesEqual, toTime } = require('../model');
-const { linkedPairs, severityFor, fieldChange } = require('../context');
+const { makeFinding, normalizeValue, valuesEqual, displayValue } = require('../model');
+const { linkedPairs, severityFor, fieldChange, isSet, isFutureMoldEco } = require('../context');
 
 const RULE_ID = 'SUPERSEDED_REVISION';
 
@@ -16,18 +16,21 @@ const RULE_ID = 'SUPERSEDED_REVISION';
 function supersededRevision(ctx) {
   const out = [];
   for (const { item, req, pack } of linkedPairs(ctx)) {
-    if (req.pack !== 'mold-eco') continue;
-    const snap = (item.snapshot && item.snapshot.fields) || {};
+    if (req.pack !== 'mold-eco' || !item.snapshot) continue;
+    const snap = item.snapshot.fields || {};
     const effective = req.fields.drawingRev;
-    if (!effective || !snap.drawingRev || valuesEqual(effective, snap.drawingRev)) continue;
-    const effT = toTime(req.fields.revEffectiveDate);
-    if (effT > toTime(ctx.now)) continue;
+    if (!isSet(effective)) continue;
+    const hasSnapRev = isSet(snap.drawingRev);
+    if (!hasSnapRev && item.statusCategory === 'new') continue;
+    if (hasSnapRev && valuesEqual(effective, snap.drawingRev)) continue;
+    const ecoDate = isFutureMoldEco(req, ctx.now);
+    if (ecoDate.isFuture || ecoDate.isInvalidDate) continue;
     const change = fieldChange(req, 'drawingRev');
     const evidence = [
-      { field: 'drawingRev', expected: effective, actual: snap.drawingRev, source: req.source, ...change },
+      { field: 'drawingRev', expected: effective, actual: hasSnapRev ? snap.drawingRev : null, source: req.source, ...change },
     ];
-    if (req.fields.ecoNumber && !valuesEqual(req.fields.ecoNumber, snap.ecoNumber)) {
-      evidence.push({ field: 'ecoNumber', expected: req.fields.ecoNumber, actual: snap.ecoNumber || null, source: req.source, ...fieldChange(req, 'ecoNumber') });
+    if (isSet(req.fields.ecoNumber) && !valuesEqual(req.fields.ecoNumber, snap.ecoNumber)) {
+      evidence.push({ field: 'ecoNumber', expected: req.fields.ecoNumber, actual: isSet(snap.ecoNumber) ? snap.ecoNumber : null, source: req.source, ...fieldChange(req, 'ecoNumber') });
     }
     out.push(
       makeFinding({
@@ -36,8 +39,10 @@ function supersededRevision(ctx) {
         requirementId: req.id,
         workItemKey: item.key,
         pack: 'mold-eco',
-        title: `${item.key} is working against Rev ${snap.drawingRev} while Rev ${effective} is effective${req.fields.ecoNumber ? ` (${req.fields.ecoNumber})` : ''}`,
-        evidenceKey: `rev=${effective}`,
+        title: hasSnapRev
+          ? `${item.key} is working against Rev ${displayValue(snap.drawingRev)} while Rev ${displayValue(effective)} is effective${req.fields.ecoNumber ? ` (${req.fields.ecoNumber})` : ''}`
+          : `${item.key} started without a recorded drawing revision (effective: Rev ${displayValue(effective)})`,
+        evidenceKey: `rev=${normalizeValue(effective)}`,
         detectedAt: ctx.now,
         evidence,
       }),
@@ -53,6 +58,7 @@ module.exports = {
   ownerField: null,
   severityOverrides: {
     REQ_CHANGED_AFTER_START: 'high',
+    DONE_BUT_DEPRECATED: 'high',
     'KEY_FIELD_MISMATCH:tolerance': 'high',
     'KEY_FIELD_MISMATCH:material': 'high',
   },

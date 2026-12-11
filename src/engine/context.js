@@ -4,7 +4,37 @@
  */
 'use strict';
 
-const { normalizeRequirement, normalizeWorkItem, valuesEqual, SEVERITIES } = require('./model');
+const { normalizeRequirement, normalizeWorkItem, valuesEqual, toTime, SEVERITIES } = require('./model');
+
+function isSet(v) {
+  return !(v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0));
+}
+
+function toCamelKey(raw) {
+  const cleaned = String(raw || '').replace(/%/g, ' pct ').replace(/[^A-Za-z0-9]+/g, ' ').trim();
+  if (!cleaned) return '';
+  const words = cleaned.split(/\s+/);
+  if (words.length === 1) return words[0][0].toLowerCase() + words[0].slice(1);
+  return words.map((w, i) => (i === 0 ? w.toLowerCase() : w[0].toUpperCase() + w.slice(1).toLowerCase())).join('');
+}
+
+function isFutureMoldEco(req, now) {
+  if (!req || req.pack !== 'mold-eco' || !req.fields || !isSet(req.fields.revEffectiveDate)) {
+    return { isFuture: false, isInvalidDate: false };
+  }
+  const effT = toTime(req.fields.revEffectiveDate);
+  if (Number.isNaN(effT)) return { isFuture: false, isInvalidDate: true };
+  return { isFuture: effT > toTime(now), isInvalidDate: false };
+}
+
+function isHistoricalValidInsurance(req, item, now) {
+  if (!req || req.pack !== 'insurance' || !item || item.statusCategory !== 'done') return false;
+  const f = req.fields || {};
+  if (!isSet(f.effectiveDate)) return false;
+  const effT = toTime(f.effectiveDate);
+  const caseT = toTime(item.dueDate || item.statusChangedAt || now);
+  return !Number.isNaN(effT) && !Number.isNaN(caseT) && effT > caseT;
+}
 
 /**
  * Build the evaluation context shared by all rules.
@@ -82,8 +112,11 @@ function linkedPairs(ctx) {
  */
 function fieldChange(req, field) {
   const fallback = { changedAt: req.updatedAt || null, changedBy: req.updatedBy || null };
+  const meta = req && req.fieldMeta && req.fieldMeta[field];
   const history = Array.isArray(req.history) ? [...req.history] : [];
-  if (!history.length) return fallback;
+  if (!history.length) {
+    return meta ? { changedAt: meta.at || null, changedBy: meta.by || null } : fallback;
+  }
   history.sort((a, b) => (a.version || 0) - (b.version || 0));
   let found = null;
   for (let i = 0; i < history.length; i++) {
@@ -93,13 +126,31 @@ function fieldChange(req, field) {
       found = history[i];
     }
   }
-  return found ? { changedAt: found.at || fallback.changedAt, changedBy: found.by || fallback.changedBy } : fallback;
+  if (found) return { changedAt: found.at || fallback.changedAt, changedBy: found.by || fallback.changedBy };
+  if (meta) return { changedAt: meta.at || null, changedBy: meta.by || null };
+  // If we observed multiple versions in history and none changed this field, avoid misattributing
+  // the most recent unrelated editor to an older field change whose history aged out.
+  if (history.length > 1) return { changedAt: null, changedBy: null };
+  return fallback;
 }
 
 function isCreativeItem(item) {
   const labels = item.labels.map((l) => l.toLowerCase());
   if (labels.some((l) => ['creative', 'asset', 'design', 'copy'].includes(l))) return true;
-  return /\b(banner|creative|asset|visual|artwork|key art|ad set|copy)\b/i.test(item.summary);
+  if (/\b(banner|creative|visual|artwork|key art|ad set|hero)\b/i.test(item.summary)) return true;
+  return /(主視覺|橫幅|海報|廣告|素材|封面|影片|視覺)/.test(item.summary);
 }
 
-module.exports = { buildContext, CORE_PACK, packFor, severityFor, linkedPairs, fieldChange, isCreativeItem };
+module.exports = {
+  buildContext,
+  CORE_PACK,
+  packFor,
+  severityFor,
+  linkedPairs,
+  fieldChange,
+  isCreativeItem,
+  isSet,
+  toCamelKey,
+  isFutureMoldEco,
+  isHistoricalValidInsurance,
+};

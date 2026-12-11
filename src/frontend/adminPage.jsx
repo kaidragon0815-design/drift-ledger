@@ -29,6 +29,7 @@ import { errorMessage, formatTimestamp, notionTestSummary } from './helpers.jsx'
 
 const pageStyle = xcss({
   padding: 'space.300',
+  maxWidth: '840px',
 });
 
 const cardStyle = xcss({
@@ -50,8 +51,8 @@ const subSectionStyle = xcss({
 });
 
 function tokenSourceLabel(source) {
-  if (source === 'secret') return 'Saved here (encrypted)';
-  if (source === 'env') return 'Set by the app developer (NOTION_TOKEN)';
+  if (source === 'secret') return 'Encrypted storage';
+  if (source === 'env') return 'Environment configuration';
   return 'Not configured';
 }
 
@@ -64,8 +65,12 @@ function tokenSourceAppearance(source) {
 function AdminPageApp() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
-  const [notion, setNotion] = useState({ configured: false, last4: null, savedAt: null, source: null });
+  const [notion, setNotion] = useState({ configured: false, last4: null, savedAt: null, savedBy: null, source: null });
   const [banner, setBanner] = useState(null);
+  const [allowedProjectsInput, setAllowedProjectsInput] = useState('');
+  const [savingPolicy, setSavingPolicy] = useState(false);
+  const [policyError, setPolicyError] = useState(null);
+  const [autoscanHealth, setAutoscanHealth] = useState(null);
 
   // Token input — intentionally never prefilled and always cleared after save.
   const [tokenInput, setTokenInput] = useState('');
@@ -93,11 +98,14 @@ function AdminPageApp() {
         configured: Boolean(n.configured),
         last4: typeof n.last4 === 'string' && n.last4 ? n.last4 : null,
         savedAt: n.savedAt || null,
+        savedBy: n.savedBy || null,
         source: n.source || null,
       });
       if (res?.defaults?.notionDatabaseId) {
         setDatabaseIdInput((prev) => prev || String(res.defaults.notionDatabaseId));
       }
+      setAllowedProjectsInput(Array.isArray(res?.defaults?.allowedProjects) ? res.defaults.allowedProjects.join(', ') : '');
+      setAutoscanHealth(res?.autoscanHealth || null);
     } catch (err) {
       setLoadError(errorMessage(err, 'Failed to load Drift Ledger admin settings.'));
     } finally {
@@ -135,6 +143,7 @@ function AdminPageApp() {
           configured: Boolean(res.notion.configured ?? true),
           last4: typeof res.notion.last4 === 'string' ? res.notion.last4 : prev.last4,
           savedAt: res.notion.savedAt || prev.savedAt,
+          savedBy: res.notion.savedBy || prev.savedBy,
           source: res.notion.source || 'secret',
         }));
       }
@@ -147,7 +156,36 @@ function AdminPageApp() {
     } catch (err) {
       setTokenError(errorMessage(err, 'Failed to save Notion token.'));
     } finally {
+      setTokenInput('');
+      setTestResult(null);
       setSavingToken(false);
+    }
+  };
+
+  const handleSavePolicy = async () => {
+    if (savingPolicy) return;
+    setSavingPolicy(true);
+    setPolicyError(null);
+    setBanner(null);
+    try {
+      const allowedProjects = allowedProjectsInput
+        .split(/[\s,]+/)
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean);
+      const res = await invoke('saveAdminPolicy', { allowedProjects });
+      setAllowedProjectsInput(Array.isArray(res?.defaults?.allowedProjects) ? res.defaults.allowedProjects.join(', ') : '');
+      setBanner({
+        appearance: 'success',
+        title: 'Project allowlist saved',
+        body: allowedProjects.length
+          ? `Shared Notion integration is now restricted to project(s): ${allowedProjects.join(', ')}.`
+          : 'Shared Notion integration is available to all Jira projects on this site.',
+      });
+      await loadSettings({ silent: true });
+    } catch (err) {
+      setPolicyError(errorMessage(err, 'Failed to save project allowlist.'));
+    } finally {
+      setSavingPolicy(false);
     }
   };
 
@@ -176,6 +214,7 @@ function AdminPageApp() {
       setClearModalOpen(false);
       setTokenInput('');
       setTestResult(null);
+      setNotion({ configured: false, last4: null, savedAt: null, savedBy: null, source: null });
       setBanner({
         appearance: 'information',
         title: 'Stored Notion token cleared',
@@ -250,111 +289,143 @@ function AdminPageApp() {
               <Text>Loading Drift Ledger settings...</Text>
             </Inline>
           </Box>
-        ) : (
-          <Box xcss={cardStyle}>
-            <Stack space="space.250">
-              {/* Notion connection header & status */}
-              <Stack space="space.100">
-                <Inline spread="space-between" alignBlock="center" shouldWrap space="space.100">
+        ) : loadError ? null : (
+          <Stack space="space.250">
+            <Box xcss={cardStyle}>
+              <Stack space="space.250">
+                {/* Notion connection header & status */}
+                <Stack space="space.100">
                   <Heading size="medium">Notion connection</Heading>
-                  <Lozenge appearance={notion.configured ? 'success' : 'default'}>
-                    {notion.configured ? 'Configured' : 'Not configured'}
-                  </Lozenge>
-                </Inline>
 
+                  <Box xcss={subSectionStyle}>
+                    <Stack space="space.075">
+                      <Inline space="space.150" alignBlock="center" shouldWrap>
+                        <Text size="small" weight="semibold">
+                          Token status:
+                        </Text>
+                        <Lozenge appearance={notion.configured ? tokenSourceAppearance(notion.source) : 'default'}>
+                          {notion.configured ? `Connected (${tokenSourceLabel(notion.source)})` : 'No token saved'}
+                        </Lozenge>
+                      </Inline>
+                      <Inline space="space.200" alignBlock="center" shouldWrap>
+                        <Text size="small" color="color.text.subtle">
+                          Token ending: {notion.last4 ? `••••${notion.last4}` : '—'}
+                        </Text>
+                        <Text size="small" color="color.text.subtle">
+                          Saved at: {notion.savedAt ? formatTimestamp(notion.savedAt) : '—'}
+                        </Text>
+                        {notion.savedBy ? (
+                          <Text size="small" color="color.text.subtle">
+                            Saved by: {notion.savedBy}
+                          </Text>
+                        ) : null}
+                      </Inline>
+                    </Stack>
+                  </Box>
+
+                  <SectionMessage appearance="warning" title="Site-wide token scope">
+                    <Text size="small">
+                      Any allowed Jira project can scan databases shared with this Notion integration token. Use the Project access allowlist below to restrict which projects may read Notion.
+                    </Text>
+                  </SectionMessage>
+
+                  <SectionMessage appearance="information" title="How to connect Notion">
+                    <Stack space="space.050">
+                      <Text size="small">1. In Notion, create an internal integration with Read content capability and copy its token.</Text>
+                      <Text size="small">2. Open your requirements database in Notion and add the integration under … → Connections.</Text>
+                      <Text size="small">3. Paste the token below and save. Tokens are encrypted at rest and never displayed again (only the last 4 characters appear).</Text>
+                    </Stack>
+                  </SectionMessage>
+                </Stack>
+
+                {/* Save / Clear token form */}
+                <Form onSubmit={handleSaveToken}>
+                  <Stack space="space.150">
+                    {tokenError ? (
+                      <SectionMessage appearance="error" title="Could not save token">
+                        <Text>{tokenError}</Text>
+                      </SectionMessage>
+                    ) : null}
+
+                    <Stack space="space.050">
+                      <Text weight="semibold">Notion internal integration token</Text>
+                      <Textfield
+                        name="notionToken"
+                        type="password"
+                        value={tokenInput}
+                        maxLength={200}
+                        placeholder="Paste token (ntn_... or secret_...)"
+                        isDisabled={savingToken}
+                        onChange={(e) => {
+                          setTokenInput(e.target.value);
+                          if (tokenError) setTokenError(null);
+                        }}
+                      />
+                      <Text size="small" color="color.text.subtle">
+                        For security this field is always empty and clears after saving. Notion tokens start with ntn_ or
+                        secret_.
+                      </Text>
+                    </Stack>
+
+                    <Inline space="space.100" alignBlock="center">
+                      <ButtonGroup>
+                        <Button type="submit" appearance="primary" isDisabled={savingToken || !tokenInput.trim()}>
+                          {savingToken ? 'Saving...' : 'Save token'}
+                        </Button>
+                        <Button
+                          appearance="danger"
+                          isDisabled={savingToken || clearingToken || notion.source !== 'secret'}
+                          onClick={openClearModal}
+                        >
+                          Clear token
+                        </Button>
+                      </ButtonGroup>
+                      {savingToken ? <Spinner size="small" /> : null}
+                    </Inline>
+                  </Stack>
+                </Form>
+
+                {/* Project access allowlist */}
                 <Box xcss={subSectionStyle}>
-                  <Stack space="space.075">
-                    <Inline space="space.150" alignBlock="center" shouldWrap>
-                      <Text size="small" weight="semibold">
-                        Status:
-                      </Text>
-                      <Lozenge appearance={notion.configured ? 'success' : 'default'}>
-                        {notion.configured ? 'Token saved' : 'No token saved'}
-                      </Lozenge>
-                      <Text size="small" weight="semibold">
-                        Source:
-                      </Text>
-                      <Lozenge appearance={tokenSourceAppearance(notion.source)}>
-                        {tokenSourceLabel(notion.source)}
-                      </Lozenge>
-                    </Inline>
-                    <Inline space="space.200" alignBlock="center" shouldWrap>
+                  <Stack space="space.150">
+                    <Stack space="space.050">
+                      <Heading size="small">Project access allowlist</Heading>
                       <Text size="small" color="color.text.subtle">
-                        Token ending: {notion.last4 ? `••••${notion.last4}` : '—'}
+                        Restrict Notion scanning to specific Jira project keys (comma-separated, e.g. DL, MKT). Leave empty to allow all projects on this Jira site.
                       </Text>
-                      <Text size="small" color="color.text.subtle">
-                        Saved at: {notion.savedAt ? formatTimestamp(notion.savedAt) : '—'}
-                      </Text>
-                    </Inline>
+                    </Stack>
+                    {policyError ? (
+                      <SectionMessage appearance="error" title="Could not save allowlist">
+                        <Text>{policyError}</Text>
+                      </SectionMessage>
+                    ) : null}
+                    <Form onSubmit={handleSavePolicy}>
+                      <Inline space="space.100" alignBlock="center">
+                        <Textfield
+                          name="allowedProjects"
+                          value={allowedProjectsInput}
+                          placeholder="All projects (or e.g. DL, MKT)"
+                          isDisabled={savingPolicy}
+                          onChange={(e) => setAllowedProjectsInput(e.target.value)}
+                        />
+                        <Button type="submit" appearance="default" isDisabled={savingPolicy}>
+                          {savingPolicy ? 'Saving...' : 'Save allowlist'}
+                        </Button>
+                      </Inline>
+                    </Form>
                   </Stack>
                 </Box>
 
-                <SectionMessage appearance="information" title="How to connect Notion">
-                  <Text>
-                    1. In Notion, create an internal integration and copy its token. 2. Open your requirements database
-                    in Notion and add the integration under … → Connections. 3. Paste the token below and save. The
-                    token is stored encrypted and is never shown again; only its last 4 characters are displayed.
-                  </Text>
-                </SectionMessage>
-              </Stack>
-
-              {/* Save / Clear token form */}
-              <Form onSubmit={handleSaveToken}>
-                <Stack space="space.150">
-                  {tokenError ? (
-                    <SectionMessage appearance="error" title="Could not save token">
-                      <Text>{tokenError}</Text>
-                    </SectionMessage>
-                  ) : null}
-
-                  <Stack space="space.050">
-                    <Text weight="semibold">Notion internal integration token</Text>
-                    <Textfield
-                      name="notionToken"
-                      type="password"
-                      value={tokenInput}
-                      maxLength={200}
-                      placeholder="Paste token (ntn_... or secret_...)"
-                      isDisabled={savingToken}
-                      onChange={(e) => {
-                        setTokenInput(e.target.value);
-                        if (tokenError) setTokenError(null);
-                      }}
-                    />
-                    <Text size="small" color="color.text.subtle">
-                      For security this field is always empty and clears after saving. Notion tokens start with ntn_ or
-                      secret_.
-                    </Text>
-                  </Stack>
-
-                  <Inline space="space.100" alignBlock="center">
-                    <ButtonGroup>
-                      <Button type="submit" appearance="primary" isDisabled={savingToken || !tokenInput.trim()}>
-                        {savingToken ? 'Saving...' : 'Save token'}
-                      </Button>
-                      <Button
-                        appearance="danger"
-                        isDisabled={savingToken || clearingToken || notion.source !== 'secret'}
-                        onClick={openClearModal}
-                      >
-                        Clear token
-                      </Button>
-                    </ButtonGroup>
-                    {savingToken ? <Spinner size="small" /> : null}
-                  </Inline>
-                </Stack>
-              </Form>
-
-              {/* Test connection */}
-              <Box xcss={subSectionStyle}>
-                <Stack space="space.150">
-                  <Stack space="space.050">
-                    <Heading size="small">Test connection</Heading>
-                    <Text size="small" color="color.text.subtle">
-                      Reads up to 10 rows from a Notion database (nothing is changed) to check that the token works and
-                      the database is shared with it. A successful test also suggests this database ID to projects.
-                    </Text>
-                  </Stack>
+                {/* Test connection */}
+                <Box xcss={subSectionStyle}>
+                  <Stack space="space.150">
+                    <Stack space="space.050">
+                      <Heading size="small">Test connection</Heading>
+                      <Text size="small" color="color.text.subtle">
+                        Reads up to 10 rows from a Notion database (nothing is changed) to check that the token works and
+                        the database is shared with it. When no default database ID is set yet, a successful test saves it as the initial suggestion.
+                      </Text>
+                    </Stack>
 
                   {testError ? (
                     <SectionMessage appearance="error" title="Connection test error">
@@ -432,6 +503,42 @@ function AdminPageApp() {
               </Box>
             </Stack>
           </Box>
+
+          <Box xcss={cardStyle}>
+            <Stack space="space.150">
+              <Heading size="medium">Background auto-scan health</Heading>
+              <Inline space="space.200" alignBlock="center" shouldWrap>
+                <Text size="small">
+                  Registered projects: {autoscanHealth?.registeredCount ?? 0}
+                </Text>
+                <Text size="small" color="color.text.subtle">
+                  Last run: {autoscanHealth?.lastRunAt ? formatTimestamp(autoscanHealth.lastRunAt) : 'Not run yet'}
+                </Text>
+                {typeof autoscanHealth?.durationMs === 'number' ? (
+                  <Text size="small" color="color.text.subtle">
+                    Duration: {autoscanHealth.durationMs} ms
+                  </Text>
+                ) : null}
+                {autoscanHealth?.timedOut ? <Lozenge appearance="moved">Timed out (resuming via cursor)</Lozenge> : null}
+              </Inline>
+              {Array.isArray(autoscanHealth?.failed) && autoscanHealth.failed.length > 0 ? (
+                <SectionMessage appearance="warning" title="Projects with background scan errors">
+                  <Stack space="space.050">
+                    {autoscanHealth.failed.map((item, idx) => (
+                      <Text key={`autoscan-err-${idx}`} size="small">
+                        {`${item.projectKey}: ${item.error}`}
+                      </Text>
+                    ))}
+                  </Stack>
+                </SectionMessage>
+              ) : (
+                <Text size="small" color="color.text.subtle">
+                  No background scan failures recorded.
+                </Text>
+              )}
+            </Stack>
+          </Box>
+        </Stack>
         )}
       </Stack>
 

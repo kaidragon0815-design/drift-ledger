@@ -115,7 +115,10 @@ async function withTiming(fn, serviceFactory, body, now = defaultNow) {
   const getSvc = () => svc || (svc = serviceFactory());
   try {
     const result = await body(getSvc);
-    if (result && typeof result === 'object' && result.error) ok = false;
+    if (result && typeof result === 'object') {
+      if (result.error || result.timedOut === true) ok = false;
+      else if (Array.isArray(result.results) && result.results.some((r) => r && r.ok === false)) ok = false;
+    }
     return result;
   } catch (e) {
     ok = false;

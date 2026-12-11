@@ -86,6 +86,7 @@ test('resolver handlers use extension context and default loadDemo to dryRun', a
     Object.keys(h).sort(),
     [
       'acknowledgeFinding',
+      'clearProjectData',
       'createFixTask',
       'createNotionDemoItems',
       'getIssueTrace',
@@ -94,6 +95,7 @@ test('resolver handlers use extension context and default loadDemo to dryRun', a
       'linkRequirement',
       'loadDemo',
       'runScan',
+      'saveAdminPolicy',
       'saveConfig',
       'resetDemo',
       'getAdminSettings',
@@ -107,8 +109,8 @@ test('resolver handlers use extension context and default loadDemo to dryRun', a
   await h.getIssueTrace({ payload: {}, context: { extension: { issue: { key: 'DL-5' } } } });
   assert.deepEqual(svc.calls.at(-1)[1], { issueKey: 'DL-5' });
   await h.loadDemo({ payload: { projectKey: 'DL', scenario: 'campaign', phase: 2 }, context: { accountId: 'a' } });
-  assert.deepEqual(svc.calls.at(-1)[1], { projectKey: 'DL', scenario: 'campaign', phase: 2, dryRun: true });
-  await h.loadDemo({ payload: { projectKey: 'DL', dryRun: false }, context: {} });
+  assert.deepEqual(svc.calls.at(-1)[1], { projectKey: 'DL', scenario: 'campaign', phase: 2, dryRun: true, confirm: undefined });
+  await h.loadDemo({ payload: { projectKey: 'DL', dryRun: false, confirm: 'CONFIRM' }, context: {} });
   assert.equal(svc.calls.at(-1)[1].dryRun, false);
 });
 
@@ -142,7 +144,7 @@ test('service end-to-end with memory KVS + fake Jira + fake Confluence', async (
   assert.equal(saved.ok, true);
 
   const empty = await svc.getOverview({ projectKey: 'DL' });
-  assert.deepEqual(Object.keys(empty).sort(), ['config', 'demoLoaded', 'findings', 'lastScanAt', 'onboarding', 'score', 'summary', 'trend', 'warnings']);
+  assert.deepEqual(Object.keys(empty).sort(), ['config', 'configStale', 'demoLoaded', 'findings', 'lastScanAt', 'onboarding', 'permissions', 'reqTitles', 'score', 'summary', 'trend', 'warnings']);
   assert.equal(empty.lastScanAt, null);
   assert.equal(empty.demoLoaded, false);
 
@@ -203,18 +205,18 @@ test('service.loadDemo live mode is idempotent and phase 2 produces drift', asyn
   const jira = createFakeJira(clock);
   const svc = createService({ kvs, jira, confluence: { fetchRequirementsFromPage: async () => [] }, notion: { isEnabled: () => false }, clock });
 
-  const first = await svc.loadDemo({ projectKey: 'DL', scenario: 'all', phase: 1, dryRun: false });
+  const first = await svc.loadDemo({ projectKey: 'DL', scenario: 'all', phase: 1, dryRun: false, confirm: 'CONFIRM' });
   assert.equal(first.created.length, 12);
   assert.deepEqual(first.skipped, []);
   assert.ok([...jira.issues.values()].every((w) => w.labels.includes('drift-ledger-demo')));
   assert.deepEqual(Object.keys(first.findingsPreview.summary.byRule).sort(), ['ORPHAN_WORK_ITEM', 'UNCOVERED_REQUIREMENT']);
 
-  const second = await svc.loadDemo({ projectKey: 'DL', scenario: 'all', phase: 1, dryRun: false });
+  const second = await svc.loadDemo({ projectKey: 'DL', scenario: 'all', phase: 1, dryRun: false, confirm: 'CONFIRM' });
   assert.equal(second.created.length, 0);
   assert.equal(second.skipped.length, 12);
   assert.equal(jira.issues.size, 12);
 
-  const phase2 = await svc.loadDemo({ projectKey: 'DL', scenario: 'all', phase: 2, dryRun: false });
+  const phase2 = await svc.loadDemo({ projectKey: 'DL', scenario: 'all', phase: 2, dryRun: false, confirm: 'CONFIRM' });
   const byRule = phase2.findingsPreview.summary.byRule;
   for (const r of ['REQ_CHANGED_AFTER_START', 'KEY_FIELD_MISMATCH', 'DONE_BUT_DEPRECATED', 'ORPHAN_WORK_ITEM', 'UNCOVERED_REQUIREMENT', 'ACCEPTANCE_CHANGED', 'CAMPAIGN_CREATIVE_STALE', 'SUPERSEDED_REVISION', 'UNAPPROVED_PROOF_IN_PRODUCTION', 'TERMS_NOT_EFFECTIVE']) {
     assert.ok(byRule[r] >= 1, r);

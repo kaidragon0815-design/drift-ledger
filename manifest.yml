@@ -1,11 +1,5 @@
 # Drift Ledger — Forge manifest. Created 2026-12-06.
-# app.id is a placeholder until `forge register` (see scripts/deploy-after-login.sh).
-# NOTE: SPEC asks for app.rovo {tag: driftldg, description, keywords}; the installed Forge CLI 16.0.0
-# schema rejects `app.rovo` (additionalProperties: false), so it is kept here as a comment until the CLI supports it:
-#   rovo:
-#     tag: driftldg
-#     description: Deterministic, evidence-backed ledger of Jira work drifting from its requirement
-#     keywords: [drift, requirement, ledger]
+# Note: `app.rovo` is validated by `forge lint` / Atlassian cloud deploy (older offline FULL schema lags behind).
 app:
   id: ari:cloud:ecosystem::app/0ce1e202-10a1-499b-9984-041157935f5f
   rovo:
@@ -89,7 +83,7 @@ modules:
       function: list-drift-fn
       actionVerb: GET
       description: Lists current drift findings (from the Drift Ledger) for a Jira
-        project, optionally filtered by severity.
+        project, optionally filtered and paginated.
       inputs:
         projectKey:
           title: Project key
@@ -101,6 +95,26 @@ modules:
           type: string
           required: false
           description: Optional filter - high, medium or low.
+        status:
+          title: Status
+          type: string
+          required: false
+          description: Optional filter - open or acknowledged.
+        pack:
+          title: Industry pack
+          type: string
+          required: false
+          description: Optional filter - campaign, mold-eco, print-proof, insurance, or core.
+        limit:
+          title: Page size limit
+          type: number
+          required: false
+          description: Max findings to return per page (1-100, default 50).
+        offset:
+          title: Pagination offset
+          type: number
+          required: false
+          description: Zero-based offset for fetching subsequent pages (default 0).
     - key: explain-drift
       name: Explain drift
       function: explain-drift-fn

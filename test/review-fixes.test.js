@@ -184,7 +184,7 @@ test('every project-keyed service call checks BROWSE via the Jira client before 
     () => svc.createFixTask({ projectKey: 'KM', findingId: FID }),
     () => svc.saveConfig({ projectKey: 'KM', packs: ['campaign'] }),
     () => svc.linkRequirement({ issueKey: 'KM-1', requirementId: 'REQ-1' }),
-    () => svc.loadDemo({ projectKey: 'KM', dryRun: false }),
+    () => svc.loadDemo({ projectKey: 'KM', dryRun: false, confirm: 'CONFIRM' }),
   ];
   for (const call of denied) {
     await assert.rejects(call, (e) => e instanceof ProjectAccessError && /permission to browse project KM/.test(e.message));

@@ -31,7 +31,30 @@ export const DEMO_PHASE_OPTIONS = [
 export const JIRA_WRITE_CONFIRM_PHRASE = 'CONFIRM';
 export const RESET_DEMO_CONFIRM_PHRASE = 'RESET';
 export const DEFAULT_SCORE_FORMULA =
-  'Open findings add weight (high 4, medium 1.5, low 0.5; acknowledged half). Score = 100 × e^(−weight ÷ 100), so each extra finding costs a little less. Any open high caps it at 79, open mediums at 94.';
+  '100 means every tracked work item matches the latest brief. High-risk drift carries the heaviest impact (keeps the score at 79 or below until resolved), medium drift keeps it at 94 or below, and low drift keeps it at 99 or below. Acknowledging an issue cuts its impact in half while a fix is underway; resolved issues count zero. Healthy >= 80, Watch >= 50, otherwise At risk.';
+
+export const RULE_DISPLAY_LABELS = {
+  REQ_CHANGED_AFTER_START: 'Brief updated after start',
+  KEY_FIELD_MISMATCH: 'Key spec mismatch',
+  DONE_BUT_DEPRECATED: 'Completed on deprecated brief',
+  ORPHAN_WORK_ITEM: 'Unlinked Jira item',
+  UNCOVERED_REQUIREMENT: 'Brief missing Jira coverage',
+  ACCEPTANCE_CHANGED: 'Acceptance criteria changed',
+  DANGLING_LINK: 'Broken brief link',
+  CAMPAIGN_CREATIVE_STALE: 'Stale finished creative',
+  SUPERSEDED_REVISION: 'Superseded drawing revision',
+  UNAPPROVED_PROOF_IN_PRODUCTION: 'Unapproved print proof',
+  TERMS_NOT_EFFECTIVE: 'Terms not yet effective',
+};
+
+/** Business-readable short label for a rule id. */
+export function formatRuleLabel(ruleId) {
+  if (typeof ruleId !== 'string' || !ruleId.trim()) return 'Drift check';
+  const key = ruleId.trim();
+  if (RULE_DISPLAY_LABELS[key]) return RULE_DISPLAY_LABELS[key];
+  const words = key.toLowerCase().replace(/[_-]+/g, ' ').trim();
+  return words ? words[0].toUpperCase() + words.slice(1) : 'Drift check';
+}
 
 export function severityAppearance(severity) {
   if (severity === 'high') return 'removed';
@@ -114,7 +137,7 @@ export function formatEvidenceItem(ev) {
   const changedAt = formatTimestamp(ev.changedAt);
   const changedBy = formatAuthor(ev.changedBy);
   const when = changedAt && changedBy ? ` (changed ${changedAt} by ${changedBy})` : changedAt ? ` (changed ${changedAt})` : changedBy ? ` (changed by ${changedBy})` : '';
-  const prefix = typeof ev.field === 'string' && ev.field ? `${ev.field}: ` : '';
+  const prefix = typeof ev.field === 'string' && ev.field ? `${formatFieldName(ev.field)}: ` : '';
   return `${prefix}built against ${builtAgainst} → now required ${nowRequired}${when}`;
 }
 
@@ -135,6 +158,42 @@ export function formatEvidenceLines(evidence) {
 
 export function parseConfluenceIds(raw) {
   return [...new Set(String(raw || '').split(/[\s,]+/).map((s) => s.trim()).filter(Boolean))];
+}
+
+const UNSAFE_WATCHED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * Parse custom watched field names separated by commas or newlines.
+ * Preserves multi-word labels as camelCase (e.g. "Steel Grade" -> "steelGrade") and existing camelCase.
+ */
+export function parseWatchedFields(raw) {
+  const seen = new Set();
+  const out = [];
+  for (const part of String(raw || '').split(/[,\r\n]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    if (UNSAFE_WATCHED_KEYS.has(trimmed.toLowerCase()) || trimmed === '__proto__') continue;
+    let key;
+    if (/^[A-Za-z][A-Za-z0-9]*$/.test(trimmed)) {
+      key = trimmed[0].toLowerCase() + trimmed.slice(1);
+    } else {
+      const cleaned = trimmed.replace(/%/g, ' pct ').replace(/[^A-Za-z0-9]+/g, ' ').trim();
+      if (!cleaned) continue;
+      const words = cleaned.split(/\s+/);
+      key = words
+        .map((w, idx) => {
+          const isAllUpper = w.length > 1 && w === w.toUpperCase();
+          const base = isAllUpper ? w.toLowerCase() : w;
+          if (idx === 0) return base[0].toLowerCase() + base.slice(1);
+          return base[0].toUpperCase() + base.slice(1).toLowerCase();
+        })
+        .join('');
+    }
+    if (!key || UNSAFE_WATCHED_KEYS.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+  }
+  return out;
 }
 
 export function errorMessage(err, fallback = 'Unexpected error occurred.') {
@@ -176,7 +235,7 @@ export function truncateText(text, max = EVIDENCE_MAX_CHARS) {
  * Only Notion page URLs produced by the backend (`https://www.notion.so/<page id>`) become clickable links.
  * Anything else (other hosts, http:, notion.site, javascript:, query strings, whitespace) is not linked.
  */
-const NOTION_PAGE_URL_RE = /^https:\/\/www\.notion\.so\/[A-Za-z0-9-]{1,200}$/;
+const NOTION_PAGE_URL_RE = /^https:\/\/www\.notion\.so\/[0-9a-f]{32}$/;
 
 /** The trimmed URL when it is a backend-style Notion page URL, else null. */
 export function notionPageUrl(raw) {
@@ -234,13 +293,23 @@ export function toggleExpanded(map, id) {
   return next;
 }
 
-/** Count findings by severity. */
+/** Count findings by severity and open/acknowledged status. */
 export function severityCounts(findings) {
-  const out = { high: 0, medium: 0, low: 0, total: 0 };
+  const out = { high: 0, medium: 0, low: 0, openHigh: 0, openMedium: 0, openLow: 0, open: 0, acknowledged: 0, total: 0 };
   for (const f of Array.isArray(findings) ? findings : []) {
-    const s = f && (f.severity === 'high' || f.severity === 'medium') ? f.severity : 'low';
+    if (!f) continue;
+    const s = f.severity === 'high' || f.severity === 'medium' ? f.severity : 'low';
+    const st = f.status || 'open';
     out[s]++;
     out.total++;
+    if (st === 'acknowledged') {
+      out.acknowledged++;
+    } else if (st !== 'resolved') {
+      out.open++;
+      if (s === 'high') out.openHigh++;
+      else if (s === 'medium') out.openMedium++;
+      else out.openLow++;
+    }
   }
   return out;
 }
@@ -266,10 +335,11 @@ const SCORE_LABEL_APPEARANCE = {
  */
 export function computeFallbackScore(findings) {
   const list = Array.isArray(findings) ? findings : [];
-  // Mirrors src/engine/health.js scoreFindings (weights 4 / 1.5 / 0.5, exp decay, caps 79 / 94).
+  // Mirrors src/engine/health.js scoreFindings (weights 4 / 1.5 / 0.5, exp decay, caps 79 / 94 / 99).
   let weight = 0;
   let openHigh = false;
   let openMedium = false;
+  let openLow = false;
   for (const f of list) {
     if (!f || f.status === 'resolved') continue;
     const base = f.severity === 'high' ? 4 : f.severity === 'medium' ? 1.5 : f.severity === 'low' ? 0.5 : 0;
@@ -277,10 +347,12 @@ export function computeFallbackScore(findings) {
     weight += acknowledged ? base / 2 : base;
     if (!acknowledged && f.severity === 'high') openHigh = true;
     if (!acknowledged && f.severity === 'medium') openMedium = true;
+    if (!acknowledged && f.severity === 'low') openLow = true;
   }
-  let value = Math.round(100 * Math.exp(-weight / 100));
+  let value = Math.round(100 * Math.exp(-Math.max(0, weight) / 100));
   if (openHigh) value = Math.min(value, 79);
   else if (openMedium) value = Math.min(value, 94);
+  else if (openLow) value = Math.min(value, 99);
   const label = value >= 80 ? 'Healthy' : value >= 50 ? 'Watch' : 'At risk';
   return { value, label, formula: DEFAULT_SCORE_FORMULA };
 }
@@ -329,10 +401,13 @@ export function trendText(trend) {
   if (!trend || typeof trend !== 'object' || !trend.previousScanAt) return null;
   const openedRaw = Number(trend.openedSinceLast);
   const resolvedRaw = Number(trend.resolvedSinceLast);
+  const updatedRaw = Number(trend.updatedSinceLast);
   const opened = Number.isFinite(openedRaw) ? Math.max(0, Math.trunc(openedRaw)) : 0;
   const resolved = Number.isFinite(resolvedRaw) ? Math.max(0, Math.trunc(resolvedRaw)) : 0;
+  const updated = Number.isFinite(updatedRaw) ? Math.max(0, Math.trunc(updatedRaw)) : 0;
   const since = formatTimestamp(trend.previousScanAt) || String(trend.previousScanAt);
-  const base = `+${opened} new, -${resolved} resolved since ${since}`;
+  const updatedPart = updated > 0 ? `, ${updated} updated` : '';
+  const base = `+${opened} new, -${resolved} resolved${updatedPart} since ${since}`;
   if (trend.scoreDelta === null || trend.scoreDelta === undefined) return base;
   const deltaNum = Number(trend.scoreDelta);
   if (!Number.isFinite(deltaNum)) return base;
@@ -394,21 +469,97 @@ export function notionTestSummary(res) {
   return `Database "${title}": ${rows}.`;
 }
 
-/** Business-level rework risk hint shown in the Finding Diff Detail modal. */
+export const FIELD_DISPLAY_LABELS = {
+  offerPrice: 'Offer price',
+  discountPct: 'Discount (%)',
+  launchDate: 'Launch date',
+  skuList: 'SKU list',
+  channels: 'Channels',
+  claimCopy: 'Claim copy',
+  drawingRev: 'Drawing revision',
+  ecoNumber: 'ECO number',
+  material: 'Material spec',
+  tolerance: 'Tolerance',
+  approvedProofVersion: 'Approved proof version',
+  spotColor: 'Spot color',
+  dieline: 'Dieline',
+  quantity: 'Quantity',
+  termsVersion: 'Policy terms version',
+  effectiveDate: 'Effective date',
+  coverageLimit: 'Coverage limit',
+  deductible: 'Deductible',
+  requirementVersion: 'Requirement version',
+  statusChangedAt: 'Work status changed',
+  acceptance: 'Acceptance criteria',
+  requirementStatus: 'Requirement status',
+  linkedWorkItems: 'Linked work items',
+  requirementId: 'Requirement ID',
+  dueDate: 'Due date',
+  assignee: 'Assignee',
+};
+
+/** Business-friendly label for a requirement/evidence field key (camelCase / snake_case -> Title Case). */
+export function formatFieldName(field) {
+  if (typeof field !== 'string' || !field.trim()) return 'Value';
+  const key = field.trim();
+  if (FIELD_DISPLAY_LABELS[key]) return FIELD_DISPLAY_LABELS[key];
+  const spaced = key
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[_.-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!spaced) return 'Value';
+  return spaced[0].toUpperCase() + spaced.slice(1).toLowerCase();
+}
+
+/** Business-level rework risk hint + SectionMessage appearance for the Finding Diff Detail modal. */
 export function reworkRiskHint(packKey, severity) {
-  if (severity === 'low') return 'Low-severity hygiene check — review during regular backlog grooming.';
+  const appearance = severity === 'high' ? 'error' : severity === 'medium' ? 'warning' : 'information';
+  if (severity === 'low') {
+    return { appearance, text: 'Low-severity hygiene check — review during regular backlog grooming.' };
+  }
   switch (packKey) {
     case 'campaign':
-      return 'Risk: live campaign banner, copy, or pricing may ship with outdated promotion terms.';
+      return { appearance, text: 'Live campaign banner, copy, or pricing may ship with outdated promotion terms.' };
     case 'mold-eco':
-      return 'Risk: tooling or CNC machining against a superseded drawing revision can cause scrap and rework.';
+      return { appearance, text: 'Tooling or CNC machining against a superseded drawing revision can cause scrap and rework.' };
     case 'print-proof':
-      return 'Risk: plate-making or printing against an older proof version risks full batch reprint cost.';
+      return { appearance, text: 'Plate-making or printing against an older proof version risks full batch reprint cost.' };
     case 'insurance':
-      return 'Risk: quoting or issuing documents under superseded policy terms creates compliance exposure.';
+      return { appearance, text: 'Quoting or issuing documents under superseded policy terms creates compliance exposure.' };
     default:
-      return 'Risk: work item is out of sync with the current requirement version.';
+      return { appearance, text: 'Work item is out of sync with the current requirement version.' };
   }
+}
+
+/** Client-side filter for the Drift findings table (query, severity, status, pack, requirementId). */
+export function filterFindings(findings, { query = '', severity = 'all', status = 'all', pack = 'all', requirementId = '' } = {}) {
+  const list = Array.isArray(findings) ? findings : [];
+  const q = String(query || '').trim().toLowerCase();
+  const reqFilter = String(requirementId || '').trim().toUpperCase();
+  return list.filter((f) => {
+    if (!f) return false;
+    if (severity && severity !== 'all' && f.severity !== severity) return false;
+    const st = f.status || 'open';
+    if (status && status !== 'all' && st !== status) return false;
+    if (pack && pack !== 'all' && (f.pack || 'core') !== pack) return false;
+    if (reqFilter && String(f.requirementId || '').toUpperCase() !== reqFilter) return false;
+    if (q) {
+      const hay = [
+        f.workItemKey,
+        f.requirementId,
+        f.title,
+        f.ruleId,
+        packShortLabel(f.pack),
+        ...(Array.isArray(f.evidence) ? f.evidence.map((e) => `${e?.field || ''} ${formatFieldName(e?.field)} ${displayValue(e?.expected)} ${displayValue(e?.actual)}`) : []),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
 }
 
 /**
@@ -490,6 +641,7 @@ export function structuredEvidenceRows(evidence) {
   const items = Array.isArray(evidence) ? evidence.filter(isEvidenceItem) : [];
   return items.map((ev) => ({
     field: typeof ev.field === 'string' && ev.field ? ev.field : 'Value',
+    fieldLabel: formatFieldName(ev.field),
     builtAgainst: displayValue(ev.actual),
     nowRequired: displayValue(ev.expected),
     changedAt: formatTimestamp(ev.changedAt),
@@ -500,8 +652,44 @@ export function structuredEvidenceRows(evidence) {
 }
 
 function csvCell(v) {
-  const s = String(v == null ? '' : v);
+  let s = String(v == null ? '' : v);
+  // Neutralize CSV formula injection (CWE-1236) including leading whitespace/control chars.
+  if (/^[\t\r\n ]*[=+\-@]/.test(s) || /^[\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function mdCell(v) {
+  return String(v == null ? '' : v)
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/[\\|[\]<>`]/g, (ch) => `\\${ch}`);
+}
+
+function suggestAuditAction(f) {
+  if (f && typeof f.suggestedFix === 'string' && f.suggestedFix.trim()) return f.suggestedFix.trim();
+  const firstEv = Array.isArray(f && f.evidence) ? f.evidence.find(isEvidenceItem) : null;
+  const fieldText = firstEv && firstEv.field ? formatFieldName(firstEv.field) : null;
+  const item = (f && f.workItemKey) || 'the work item';
+  const req = (f && f.requirementId) || 'the latest brief';
+  switch (f && f.ruleId) {
+    case 'ORPHAN_WORK_ITEM':
+      return `Link ${item} to a requirement or add label no-req.`;
+    case 'UNCOVERED_REQUIREMENT':
+      return `Create or link a Jira work item covering ${req}.`;
+    case 'DANGLING_LINK':
+      return `Relink ${item} to an active requirement ID.`;
+    case 'DONE_BUT_DEPRECATED':
+      return `Review completed work on ${item} against deprecated ${req}.`;
+    case 'CAMPAIGN_CREATIVE_STALE':
+    case 'SUPERSEDED_REVISION':
+    case 'UNAPPROVED_PROOF_IN_PRODUCTION':
+    case 'TERMS_NOT_EFFECTIVE':
+    case 'KEY_FIELD_MISMATCH':
+      return fieldText ? `Update ${item} to match ${req} (${fieldText}).` : `Align ${item} with ${req}.`;
+    default:
+      return `Review ${item} against ${req} and create a follow-up task if needed.`;
+  }
 }
 
 /** Generate a clean Markdown audit report ready to paste into Confluence, Notion, or email. */
@@ -509,20 +697,51 @@ export function formatAuditMarkdown({ projectKey, score, lastScanAt, findings })
   const list = Array.isArray(findings) ? findings : [];
   const scoreLine = score && typeof score.value === 'number' ? `${score.value}/100 (${score.label || ''})` : 'N/A';
   const scanLine = formatTimestamp(lastScanAt) || 'Not scanned yet';
+  const counts = severityCounts(list);
+  const active = list.filter((f) => f && f.status !== 'resolved');
+  const affectedReqs = new Set(active.map((f) => f.requirementId).filter(Boolean));
+  const affectedItems = new Set(active.map((f) => f.workItemKey).filter(Boolean));
+  const topRisks = [...active]
+    .sort((a, b) => severityRank(a.severity) - severityRank(b.severity))
+    .slice(0, 3);
   const lines = [
-    `# Drift Ledger Audit Report — ${projectKey || 'Project'}`,
+    `# Drift Ledger Audit Report — ${mdCell(projectKey || 'Project')}`,
     '',
     `- **Drift Score:** ${scoreLine}`,
     `- **Last scan:** ${scanLine}`,
     `- **Total findings:** ${list.length}`,
     '',
-    '| Severity | Status | Pack | Requirement | Work Item | Summary | Evidence |',
-    '|---|---|---|---|---|---|---|',
+    '## Executive Summary',
+    '',
+    `- **Severity breakdown:** ${counts.high} High · ${counts.medium} Medium · ${counts.low} Low (${active.length} active)`,
+    `- **Blast radius:** ${affectedReqs.size} requirement(s) across ${affectedItems.size} work item(s)`,
   ];
+  if (topRisks.length) {
+    lines.push('- **Top priorities:**');
+    for (const f of topRisks) {
+      const firstEv = formatEvidenceLines(f.evidence)[0];
+      const who = [f.workItemKey, f.requirementId].filter(Boolean).join(' ↔ ') || 'Project';
+      lines.push(
+        `  - [${severityLabel(f.severity)}] **${mdCell(who)}** — ${mdCell(f.title || formatRuleLabel(f.ruleId))}${firstEv ? ` (${mdCell(firstEv)})` : ''}`,
+      );
+    }
+  } else {
+    lines.push('- **Status:** All tracked work items are in sync.');
+  }
+  lines.push(
+    '',
+    '| Severity | Status | Pack | Requirement | Work Item | Assignee | Summary | Evidence | Recommended Action |',
+    '|---|---|---|---|---|---|---|---|---|',
+  );
   for (const f of list) {
-    const evSummary = formatEvidenceLines(f.evidence).join('; ').replace(/\|/g, '\\|');
+    const evSummary = mdCell(formatEvidenceLines(f.evidence).join('; '));
+    const workParts = [f.workItemKey || '—'];
+    if (f.workItemSummary) workParts.push(f.workItemSummary);
+    if (f.workItemStatus) workParts.push(`(${f.workItemStatus})`);
+    const workCell = mdCell(workParts.join(' '));
+    const assigneeCell = mdCell(f.workItemAssignee || 'Unassigned');
     lines.push(
-      `| ${severityLabel(f.severity)} | ${findingStatusLabel(f.status)} | ${packShortLabel(f.pack)} | ${f.requirementId || '—'} | ${f.workItemKey || '—'} | ${String(f.title || f.ruleId || '').replace(/\|/g, '\\|')} | ${evSummary} |`,
+      `| ${severityLabel(f.severity)} | ${findingStatusLabel(f.status)} | ${packShortLabel(f.pack)} | ${mdCell(f.requirementId || '—')} | ${workCell} | ${assigneeCell} | ${mdCell(f.title || formatRuleLabel(f.ruleId))} | ${evSummary} | ${mdCell(suggestAuditAction(f))} |`,
     );
   }
   return lines.join('\n');
@@ -531,7 +750,22 @@ export function formatAuditMarkdown({ projectKey, score, lastScanAt, findings })
 /** Generate RFC-4180 CSV export of current drift findings for spreadsheets & compliance archives. */
 export function formatAuditCsv(findings) {
   const list = Array.isArray(findings) ? findings : [];
-  const header = ['FindingID', 'Severity', 'Status', 'Pack', 'RuleID', 'RequirementID', 'WorkItemKey', 'Title', 'Evidence', 'SourceURL'];
+  const header = [
+    'FindingID',
+    'Severity',
+    'Status',
+    'Pack',
+    'RuleID',
+    'RequirementID',
+    'WorkItemKey',
+    'Title',
+    'Evidence',
+    'SourceURL',
+    'WorkItemSummary',
+    'WorkItemStatus',
+    'WorkItemAssignee',
+    'RecommendedAction',
+  ];
   const rows = [header.join(',')];
   for (const f of list) {
     const evText = formatEvidenceLines(f.evidence).join(' ; ');
@@ -548,6 +782,10 @@ export function formatAuditCsv(findings) {
         f.title || '',
         evText,
         urls.join(' '),
+        f.workItemSummary || '',
+        f.workItemStatus || '',
+        f.workItemAssignee || '',
+        suggestAuditAction(f),
       ]
         .map(csvCell)
         .join(','),

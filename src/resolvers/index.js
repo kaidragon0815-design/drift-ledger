@@ -7,6 +7,7 @@
 const ResolverModule = require('@forge/resolver');
 const { createService } = require('../service');
 const { assertProjectKey, assertIssueKey, projectKeyOf } = require('../adapters/jira');
+const { sanitizeMessage } = require('../errors');
 const { withTiming } = require('../timing');
 
 const Resolver = ResolverModule.default || ResolverModule;
@@ -19,10 +20,11 @@ const Resolver = ResolverModule.default || ResolverModule;
 function projectKeyFrom(payload, context) {
   const ext = (context && context.extension) || {};
   const ctxKey = (ext.project && ext.project.key) || projectKeyOf(ext.issue && ext.issue.key) || null;
-  const given = payload && payload.projectKey ? String(payload.projectKey) : null;
+  const given = payload && payload.projectKey ? String(payload.projectKey).trim().toUpperCase() : null;
   if (ctxKey) {
-    if (given && given !== ctxKey) throw new Error(`projectKey ${clipKey(given)} does not match the current project ${ctxKey}`);
-    return assertProjectKey(ctxKey);
+    const normCtx = String(ctxKey).trim().toUpperCase();
+    if (given && given !== normCtx) throw new Error(`projectKey ${clipKey(given)} does not match the current project ${normCtx}`);
+    return assertProjectKey(normCtx);
   }
   return given ? assertProjectKey(given) : null;
 }
@@ -31,14 +33,17 @@ function issueKeyFrom(payload, context) {
   const ext = (context && context.extension) || {};
   const ctxIssue = (ext.issue && ext.issue.key) || null;
   const ctxProject = (ext.project && ext.project.key) || null;
-  const given = payload && payload.issueKey ? String(payload.issueKey) : null;
+  const given = payload && payload.issueKey ? String(payload.issueKey).trim().toUpperCase() : null;
   if (ctxIssue) {
-    if (given && given !== ctxIssue) throw new Error(`issueKey ${clipKey(given)} does not match the current issue ${ctxIssue}`);
-    return assertIssueKey(ctxIssue);
+    const normIssue = String(ctxIssue).trim().toUpperCase();
+    if (given && given !== normIssue) throw new Error(`issueKey ${clipKey(given)} does not match the current issue ${normIssue}`);
+    return assertIssueKey(normIssue);
   }
   if (!given) return null;
   const key = assertIssueKey(given);
-  if (ctxProject && projectKeyOf(key) !== ctxProject) throw new Error(`issueKey ${key} is not in the current project ${ctxProject}`);
+  if (ctxProject && projectKeyOf(key) !== String(ctxProject).trim().toUpperCase()) {
+    throw new Error(`issueKey ${key} is not in the current project ${ctxProject}`);
+  }
   return key;
 }
 
@@ -58,16 +63,27 @@ function buildHandlers(serviceFactory = () => createService()) {
     getRequirementHistory: async ({ payload, context, svc }) => svc().getRequirementHistory({ projectKey: projectKeyFrom(payload, context) }),
     getIssueTrace: async ({ payload, context, svc }) => svc().getIssueTrace({ issueKey: issueKeyFrom(payload, context) }),
     acknowledgeFinding: async ({ payload, context, svc }) =>
-      svc().acknowledgeFinding({ projectKey: projectKeyFrom(payload, context), findingId: payload && payload.findingId, note: payload && payload.note }, who(context)),
+      svc().acknowledgeFinding(
+        {
+          projectKey: projectKeyFrom(payload, context),
+          findingId: payload && payload.findingId,
+          workItemKey: payload && payload.workItemKey,
+          note: payload && payload.note,
+        },
+        who(context),
+      ),
     saveConfig: async ({ payload, context, svc }) =>
-      svc().saveConfig({
-        projectKey: projectKeyFrom(payload, context),
-        confluencePageIds: payload && payload.confluencePageIds,
-        notionDatabaseId: payload && payload.notionDatabaseId,
-        packs: payload && payload.packs,
-        watchedFields: payload && payload.watchedFields,
-        autoScan: payload && payload.autoScan,
-      }),
+      svc().saveConfig(
+        {
+          projectKey: projectKeyFrom(payload, context),
+          confluencePageIds: payload && payload.confluencePageIds,
+          notionDatabaseId: payload && payload.notionDatabaseId,
+          packs: payload && payload.packs,
+          watchedFields: payload && payload.watchedFields,
+          autoScan: payload && payload.autoScan,
+        },
+        who(context),
+      ),
     loadDemo: async ({ payload, context, svc }) =>
       svc().loadDemo(
         {
@@ -75,6 +91,7 @@ function buildHandlers(serviceFactory = () => createService()) {
           scenario: (payload && payload.scenario) || 'all',
           phase: payload && payload.phase,
           dryRun: !(payload && payload.dryRun === false),
+          confirm: payload && payload.confirm,
         },
         who(context),
       ),
@@ -92,18 +109,51 @@ function buildHandlers(serviceFactory = () => createService()) {
     linkRequirement: async ({ payload, context, svc }) =>
       svc().linkRequirement({ issueKey: issueKeyFrom(payload, context), requirementId: payload && payload.requirementId }, who(context)),
     createFixTask: async ({ payload, context, svc }) =>
-      svc().createFixTask({ projectKey: projectKeyFrom(payload, context), findingId: payload && payload.findingId }, who(context)),
+      svc().createFixTask(
+        {
+          projectKey: projectKeyFrom(payload, context),
+          findingId: payload && payload.findingId,
+          workItemKey: payload && payload.workItemKey,
+        },
+        who(context),
+      ),
     resetDemo: async ({ payload, context, svc }) => svc().resetDemo({ projectKey: projectKeyFrom(payload, context), confirm: payload && payload.confirm }),
+    clearProjectData: async ({ payload, context, svc }) =>
+      svc().clearProjectData({
+        projectKey: projectKeyFrom(payload, context),
+        confirm: payload && payload.confirm,
+        clearLinks: Boolean(payload && payload.clearLinks),
+      }),
     // Admin page (Jira admins only; the service checks ADMINISTER as the calling user before anything else).
     // The Notion token is accepted here but never returned, logged or echoed in an error.
     getAdminSettings: async ({ svc }) => svc().getAdminSettings(),
-    saveNotionToken: async ({ payload, context, svc }) => svc().saveNotionToken({ token: payload && payload.token }, who(context)),
+    saveNotionToken: async ({ payload, context, svc }) =>
+      svc().saveNotionToken(
+        { token: payload && payload.token, verify: Boolean(payload && payload.verify), allowedProjects: payload && payload.allowedProjects },
+        who(context),
+      ),
+    saveAdminPolicy: async ({ payload, svc }) => svc().saveAdminPolicy({ allowedProjects: payload && payload.allowedProjects }),
     clearNotionToken: async ({ svc }) => svc().clearNotionToken(),
-    testNotionConnection: async ({ payload, svc }) => svc().testNotionConnection({ databaseId: payload && payload.databaseId }),
+    testNotionConnection: async ({ payload, svc }) =>
+      svc().testNotionConnection({ databaseId: payload && payload.databaseId, setAsDefault: Boolean(payload && payload.setAsDefault) }),
   };
   // One service per call; each call logs exactly one timing line ({fn, ok, totalMs, steps}) when it settles.
   return Object.fromEntries(
-    Object.entries(handlers).map(([name, fn]) => [name, (req) => withTiming(name, serviceFactory, (svc) => fn({ ...req, svc }))]),
+    Object.entries(handlers).map(([name, fn]) => [
+      name,
+      (req) =>
+        withTiming(name, serviceFactory, async (svc) => {
+          try {
+            return await fn({ ...req, svc });
+          } catch (e) {
+            const msg = sanitizeMessage(e);
+            if (e && e.message === msg) throw e;
+            const safeErr = new Error(msg);
+            if (e && typeof e.code === 'string') safeErr.code = e.code;
+            throw safeErr;
+          }
+        }),
+    ]),
   );
 }
 

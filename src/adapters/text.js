@@ -12,7 +12,7 @@ function decodeEntities(s) {
   return String(s).replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, code) => {
     if (code[0] === '#') {
       const n = code[1].toLowerCase() === 'x' ? parseInt(code.slice(2), 16) : parseInt(code.slice(1), 10);
-      return Number.isFinite(n) ? String.fromCodePoint(n) : m;
+      return Number.isInteger(n) && n >= 0 && n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff) ? String.fromCodePoint(n) : m;
     }
     const v = ENTITIES[code.toLowerCase()];
     return v === undefined ? m : v;
@@ -65,6 +65,26 @@ function coerceCell(fieldKey, value) {
   return s;
 }
 
+const FORBIDDEN_FIELD_KEYS = new Set([
+  '__proto__',
+  'prototype',
+  'constructor',
+  'toString',
+  'valueOf',
+  'hasOwnProperty',
+  'isPrototypeOf',
+  'propertyIsEnumerable',
+  'toLocaleString',
+]);
+
+const MAX_FIELD_STRING_LEN = 4000;
+
+function boundFieldValue(val) {
+  if (typeof val === 'string') return val.length > MAX_FIELD_STRING_LEN ? val.slice(0, MAX_FIELD_STRING_LEN) : val;
+  if (Array.isArray(val)) return val.slice(0, 100).map((x) => (typeof x === 'string' && x.length > 500 ? x.slice(0, 500) : x));
+  return val;
+}
+
 /**
  * Convert table rows ({header:[string], rows:[[cell]]}) into requirement objects.
  * Cells may be strings or string arrays (list items).
@@ -72,25 +92,28 @@ function coerceCell(fieldKey, value) {
 function rowsToRequirements(header, rows, base) {
   const keys = header.map((h) => {
     const k = toFieldKey(Array.isArray(h) ? h.join(' ') : h);
-    return SPECIAL[k] || k;
+    const mapped = SPECIAL[k] || k;
+    return FORBIDDEN_FIELD_KEYS.has(mapped) ? '' : mapped;
   });
   const out = [];
-  for (const row of rows) {
+  for (const row of (rows || []).slice(0, 500)) {
     const rec = { fields: {}, acceptance: [] };
     keys.forEach((k, i) => {
       const cell = row[i] === undefined ? '' : row[i];
-      if (!k) return;
+      if (!k || FORBIDDEN_FIELD_KEYS.has(k)) return;
       if (k === 'id' || k === 'title' || k === 'pack' || k === 'status') {
-        rec[k] = (Array.isArray(cell) ? cell.join(' ') : String(cell)).replace(/\s+/g, ' ').trim();
+        rec[k] = (Array.isArray(cell) ? cell.join(' ') : String(cell)).replace(/\s+/g, ' ').trim().slice(0, 500);
       } else if (k === 'version') {
         const v = parseInt(String(Array.isArray(cell) ? cell[0] : cell).replace(/^v/i, ''), 10);
         if (Number.isFinite(v)) rec.version = v;
       } else if (k === 'acceptance') {
         const list = Array.isArray(cell) ? cell : String(cell).split(/\s*(?:\n|;)\s*/);
-        rec.acceptance = list.map((a) => String(a).trim()).filter(Boolean);
+        rec.acceptance = list.map((a) => String(a).trim().slice(0, 1000)).filter(Boolean).slice(0, 100);
       } else {
-        const val = coerceCell(k, cell);
-        if (val !== '' && !(Array.isArray(val) && val.length === 0)) rec.fields[k] = val;
+        const val = boundFieldValue(coerceCell(k, cell));
+        if (val !== '' && !(Array.isArray(val) && val.length === 0)) {
+          Object.defineProperty(rec.fields, k, { value: val, enumerable: true, writable: true, configurable: true });
+        }
       }
     });
     if (!rec.id || !/^REQ-[A-Za-z0-9_-]+$/i.test(rec.id)) continue;
@@ -113,4 +136,4 @@ function rowsToRequirements(header, rows, base) {
   return out;
 }
 
-module.exports = { decodeEntities, toFieldKey, coerceCell, rowsToRequirements, LIST_FIELDS, STRING_FIELDS };
+module.exports = { decodeEntities, toFieldKey, coerceCell, rowsToRequirements, LIST_FIELDS, STRING_FIELDS, FORBIDDEN_FIELD_KEYS };

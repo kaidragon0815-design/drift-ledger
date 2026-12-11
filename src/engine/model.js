@@ -38,19 +38,37 @@ function stableHash(input, length = 16) {
 /** Normalise a scalar/array value so that cosmetically different values compare equal. */
 function normalizeValue(value) {
   if (value === undefined || value === null) return '';
-  if (Array.isArray(value)) {
-    return value.map((v) => normalizeValue(v)).filter((v) => v !== '').sort().join('|');
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    if (Number.isNaN(ms)) return '\u0000nan';
+    return normalizeValue(new Date(ms).toISOString());
   }
-  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : '';
+  if (Array.isArray(value)) {
+    const items = value.map((v) => normalizeValue(v)).filter((v) => v !== '').sort();
+    return items.length ? `\u0000arr:${JSON.stringify(items)}` : '';
+  }
+  if (typeof value === 'number') {
+    if (Object.is(value, -0)) return '0';
+    if (Number.isNaN(value)) return '\u0000nan';
+    return Number.isFinite(value) ? String(value) : `\u0000inf:${value > 0 ? '+' : '-'}`;
+  }
   if (typeof value === 'boolean') return value ? 'true' : 'false';
   if (typeof value === 'object') {
-    return JSON.stringify(Object.keys(value).sort().map((k) => [k, normalizeValue(value[k])]));
+    return `\u0000obj:${JSON.stringify(Object.keys(value).sort().map((k) => [k, normalizeValue(value[k])]))}`;
   }
-  const s = String(value).replace(/\s+/g, ' ').trim();
+  const s = String(value).normalize('NFC').replace(/\s+/g, ' ').trim();
   // Strings are never coerced to Number: "2026.1" and "2026.10" (or "001" and "1") are different
-  // versions/identifiers. Only a trailing "%" on a canonical number is dropped ("20%" == 20).
-  const pct = /^(-?\d+(?:\.\d+)?)%$/.exec(s);
-  if (pct && isCanonicalNumber(pct[1])) return pct[1];
+  // versions/identifiers. Trailing "%" on numeric values ("20%", "20.0%", "20 %") normalises cleanly.
+  const pct = /^(-?\d+(?:\.\d+)?)\s*%$/.exec(s);
+  if (pct) {
+    const n = Number(pct[1]);
+    if (Number.isFinite(n)) return Object.is(n, -0) ? '0' : String(n);
+  }
+  // ISO timestamps aligned to UTC midnight (including Z, +00:00, +08:00, etc.) compare equal to YYYY-MM-DD.
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/.test(s)) {
+    const ms = Date.parse(s);
+    if (!Number.isNaN(ms) && ms % 86400000 === 0) return new Date(ms).toISOString().slice(0, 10);
+  }
   return s;
 }
 
@@ -68,7 +86,8 @@ function valuesEqual(a, b) {
 /** Human readable rendering of a value for evidence. */
 function displayValue(value) {
   if (value === undefined || value === null || value === '') return '(none)';
-  if (Array.isArray(value)) return value.join(', ');
+  if (Array.isArray(value)) return value.length ? value.join(', ') : '(none)';
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? '(invalid date)' : value.toISOString();
   if (typeof value === 'object') return JSON.stringify(value);
   return String(value);
 }
@@ -95,7 +114,7 @@ function normalizeRequirement(raw) {
   const status = String(r.status || 'active').toLowerCase() === 'deprecated' ? 'deprecated' : 'active';
   const version = Number.parseInt(r.version, 10);
   return {
-    id: String(r.id || '').trim(),
+    id: String(r.id || '').trim().toUpperCase(),
     source: SOURCES.includes(r.source) ? r.source : 'demo',
     sourceRef: r.sourceRef || null,
     title: r.title ? String(r.title) : '',
@@ -107,6 +126,7 @@ function normalizeRequirement(raw) {
     fields: r.fields && typeof r.fields === 'object' ? { ...r.fields } : {},
     acceptance: Array.isArray(r.acceptance) ? r.acceptance.map(String) : [],
     history: Array.isArray(r.history) ? r.history : [],
+    ...(r.fieldMeta && typeof r.fieldMeta === 'object' ? { fieldMeta: r.fieldMeta } : {}),
   };
 }
 
@@ -122,7 +142,7 @@ function normalizeWorkItem(raw) {
     statusChangedAt: w.statusChangedAt || null,
     assignee: w.assignee || null,
     dueDate: w.dueDate || null,
-    requirementId: w.requirementId || null,
+    requirementId: w.requirementId ? String(w.requirementId).trim().toUpperCase() || null : null,
     snapshot: snap
       ? {
           requirementVersion: Number.parseInt(snap.requirementVersion, 10) || 0,
@@ -149,7 +169,7 @@ function buildSnapshot(requirement, capturedAt) {
 }
 
 /** Construct a Finding with a stable id (hash of ruleId+reqId+itemKey+evidenceKey). */
-function makeFinding({ ruleId, severity, requirementId, workItemKey, title, evidence, detectedAt, evidenceKey, pack }) {
+function makeFinding({ ruleId, severity, requirementId, workItemKey, title, evidence, detectedAt, evidenceKey, pack, watched }) {
   const sev = SEVERITIES.includes(severity) ? severity : 'medium';
   const id = 'F-' + stableHash([ruleId, requirementId || '-', workItemKey || '-', evidenceKey || ''].join('|'), 12);
   return {
@@ -166,10 +186,12 @@ function makeFinding({ ruleId, severity, requirementId, workItemKey, title, evid
       changedAt: e.changedAt || null,
       changedBy: e.changedBy || null,
       source: e.source || null,
+      ...(e.watched ? { watched: true } : {}),
     })),
     detectedAt: detectedAt || null,
     status: 'open',
     pack: pack || 'core',
+    ...(watched ? { watched: true } : {}),
   };
 }
 

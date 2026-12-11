@@ -6,6 +6,46 @@
 
 const { displayValue } = require('./model');
 
+const FIELD_LABELS = {
+  offerPrice: 'Offer price',
+  discountPct: 'Discount (%)',
+  launchDate: 'Launch date',
+  skuList: 'SKU list',
+  channels: 'Channels',
+  claimCopy: 'Claim copy',
+  drawingRev: 'Drawing revision',
+  ecoNumber: 'ECO number',
+  material: 'Material spec',
+  tolerance: 'Tolerance',
+  approvedProofVersion: 'Approved proof version',
+  spotColor: 'Spot color',
+  dieline: 'Dieline',
+  quantity: 'Quantity',
+  termsVersion: 'Policy terms version',
+  effectiveDate: 'Effective date',
+  expiryDate: 'Expiry date',
+  coverageLimit: 'Coverage limit',
+  deductible: 'Deductible',
+  requirementVersion: 'Requirement version',
+  statusChangedAt: 'Work status changed',
+  snapshotCapturedAt: 'Baseline captured',
+  dueDate: 'Due date',
+  assignee: 'Assignee',
+  requirementId: 'Linked requirement',
+  requirementStatus: 'Requirement status',
+  linkedWorkItems: 'Linked work items',
+  acceptance: 'Acceptance criteria',
+};
+
+function labelForField(field) {
+  if (!field || typeof field !== 'string') return '';
+  if (FIELD_LABELS[field]) return FIELD_LABELS[field];
+  return field
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[_-]+/g, ' ')
+    .replace(/^./, (c) => c.toUpperCase());
+}
+
 function fmtWhen(e) {
   const parts = [];
   if (e.changedAt) parts.push(`on ${e.changedAt}`);
@@ -15,27 +55,31 @@ function fmtWhen(e) {
 }
 
 function evidenceLines(finding) {
-  return (finding.evidence || []).map(
-    (e) => `- ${e.field}: expected ${displayValue(e.expected)}, actual ${displayValue(e.actual)}${fmtWhen(e)}`,
-  );
+  return (finding.evidence || [])
+    .filter((e) => e && typeof e === 'object')
+    .map((e) => {
+      const f = labelForField(e.field);
+      const prefix = f ? `${f}: ` : '';
+      return `- ${prefix}built against ${displayValue(e.actual)} → now required ${displayValue(e.expected)}${fmtWhen(e)}`;
+    });
 }
 
 const TEMPLATES = {
   REQ_CHANGED_AFTER_START: {
     what: (f) => `Requirement ${f.requirementId} was revised after work item ${f.workItemKey} had already started or finished, so the work was built against an older version.`,
-    fix: (f) => `Review the diff between the versions of ${f.requirementId}, update ${f.workItemKey} (or re-link it to refresh its snapshot) and re-open it if rework is needed.`,
+    fix: (f) => `Review the diff between the versions of ${f.requirementId}, update ${f.workItemKey} (or re-link it to update its linked brief baseline) and re-open it if rework is needed.`,
   },
   KEY_FIELD_MISMATCH: {
     what: (f) => `A key field of requirement ${f.requirementId} no longer matches the value work item ${f.workItemKey} was built against.`,
-    fix: (f) => `Align ${f.workItemKey} with the current value in ${f.requirementId}, then re-link the requirement to capture a fresh snapshot.`,
+    fix: (f) => `Align ${f.workItemKey} with the current value in ${f.requirementId}, then re-link the requirement to capture a fresh linked brief baseline.`,
   },
   DONE_BUT_DEPRECATED: {
-    what: (f) => `Work item ${f.workItemKey} was completed, but requirement ${f.requirementId} has since been deprecated.`,
-    fix: (f) => `Confirm whether the output of ${f.workItemKey} should be withdrawn or re-linked to the requirement that replaced ${f.requirementId}.`,
+    what: (f) => `Work item ${f.workItemKey} is built against requirement ${f.requirementId}, which has since been deprecated.`,
+    fix: (f) => `Confirm whether the output of ${f.workItemKey} should be paused/withdrawn or re-linked to the requirement that replaced ${f.requirementId}.`,
   },
   ORPHAN_WORK_ITEM: {
     what: (f) => `Work item ${f.workItemKey} is not linked to any requirement, so drift cannot be tracked for it.`,
-    fix: (f) => `Link ${f.workItemKey} to its requirement, or add the label "no-req" if it intentionally has none.`,
+    fix: (f) => `Link ${f.workItemKey} to its requirement, or add the Jira label "no-req" if this item does not require brief tracking.`,
   },
   UNCOVERED_REQUIREMENT: {
     what: (f) => `Active requirement ${f.requirementId} has no linked work items, so nobody is tracked as delivering it.`,
@@ -43,7 +87,7 @@ const TEMPLATES = {
   },
   ACCEPTANCE_CHANGED: {
     what: (f) => `The acceptance criteria of requirement ${f.requirementId} changed after work item ${f.workItemKey} was linked.`,
-    fix: (f) => `Re-check ${f.workItemKey} against the new acceptance criteria and re-link to capture the new snapshot.`,
+    fix: (f) => `Re-check ${f.workItemKey} against the new acceptance criteria and re-link to update the linked brief baseline.`,
   },
   DANGLING_LINK: {
     what: (f) => `Work item ${f.workItemKey} is linked to requirement ${f.requirementId}, but no configured source contains that requirement any more, so its drift cannot be checked.`,
@@ -87,4 +131,32 @@ function explain(finding) {
   return lines.join('\n');
 }
 
-module.exports = { explain, suggestFix, TEMPLATES };
+/** Structured deterministic proof chain for Rovo/MCP and audit traceability (zero LLM). */
+function proofChain(finding) {
+  if (!finding || !finding.ruleId) return null;
+  const t = TEMPLATES[finding.ruleId];
+  return {
+    proofMode: 'deterministic',
+    ruleId: finding.ruleId,
+    pack: finding.pack || 'core',
+    severity: finding.severity || 'medium',
+    requirementId: finding.requirementId || null,
+    workItemKey: finding.workItemKey || null,
+    what: t ? t.what(finding) : `Rule ${finding.ruleId} detected drift.`,
+    facts: (finding.evidence || [])
+      .filter((e) => e && typeof e === 'object')
+      .map((e) => ({
+        field: e.field || null,
+        fieldLabel: labelForField(e.field) || null,
+        builtAgainst: displayValue(e.actual),
+        nowRequired: displayValue(e.expected),
+        changedAt: e.changedAt || null,
+        changedBy: e.changedBy || null,
+        source: e.source || null,
+        url: e.url || null,
+      })),
+    suggestedFix: suggestFix(finding),
+  };
+}
+
+module.exports = { explain, suggestFix, proofChain, TEMPLATES };

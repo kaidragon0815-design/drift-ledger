@@ -1,13 +1,15 @@
 /**
- * Drift Ledger — core deterministic drift rules R1–R6 (pure JS, no Forge imports).
+ * Drift Ledger — core deterministic drift rules R1–R7 (pure JS, no Forge imports).
  * Created 2026-12-06.
  *
  * Each rule is a pure function (ctx) => Finding[] where ctx comes from context.buildContext().
  */
 'use strict';
 
-const { RULE_IDS, makeFinding, valuesEqual, hashAcceptance, toTime, displayValue } = require('./model');
-const { linkedPairs, packFor, severityFor, fieldChange } = require('./context');
+const { RULE_IDS, makeFinding, normalizeValue, valuesEqual, hashAcceptance, toTime, displayValue } = require('./model');
+const { linkedPairs, packFor, severityFor, fieldChange, isSet, toCamelKey, isFutureMoldEco, isHistoricalValidInsurance } = require('./context');
+
+const hasOwn = (obj, k) => Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, k);
 
 /** R1 REQ_CHANGED_AFTER_START: requirement re-versioned after work started/finished. */
 function reqChangedAfterStart(ctx) {
@@ -15,11 +17,27 @@ function reqChangedAfterStart(ctx) {
   const out = [];
   for (const { item, req, pack } of linkedPairs(ctx)) {
     if (item.statusCategory !== 'indeterminate' && item.statusCategory !== 'done') continue;
+    if (isFutureMoldEco(req, ctx.now).isFuture) continue;
+    if (isHistoricalValidInsurance(req, item, ctx.now)) continue;
     const snapVersion = item.snapshot ? item.snapshot.requirementVersion : 0;
     if (!(req.version > snapVersion)) continue;
     const reqT = toTime(req.updatedAt);
-    const itemT = toTime(item.statusChangedAt);
-    if (!(reqT > itemT)) continue;
+    const capT = item.snapshot ? toTime(item.snapshot.capturedAt) : NaN;
+    const statusT = toTime(item.statusChangedAt);
+    // For Done items, statusChangedAt reflects completion rather than start; take the earlier of
+    // snapshot capture vs. statusChangedAt so changing a spec after work started never hides behind Done.
+    // For In Progress items, statusChangedAt is the actual start timestamp.
+    const workT =
+      item.statusCategory === 'done'
+        ? !Number.isNaN(capT) && !Number.isNaN(statusT)
+          ? Math.min(capT, statusT)
+          : !Number.isNaN(capT)
+            ? capT
+            : statusT
+        : statusT;
+    if (!(reqT > workT)) continue;
+    const usedSnapshotCapture = item.statusCategory === 'done' && !Number.isNaN(capT) && workT === capT;
+    const workAt = usedSnapshotCapture ? item.snapshot.capturedAt : item.statusChangedAt;
     const fallback = item.statusCategory === 'done' ? 'high' : 'medium';
     out.push(
       makeFinding({
@@ -41,10 +59,10 @@ function reqChangedAfterStart(ctx) {
             source: req.source,
           },
           {
-            field: 'statusChangedAt',
+            field: usedSnapshotCapture ? 'snapshotCapturedAt' : 'statusChangedAt',
             expected: `before ${req.updatedAt}`,
-            actual: item.statusChangedAt,
-            changedAt: item.statusChangedAt,
+            actual: workAt,
+            changedAt: workAt,
             changedBy: item.assignee,
             source: 'jira',
           },
@@ -55,42 +73,91 @@ function reqChangedAfterStart(ctx) {
   return out;
 }
 
-function isSet(v) {
-  return !(v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0));
-}
-
 /** R2 KEY_FIELD_MISMATCH: a pack key field (or dueDate / owner) differs from what the item was built against. */
 function keyFieldMismatch(ctx) {
   const ruleId = RULE_IDS.R2;
   const out = [];
+  const watched = Array.isArray(ctx.watchedFields) ? ctx.watchedFields : [];
+  const watchedLower = new Set();
+  for (const w of watched) {
+    watchedLower.add(String(w).toLowerCase());
+    const camel = toCamelKey(w);
+    if (camel) watchedLower.add(camel.toLowerCase());
+  }
+  const isWatched = (f) => Boolean(f) && (watchedLower.has(String(f).toLowerCase()) || watchedLower.has(toCamelKey(f).toLowerCase()));
+
   for (const { item, req, pack } of linkedPairs(ctx)) {
-    const snapFields = (item.snapshot && item.snapshot.fields) || {};
-    const watched = Array.isArray(ctx.watchedFields) ? ctx.watchedFields : [];
-    const watchedSet = new Set(watched);
-    // Core pack: every field on either side; named packs: pack keyFields + project custom watchedFields.
-    const keyFields = Array.isArray(pack.keyFields)
-      ? [...new Set([...pack.keyFields, ...watched])]
-      : [...new Set([...Object.keys(req.fields), ...Object.keys(snapFields), ...watched])];
+    if (!item.snapshot) continue;
+    const snapFields = item.snapshot.fields || {};
+    const lowerKeyToActual = new Map();
+    for (const k of [...Object.keys(snapFields), ...Object.keys(req.fields)]) {
+      const kl = k.toLowerCase();
+      if (!lowerKeyToActual.has(kl)) lowerKeyToActual.set(kl, k);
+      const ck = toCamelKey(k).toLowerCase();
+      if (ck && !lowerKeyToActual.has(ck)) lowerKeyToActual.set(ck, k);
+    }
+    const matchedWatchedKeys = [];
+    for (const w of watched) {
+      const wl = String(w).toLowerCase();
+      const wc = toCamelKey(w).toLowerCase();
+      const actual =
+        (hasOwn(req.fields, w) || hasOwn(snapFields, w) ? w : null) ||
+        lowerKeyToActual.get(wl) ||
+        (wc && lowerKeyToActual.get(wc)) ||
+        null;
+      if (actual) matchedWatchedKeys.push(actual);
+    }
+    const baseFields = Array.isArray(pack.keyFields)
+      ? pack.keyFields
+      : [...new Set([...Object.keys(req.fields), ...Object.keys(snapFields)])];
+    const keyFields = [...new Set([...baseFields, ...matchedWatchedKeys])];
+
+    // Effective-date suppression for mold-eco (future/invalid revEffectiveDate) & insurance (case before effectiveDate).
+    const skipFields = new Set();
+    const ecoDate = isFutureMoldEco(req, ctx.now);
+    if (ecoDate.isFuture) {
+      skipFields.add('drawingRev');
+      skipFields.add('ecoNumber');
+      skipFields.add('material');
+      skipFields.add('tolerance');
+      skipFields.add('revEffectiveDate');
+    } else if (ecoDate.isInvalidDate) {
+      // Align with mold-eco pack: unparseable effective date suppresses revision/ECO mismatch rather than firing inconsistently.
+      skipFields.add('drawingRev');
+      skipFields.add('ecoNumber');
+    }
+    if (req.pack === 'insurance' && isSet(req.fields.effectiveDate) && isSet(req.fields.termsVersion) && isSet(snapFields.termsVersion)) {
+      const effT = toTime(req.fields.effectiveDate);
+      const caseT = toTime(item.dueDate || item.statusChangedAt || ctx.now);
+      if (!Number.isNaN(effT) && !Number.isNaN(caseT) && !valuesEqual(req.fields.termsVersion, snapFields.termsVersion) && effT > caseT) {
+        skipFields.add('termsVersion');
+        skipFields.add('effectiveDate');
+        skipFields.add('coverageLimit');
+        skipFields.add('deductible');
+      }
+    }
+
     const checks = [];
     for (const field of keyFields) {
-      if (field === 'dueDate' || field === (pack.ownerField || '')) continue;
+      if (field === 'dueDate' || field === (pack.ownerField || '') || skipFields.has(field)) continue;
       // Skip only when the field is absent on BOTH sides; a missing side compares as null (added/removed field).
-      if (!(field in req.fields) && !(field in snapFields)) continue;
-      const expected = field in req.fields ? req.fields[field] : null;
-      const actual = field in snapFields ? snapFields[field] : null;
+      if (!hasOwn(req.fields, field) && !hasOwn(snapFields, field)) continue;
+      const expected = hasOwn(req.fields, field) ? req.fields[field] : null;
+      const actual = hasOwn(snapFields, field) ? snapFields[field] : null;
       if (!valuesEqual(expected, actual)) {
-        checks.push({ field, expected, actual, source: req.source, ...fieldChange(req, field) });
+        checks.push({ field, expected, actual, source: req.source, watched: isWatched(field), ...fieldChange(req, field) });
       }
     }
     // A requirement-mandated due date / owner must be set on the Jira item; an empty Jira field is a mismatch.
-    if (isSet(req.fields.dueDate) && !valuesEqual(req.fields.dueDate, item.dueDate)) {
-      checks.push({ field: 'dueDate', expected: req.fields.dueDate, actual: item.dueDate || null, source: 'jira', ...fieldChange(req, 'dueDate') });
+    if (!skipFields.has('dueDate') && isSet(req.fields.dueDate) && !valuesEqual(req.fields.dueDate, item.dueDate)) {
+      checks.push({ field: 'dueDate', expected: req.fields.dueDate, actual: item.dueDate || null, source: 'jira', watched: isWatched('dueDate'), ...fieldChange(req, 'dueDate') });
     }
-    if (pack.ownerField && isSet(req.fields[pack.ownerField]) && !valuesEqual(req.fields[pack.ownerField], item.assignee)) {
-      checks.push({ field: 'assignee', expected: req.fields[pack.ownerField], actual: item.assignee || null, source: 'jira', ...fieldChange(req, pack.ownerField) });
+    if (pack.ownerField && !skipFields.has(pack.ownerField) && isSet(req.fields[pack.ownerField]) && !valuesEqual(req.fields[pack.ownerField], item.assignee)) {
+      checks.push({ field: 'assignee', expected: req.fields[pack.ownerField], actual: item.assignee || null, source: 'jira', watched: isWatched(pack.ownerField), ...fieldChange(req, pack.ownerField) });
     }
     for (const c of checks) {
-      const sev = watchedSet.has(c.field) ? 'high' : severityFor(pack, ruleId, c.field, 'medium');
+      const elevated = c.watched || isWatched(c.field) || (c.field === 'assignee' && isWatched(pack.ownerField));
+      const sev = elevated ? 'high' : severityFor(pack, ruleId, c.field, 'medium');
       out.push(
         makeFinding({
           ruleId,
@@ -99,9 +166,10 @@ function keyFieldMismatch(ctx) {
           workItemKey: item.key,
           pack: req.pack,
           title: `${item.key} ${c.field} is ${displayValue(c.actual)} but ${req.id} now says ${displayValue(c.expected)}`,
-          evidenceKey: `${c.field}=${JSON.stringify(c.expected)}`,
+          evidenceKey: `${c.field}=${normalizeValue(c.expected)}`,
           detectedAt: ctx.now,
           evidence: [c],
+          ...(elevated ? { watched: true } : {}),
         }),
       );
     }
@@ -109,12 +177,14 @@ function keyFieldMismatch(ctx) {
   return out;
 }
 
-/** R3 DONE_BUT_DEPRECATED: item completed against a requirement that is now deprecated. */
+/** R3 DONE_BUT_DEPRECATED: item completed (or in-progress for industry packs) against a deprecated requirement. */
 function doneButDeprecated(ctx) {
   const ruleId = RULE_IDS.R3;
   const out = [];
   for (const { item, req, pack } of linkedPairs(ctx)) {
-    if (item.statusCategory !== 'done' || req.status !== 'deprecated') continue;
+    if (req.status !== 'deprecated') continue;
+    const isIndustryInProgress = req.pack !== 'core' && item.statusCategory === 'indeterminate';
+    if (item.statusCategory !== 'done' && !isIndustryInProgress) continue;
     out.push(
       makeFinding({
         ruleId,
@@ -122,7 +192,10 @@ function doneButDeprecated(ctx) {
         requirementId: req.id,
         workItemKey: item.key,
         pack: req.pack,
-        title: `${item.key} is done but ${req.id} is deprecated`,
+        title:
+          item.statusCategory === 'done'
+            ? `${item.key} is done but ${req.id} is deprecated`
+            : `${item.key} is in progress against deprecated ${req.id}`,
         evidenceKey: 'deprecated',
         detectedAt: ctx.now,
         evidence: [
@@ -142,7 +215,7 @@ function orphanWorkItem(ctx) {
     if (item.requirementId) continue;
     if (item.labels.some((l) => l.toLowerCase() === 'no-req')) continue;
     // Our own fix tasks are intentionally unlinked.
-    if (item.labels.includes('drift-ledger-fix')) continue;
+    if (item.labels.some((l) => l.toLowerCase() === 'drift-ledger-fix')) continue;
     const core = packFor(ctx, null);
     out.push(
       makeFinding({
@@ -196,6 +269,8 @@ function acceptanceChanged(ctx) {
   const out = [];
   for (const { item, req, pack } of linkedPairs(ctx)) {
     if (!item.snapshot || !item.snapshot.acceptanceHash) continue;
+    if (isFutureMoldEco(req, ctx.now).isFuture) continue;
+    if (isHistoricalValidInsurance(req, item, ctx.now)) continue;
     const current = hashAcceptance(req.acceptance);
     if (current === item.snapshot.acceptanceHash) continue;
     const fallback = item.statusCategory === 'done' ? 'high' : 'medium';
@@ -213,7 +288,7 @@ function acceptanceChanged(ctx) {
           {
             field: 'acceptance',
             expected: req.acceptance.join(' | '),
-            actual: item.snapshot.acceptance ? item.snapshot.acceptance.join(' | ') : `hash ${item.snapshot.acceptanceHash}`,
+            actual: item.snapshot.acceptance ? item.snapshot.acceptance.join(' | ') : 'Previous brief version (text not captured)',
             changedAt: req.updatedAt,
             changedBy: req.updatedBy,
             source: req.source,

@@ -14,11 +14,15 @@
 const { rowsToRequirements } = require('./text');
 const { forgeApi, ensureOk } = require('./forge');
 const { compactId } = require('../notionId');
+const { mapLimit } = require('../concurrency');
+const { PACK_KEYS } = require('../engine/model');
 
 const NOTION_VERSION = '2025-09-03';
 const NOTION_API = 'https://api.notion.com/v1';
 const SPECIAL_ORDER = ['REQ-ID', 'Title', 'Pack', 'Version', 'Status'];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const USER_NAME_CACHE = new Map(); // id -> { name, expiresAt }
+const USER_CACHE_TTL_MS = 5 * 60 * 1000;
 
 function resolveEditorLabel(editor, userNames) {
   if (!editor || typeof editor !== 'object') return null;
@@ -61,8 +65,12 @@ function propertyValue(p) {
       return p[p.type] || '';
     case 'people':
       return (p.people || []).map((u) => u.name || u.id);
-    case 'formula':
-      return p.formula ? p.formula[p.formula.type] ?? '' : '';
+    case 'formula': {
+      if (!p.formula) return '';
+      const fval = p.formula[p.formula.type];
+      if (p.formula.type === 'date' && fval && typeof fval === 'object') return fval.start || '';
+      return fval ?? '';
+    }
     case 'unique_id':
       return p.unique_id ? `${p.unique_id.prefix ? p.unique_id.prefix + '-' : ''}${p.unique_id.number}` : '';
     default:
@@ -141,11 +149,12 @@ function createNotionClient({ token, fetchImpl } = {}) {
     };
   }
 
-  /** POST /v1/data_sources/{id}/query, following next_cursor up to maxPages. */
+  /** POST /v1/data_sources/{id}/query, following next_cursor up to maxPages (guarded against repeat cursors). */
   async function queryDataSource(dataSourceId, { pageSize = 100, maxPages = 10 } = {}) {
     const id = assertNotionId(dataSourceId, 'Notion data source id');
     const rows = [];
     let cursor;
+    const seenCursors = new Set();
     let hasMore = false;
     for (let page = 0; page < maxPages; page++) {
       const body = { page_size: Math.max(1, Math.min(100, pageSize)) };
@@ -154,9 +163,18 @@ function createNotionClient({ token, fetchImpl } = {}) {
       await ensureOk(res, 'Notion data source query');
       const json = await res.json();
       rows.push(...((json && json.results) || []).filter((r) => r && r.object !== 'data_source'));
-      hasMore = Boolean(json && json.has_more && json.next_cursor);
-      if (!hasMore) break;
-      cursor = json.next_cursor;
+      const next = json && json.has_more && json.next_cursor ? String(json.next_cursor) : null;
+      if (!next) {
+        hasMore = false;
+        break;
+      }
+      if (seenCursors.has(next)) {
+        hasMore = true;
+        break;
+      }
+      seenCursors.add(next);
+      cursor = next;
+      hasMore = true;
     }
     return { rows, hasMore };
   }
@@ -174,37 +192,56 @@ function createNotionClient({ token, fetchImpl } = {}) {
       warnings.push(`Notion database has ${ids.length} data sources; only the first 5 are read.`);
       ids = ids.slice(0, 5);
     }
+    const perSource = await mapLimit(ids, 3, (id) => queryDataSource(id, { pageSize, maxPages }));
     const rows = [];
     let hasMore = false;
-    for (const id of ids) {
-      const r = await queryDataSource(id, { pageSize, maxPages });
+    for (const r of perSource) {
       rows.push(...r.rows);
       hasMore = hasMore || r.hasMore;
     }
     return { title: db ? db.title : null, rows, hasMore, warnings };
   }
 
-  /** Best-effort lookup for a Notion user's display name (fails silently if integration lacks user scope). */
+  /** Best-effort lookup for a Notion user's display name (5-minute cache, fails silently if scope missing). */
   async function resolveUserNames(rows, { limit = 10 } = {}) {
-    const ids = [...new Set((rows || [])
-      .map((r) => (r && r.last_edited_by && !r.last_edited_by.name ? r.last_edited_by.id : null))
-      .filter((id) => typeof id === 'string' && UUID_RE.test(id)))].slice(0, limit);
     const map = {};
-    if (!ids.length) return map;
-    await Promise.all(ids.map(async (id) => {
+    const now = Date.now();
+    const toFetch = [];
+    const allIds = [...new Set((rows || [])
+      .map((r) => (r && r.last_edited_by && !r.last_edited_by.name ? r.last_edited_by.id : null))
+      .filter((id) => typeof id === 'string' && UUID_RE.test(id)))];
+    for (const id of allIds) {
+      const cached = USER_NAME_CACHE.get(id);
+      if (cached && cached.expiresAt > now) map[id] = cached.name;
+      else if (toFetch.length < limit) toFetch.push(id);
+    }
+    if (!toFetch.length) return map;
+    await mapLimit(toFetch, 5, async (id) => {
       try {
         const res = await doFetch(`${NOTION_API}/users/${id}`, { method: 'GET', headers });
         if (!res || !res.ok) return;
         const json = await res.json();
-        if (json && typeof json.name === 'string' && json.name.trim()) map[id] = json.name.trim();
+        if (json && typeof json.name === 'string' && json.name.trim()) {
+          const name = json.name.trim();
+          map[id] = name;
+          if (USER_NAME_CACHE.size > 200) USER_NAME_CACHE.clear();
+          USER_NAME_CACHE.set(id, { name, expiresAt: now + USER_CACHE_TTL_MS });
+        }
       } catch {
         // Integration may be read-content-only; gracefully fall back to 'Notion editor'.
       }
-    }));
+    });
     return map;
   }
 
-  return { retrieveDatabase, queryDataSource, fetchRows, resolveUserNames };
+  async function verifyMe() {
+    const res = await doFetch(`${NOTION_API}/users/me`, { method: 'GET', headers });
+    await ensureOk(res, 'Notion token verification');
+    const json = await res.json().catch(() => null);
+    return { ok: true, botName: (json && json.name) || null };
+  }
+
+  return { retrieveDatabase, queryDataSource, fetchRows, resolveUserNames, verifyMe };
 }
 
 /**
@@ -240,9 +277,14 @@ async function testNotionConnection(databaseId, { token, fetchImpl } = {}) {
   const out = [...warnings];
   if (!rows.length) out.push('The database returned no rows. Is the integration connected to it (… menu → Connections)?');
   else if (!reqs.length) out.push('No row has a REQ-ID like REQ-N01; check the property names (see docs/notion-demo-database.md).');
-  const unknownPack = reqs.filter((r) => !['campaign', 'mold-eco', 'print-proof', 'insurance', 'core'].includes(r.pack)).map((r) => r.id);
+  const unknownPack = reqs.filter((r) => !PACK_KEYS.includes(r.pack)).map((r) => r.id);
   if (unknownPack.length) out.push(`Unknown Pack value on ${unknownPack.slice(0, 5).join(', ')}; core rules are used for them.`);
   return { ok: true, databaseTitle: title, rowCount: rows.length, hasMore, sampleRequirementIds: reqs.map((r) => r.id).slice(0, 10), warnings: out };
+}
+
+async function verifyToken(token, { fetchImpl } = {}) {
+  const client = createNotionClient({ token, fetchImpl });
+  return client.verifyMe();
 }
 
 module.exports = {
@@ -256,4 +298,5 @@ module.exports = {
   fetchNotionRequirements,
   fetchNotionRequirementsWithMeta,
   testNotionConnection,
+  verifyToken,
 };

@@ -8,7 +8,7 @@
 const { forgeApi, ensureOk } = require('./forge');
 
 const LINK_PROPERTY = 'drift-ledger.link';
-const SEARCH_FIELDS = ['summary', 'status', 'assignee', 'duedate', 'labels', 'statuscategorychangedate', 'created'];
+const SEARCH_FIELDS = ['summary', 'status', 'assignee', 'duedate', 'labels', 'statuscategorychangedate', 'created', 'security'];
 const PROJECT_KEY_RE = /^[A-Z][A-Z0-9_]{1,9}$/;
 const ISSUE_KEY_RE = /^[A-Z][A-Z0-9_]+-\d+$/;
 
@@ -86,12 +86,20 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
     return text ? JSON.parse(text) : null;
   }
 
-  /** Search all issues in a project (capped by maxIssues) with the link property. */
-  async function searchProjectIssues(projectKey, { maxIssues = 500 } = {}) {
+  /** Search all issues in a project (capped by maxIssues and maxPages) with the link property. */
+  async function searchProjectIssues(projectKey, { maxIssues = 500, maxPages = 20 } = {}) {
     const key = assertProjectKey(projectKey);
     const items = [];
     let nextPageToken;
+    const seenTokens = new Set();
+    let page = 0;
+    let truncated = false;
     do {
+      if (page >= maxPages) {
+        truncated = true;
+        break;
+      }
+      page += 1;
       const body = {
         jql: `project = "${key}" ORDER BY key ASC`,
         fields: SEARCH_FIELDS,
@@ -100,9 +108,23 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
       };
       if (nextPageToken) body.nextPageToken = nextPageToken;
       const json = await requestJson(route`/rest/api/3/search/jql`, { method: 'POST', body: JSON.stringify(body) }, 'Jira search');
-      for (const issue of (json && json.issues) || []) items.push(issueToWorkItem(issue));
-      nextPageToken = json && !json.isLast ? json.nextPageToken : undefined;
+      for (const issue of (json && json.issues) || []) {
+        // Background app scans skip issues guarded by Jira Issue Security Levels to prevent cross-level leakage into shared KVS.
+        if (asApp && issue && issue.fields && issue.fields.security) continue;
+        items.push(issueToWorkItem(issue));
+      }
+      const next = json && !json.isLast ? json.nextPageToken : undefined;
+      if (next) {
+        if (seenTokens.has(next)) {
+          truncated = true;
+          break;
+        }
+        seenTokens.add(next);
+      }
+      nextPageToken = next;
+      if (nextPageToken && items.length >= maxIssues) truncated = true;
     } while (nextPageToken && items.length < maxIssues);
+    Object.defineProperty(items, 'hasMore', { value: Boolean(truncated), enumerable: false });
     return items;
   }
 
@@ -128,6 +150,14 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
   async function setLink(issueKey, value) {
     const key = assertIssueKey(issueKey);
     await requestJson(route`/rest/api/3/issue/${key}/properties/${LINK_PROPERTY}`, { method: 'PUT', body: JSON.stringify(value) }, `Write link of ${key}`);
+    return true;
+  }
+
+  async function deleteLinkProperty(issueKey) {
+    const key = assertIssueKey(issueKey);
+    const res = await asUser().requestJira(route`/rest/api/3/issue/${key}/properties/${LINK_PROPERTY}`, { method: 'DELETE', headers: { Accept: 'application/json' } });
+    if (res && (res.status === 204 || res.status === 404 || res.ok)) return true;
+    await ensureOk(res, `Delete link property of ${key}`);
     return true;
   }
 
@@ -175,6 +205,98 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
     const json = await res.json().catch(() => null);
     const p = json && json.permissions && json.permissions.ADMINISTER;
     return Boolean(p && p.havePermission === true);
+  }
+
+  /**
+   * True only if the calling user holds project administration (ADMINISTER_PROJECTS) or global ADMINISTER.
+   * Fail-closed on any HTTP / parse failure.
+   */
+  async function canAdministerProject(projectKey) {
+    const key = assertProjectKey(projectKey);
+    let res;
+    try {
+      res = await asUser().requestJira(route`/rest/api/3/mypermissions?projectKey=${key}&permissions=ADMINISTER_PROJECTS,ADMINISTER`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      });
+    } catch {
+      return false;
+    }
+    if (!res || !res.ok) return false;
+    const json = await res.json().catch(() => null);
+    const perms = (json && json.permissions) || {};
+    return Boolean((perms.ADMINISTER_PROJECTS && perms.ADMINISTER_PROJECTS.havePermission === true) || (perms.ADMINISTER && perms.ADMINISTER.havePermission === true));
+  }
+
+  /**
+   * True only if the calling user can edit issues in the project (EDIT_ISSUES / ADMINISTER_PROJECTS / ADMINISTER).
+   * Fail-closed on any HTTP / parse failure.
+   */
+  async function canEditIssues(projectKey) {
+    const key = assertProjectKey(projectKey);
+    let res;
+    try {
+      res = await asUser().requestJira(route`/rest/api/3/mypermissions?projectKey=${key}&permissions=EDIT_ISSUES,ADMINISTER_PROJECTS,ADMINISTER`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      });
+    } catch {
+      return false;
+    }
+    if (!res || !res.ok) return false;
+    const json = await res.json().catch(() => null);
+    const perms = (json && json.permissions) || {};
+    return Boolean(
+      (perms.EDIT_ISSUES && perms.EDIT_ISSUES.havePermission === true) ||
+        (perms.ADMINISTER_PROJECTS && perms.ADMINISTER_PROJECTS.havePermission === true) ||
+        (perms.ADMINISTER && perms.ADMINISTER.havePermission === true),
+    );
+  }
+
+  async function canCreateIssues(projectKey) {
+    const key = assertProjectKey(projectKey);
+    let res;
+    try {
+      res = await asUser().requestJira(route`/rest/api/3/mypermissions?projectKey=${key}&permissions=CREATE_ISSUES,ADMINISTER_PROJECTS,ADMINISTER`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      });
+    } catch {
+      return false;
+    }
+    if (!res || !res.ok) return false;
+    const json = await res.json().catch(() => null);
+    const perms = (json && json.permissions) || {};
+    return Boolean(
+      (perms.CREATE_ISSUES && perms.CREATE_ISSUES.havePermission === true) ||
+        (perms.ADMINISTER_PROJECTS && perms.ADMINISTER_PROJECTS.havePermission === true) ||
+        (perms.ADMINISTER && perms.ADMINISTER.havePermission === true),
+    );
+  }
+
+  async function getProjectPermissions(projectKey) {
+    const key = assertProjectKey(projectKey);
+    let res;
+    try {
+      res = await asUser().requestJira(
+        route`/rest/api/3/mypermissions?projectKey=${key}&permissions=BROWSE_PROJECTS,ADMINISTER_PROJECTS,ADMINISTER,EDIT_ISSUES,CREATE_ISSUES,DELETE_ISSUES`,
+        { method: 'GET', headers: { Accept: 'application/json' } },
+      );
+    } catch {
+      return null;
+    }
+    if (!res || !res.ok) return null;
+    const json = await res.json().catch(() => null);
+    const p = (json && json.permissions) || {};
+    const has = (k) => Boolean(p[k] && p[k].havePermission === true);
+    const isAdmin = has('ADMINISTER_PROJECTS') || has('ADMINISTER');
+    return {
+      browseProject: has('BROWSE_PROJECTS') || isAdmin,
+      administerProject: isAdmin,
+      editIssues: has('EDIT_ISSUES') || isAdmin,
+      createIssues: has('CREATE_ISSUES') || isAdmin,
+      deleteIssues: has('DELETE_ISSUES') || isAdmin,
+    };
   }
 
   /**
@@ -268,7 +390,25 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
     }
   }
 
-  return { searchProjectIssues, getWorkItem, getLink, setLink, createIssue, linkIssues, transitionToCategory, getIssueTypes, canBrowseProject, isJiraAdmin, canDeleteIssues, deleteIssue };
+  return {
+    searchProjectIssues,
+    getWorkItem,
+    getLink,
+    setLink,
+    deleteLinkProperty,
+    createIssue,
+    linkIssues,
+    transitionToCategory,
+    getIssueTypes,
+    canBrowseProject,
+    canAdministerProject,
+    canEditIssues,
+    canCreateIssues,
+    getProjectPermissions,
+    isJiraAdmin,
+    canDeleteIssues,
+    deleteIssue,
+  };
 }
 
 module.exports = {

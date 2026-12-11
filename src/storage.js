@@ -77,6 +77,11 @@ function createMemoKvs(getBase, { track } = {}) {
   const clone = (v) => (v === undefined || v === null ? v : structuredClone(v));
   return {
     memo,
+    invalidatePrefix(prefix) {
+      for (const k of [...memo.keys()]) {
+        if (k === prefix || k.startsWith(prefix)) memo.delete(k);
+      }
+    },
     get(key) {
       if (!memo.has(key)) {
         const p = Promise.resolve().then(() => base().get(key));
@@ -121,7 +126,11 @@ function createStore(kvsArg) {
    * `signal` (optional AbortSignal, or any object with `aborted` / `cancelled`): once set, no further chunk
    * reads are started and the read rejects with a LedgerReadCancelled error. Gets already in flight finish.
    */
-  async function readLedger(projectKey, { signal } = {}) {
+  async function readLedger(projectKey, { signal, fresh = false } = {}) {
+    if (fresh && typeof kvs().invalidatePrefix === 'function') {
+      kvs().invalidatePrefix(metaKey(projectKey));
+      kvs().invalidatePrefix(`ledger:${projectKey}`);
+    }
     const checkCancelled = () => {
       if (signal && (signal.aborted || signal.cancelled)) throw new LedgerReadCancelled();
     };
@@ -135,7 +144,8 @@ function createStore(kvsArg) {
     const fullStart = Array.isArray(c0) && c0.length === CHUNK_SIZE && Array.isArray(c1) && c1.length === CHUNK_SIZE;
     checkCancelled();
     if (hint > 2 && fullStart) {
-      const rest = await Promise.all(Array.from({ length: hint - 2 }, (_, i) => kvs().get(chunkKey(projectKey, i + 2))));
+      const indices = Array.from({ length: hint - 2 }, (_, i) => i + 2);
+      const rest = await mapLimit(indices, 10, (n) => kvs().get(chunkKey(projectKey, n)));
       rest.forEach((c, i) => known.set(i + 2, c));
     }
     const entries = [];
@@ -151,13 +161,44 @@ function createStore(kvsArg) {
 
   /**
    * Append entries; only the last (partial) chunk and new chunks are rewritten. Prior entries are never
-   * altered. Chunks are written before the chunk-count hint, so a failed hint write leaves a stale-low
-   * hint, which readLedger tolerates.
+   * altered. Oversized evidence arrays on new entries are bounded so no chunk exceeds the 240 KiB KVS cap.
+   * Chunks are written before the chunk-count hint, so a failed hint write leaves a stale-low hint, which
+   * readLedger tolerates.
    */
   async function appendLedger(projectKey, newEntries, existing) {
     if (!newEntries || newEntries.length === 0) return existing || (await readLedger(projectKey));
     const current = existing || (await readLedger(projectKey));
-    const all = [...current, ...newEntries];
+    const clipStr = (v, max) => (typeof v === 'string' && v.length > max ? v.slice(0, max) + '…' : v);
+    const shrinkVal = (v, max) => (typeof v === 'string' ? clipStr(v, max) : JSON.stringify(v).length > max ? clipStr(JSON.stringify(v), max) : v);
+    // Keep every entry under 1150 bytes so 200 * 1150 = 230 KB always stays below Forge's 240 KiB KVS cap.
+    const boundedNew = newEntries.map((e) => {
+      if (!e || Buffer.byteLength(JSON.stringify(e), 'utf8') <= 1150) return e;
+      let copy = { ...e, note: clipStr(e.note, 160) };
+      if (!copy.finding) return copy;
+      let ev = Array.isArray(copy.finding.evidence)
+        ? copy.finding.evidence.slice(0, 4).map((item) => ({
+            ...item,
+            expected: shrinkVal(item.expected, 80),
+            actual: shrinkVal(item.actual, 80),
+          }))
+        : [];
+      copy = { ...copy, finding: { ...copy.finding, title: clipStr(copy.finding.title, 160), evidence: ev } };
+      if (Buffer.byteLength(JSON.stringify(copy), 'utf8') > 1150) {
+        ev = ev.map((item) => ({
+          field: item.field,
+          expected: shrinkVal(item.expected, 60),
+          actual: shrinkVal(item.actual, 60),
+          ...(item.source ? { source: item.source } : {}),
+          ...(item.url ? { url: item.url } : {}),
+        }));
+        while (ev.length > 1 && Buffer.byteLength(JSON.stringify({ ...copy, finding: { ...copy.finding, title: clipStr(copy.finding.title, 120), evidence: ev } }), 'utf8') > 1150) {
+          ev = ev.slice(0, ev.length - 1);
+        }
+        copy = { ...copy, finding: { ...copy.finding, title: clipStr(copy.finding.title, 120), evidence: ev } };
+      }
+      return copy;
+    });
+    const all = [...current, ...boundedNew];
     const firstDirty = Math.floor(current.length / CHUNK_SIZE);
     const chunks = chunkEntries(all, CHUNK_SIZE);
     for (let n = firstDirty; n < chunks.length; n++) {
@@ -222,7 +263,7 @@ function createStore(kvsArg) {
     async setAdminDefaults(v) {
       await kvs().set('admindefaults', v);
     },
-    /** Registry of project keys monitored by background scheduled scans (capped at 50). */
+    /** Registry of project keys monitored by background scheduled scans (capped at 200). */
     async getAutoScanProjects() {
       const list = await kvs().get('projects:autoscan');
       return Array.isArray(list) ? list.filter((k) => typeof k === 'string' && k) : [];
@@ -230,9 +271,40 @@ function createStore(kvsArg) {
     async registerAutoScanProject(projectKey) {
       const cur = await this.getAutoScanProjects();
       if (cur.includes(projectKey)) return cur;
-      const next = [...cur, projectKey].slice(-50);
+      const next = [...cur, projectKey].slice(-200);
       await kvs().set('projects:autoscan', next);
       return next;
+    },
+    async unregisterAutoScanProject(projectKey) {
+      const cur = await this.getAutoScanProjects();
+      if (!cur.includes(projectKey)) return cur;
+      const next = cur.filter((k) => k !== projectKey);
+      await kvs().set('projects:autoscan', next);
+      return next;
+    },
+    async getAutoScanCooldown(projectKey) {
+      return (await kvs().get(`autoscan:cooldown:${projectKey}`)) || null;
+    },
+    async setAutoScanCooldown(projectKey, value) {
+      await kvs().set(`autoscan:cooldown:${projectKey}`, value);
+    },
+    async getScanStatus(projectKey) {
+      return (await kvs().get(`scanstatus:${projectKey}`)) || null;
+    },
+    async setScanStatus(projectKey, status) {
+      await kvs().set(`scanstatus:${projectKey}`, status);
+    },
+    async getAutoScanHealth() {
+      return (await kvs().get('admin:autoscanHealth')) || null;
+    },
+    async setAutoScanHealth(health) {
+      await kvs().set('admin:autoscanHealth', health);
+    },
+    async getAutoScanCursor() {
+      return (await kvs().get('autoscan:cursor')) || null;
+    },
+    async setAutoScanCursor(projectKey) {
+      await kvs().set('autoscan:cursor', projectKey || null);
     },
     /** Encrypted secret store (kvs.getSecret / setSecret / deleteSecret). */
     getSecret: (key) => kvs().getSecret(key),
@@ -240,25 +312,32 @@ function createStore(kvsArg) {
     deleteSecret: (key) => kvs().deleteSecret(key),
     /**
      * Delete every per-project key written by scans and the demo: demo:, ledger chunks, ledgermeta:,
-     * reqcache:, reqhist:* (via reqhistindex:). config: is kept. Returns the deleted key names.
+     * reqcache:, reqhist:* (via reqhistindex:). config: is kept. Data keys are deleted BEFORE metadata
+     * and index keys so a partial failure never orphans chunks or reqhist keys.
      */
     async clearProjectData(projectKey) {
-      const keys = [`demo:${projectKey}`];
+      const dataKeys = [`demo:${projectKey}`];
       const meta = await kvs().get(metaKey(projectKey));
       const hinted = meta && Number.isInteger(meta.chunks) ? Math.min(Math.max(meta.chunks, 0), MAX_CHUNKS) : 0;
       // Walk chunks until the first missing one (covers a stale-low hint), at least up to the hint.
       for (let n = 0; n < MAX_CHUNKS; n++) {
         if (n >= hinted && (await kvs().get(chunkKey(projectKey, n))) === undefined) break;
-        keys.push(chunkKey(projectKey, n));
+        dataKeys.push(chunkKey(projectKey, n));
       }
-      keys.push(metaKey(projectKey), `reqcache:${projectKey}`);
+      dataKeys.push(`reqcache:${projectKey}`);
       const ids = Object.keys(normalizeReqHistIndex(await kvs().get(`reqhistindex:${projectKey}`)).seen);
-      for (const id of ids) keys.push(reqHistKey(projectKey, id));
-      // The index goes last, so a failed run leaves it in place and a retry still finds every reqhist key.
-      const head = keys;
-      await mapLimit(head, DELETE_CONCURRENCY, (k) => kvs().delete(k));
-      await kvs().delete(`reqhistindex:${projectKey}`);
-      return [...head, `reqhistindex:${projectKey}`];
+      for (const id of ids) dataKeys.push(reqHistKey(projectKey, id));
+      await mapLimit(dataKeys, DELETE_CONCURRENCY, (k) => kvs().delete(k));
+      const tailKeys = [metaKey(projectKey), `reqhistindex:${projectKey}`, `autoscan:cooldown:${projectKey}`, `scanstatus:${projectKey}`];
+      await mapLimit(tailKeys, DELETE_CONCURRENCY, (k) => kvs().delete(k));
+      return [...dataKeys, ...tailKeys];
+    },
+    /** Clear all project data INCLUDING config:<pk> and autoscan registration. */
+    async clearAllProjectData(projectKey) {
+      const deleted = await this.clearProjectData(projectKey);
+      await kvs().delete(`config:${projectKey}`);
+      await this.unregisterAutoScanProject(projectKey);
+      return [...deleted, `config:${projectKey}`];
     },
   };
 }

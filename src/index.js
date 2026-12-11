@@ -12,10 +12,10 @@ const { createService } = require('./service');
 const { withTiming } = require('./timing');
 
 const scheduledScan = async () =>
-  withTiming('scheduledScan', () => createService({ asApp: true }), (svc) => svc.runScheduledScans());
+  withTiming('scheduledScan', () => createService({ asApp: true }), (svc) => svc().runScheduledScans());
 
 const onIssueUpdated = async (event) =>
-  withTiming('onIssueUpdated', () => createService({ asApp: true }), (svc) => svc.handleIssueUpdatedEvent(event));
+  withTiming('onIssueUpdated', () => createService({ asApp: true }), (svc) => svc().handleIssueUpdatedEvent(event));
 
 module.exports = {
   handler,

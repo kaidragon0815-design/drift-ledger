@@ -7,11 +7,12 @@ import ForgeReconciler, {
   Badge,
   Box,
   Button,
-  Checkbox,
+  ButtonGroup,
   DynamicTable,
   Form,
   Heading,
   Inline,
+  Label,
   Link,
   Lozenge,
   Modal,
@@ -21,6 +22,7 @@ import ForgeReconciler, {
   ModalTitle,
   ModalTransition,
   SectionMessage,
+  Select,
   Stack,
   Text,
   Textfield,
@@ -31,16 +33,20 @@ import { invoke } from '@forge/bridge';
 import {
   EVIDENCE_COLUMN_LABEL,
   errorMessage,
+  evidenceView,
   findingStatusAppearance,
   findingStatusLabel,
+  formatAuthor,
+  formatRuleLabel,
   formatTimestamp,
   notionPageUrl,
-  packLabel,
+  packShortLabel,
   severityAppearance,
   severityLabel,
   toggleExpanded,
   versionsBehindView,
 } from './helpers.jsx';
+import { DiffDetailModal } from './DiffDetailModal.jsx';
 import { EvidenceCell, TraceSkeleton, useIssueTrace } from './issueTrace.jsx';
 
 const panelStyle = xcss({
@@ -59,9 +65,9 @@ const sectionCardStyle = xcss({
 const ISSUE_FINDINGS_HEAD = {
   cells: [
     { key: 'severity', content: 'Severity' },
-    { key: 'rule', content: 'Rule' },
+    { key: 'rule', content: 'What drifted' },
     { key: 'evidence', content: EVIDENCE_COLUMN_LABEL },
-    { key: 'status', content: 'Status' },
+    { key: 'actions', content: 'Actions' },
   ],
 };
 
@@ -73,13 +79,21 @@ function IssuePanelApp() {
   const { trace, loading, error, reload } = useIssueTrace(issueKey);
   const [banner, setBanner] = useState(null);
   const [expandedEvidence, setExpandedEvidence] = useState({});
+  const [detailFinding, setDetailFinding] = useState(null);
+  const [ackTarget, setAckTarget] = useState(null);
+  const [ackNote, setAckNote] = useState('');
+  const [ackSubmitting, setAckSubmitting] = useState(false);
+  const [ackError, setAckError] = useState(null);
+  const [fixTarget, setFixTarget] = useState(null);
+  const [fixSubmitting, setFixSubmitting] = useState(false);
+  const [fixError, setFixError] = useState(null);
 
   // Link requirement form & confirm modal state
   const [reqIdInput, setReqIdInput] = useState('');
+  const [manualReqMode, setManualReqMode] = useState(false);
   const [formError, setFormError] = useState(null);
   const [linkModalOpen, setLinkModalOpen] = useState(false);
   const [pendingReqId, setPendingReqId] = useState('');
-  const [linkConfirmed, setLinkConfirmed] = useState(false);
   const [linking, setLinking] = useState(false);
   const [linkModalError, setLinkModalError] = useState(null);
 
@@ -90,49 +104,97 @@ function IssuePanelApp() {
 
   const toggleEvidence = (id) => setExpandedEvidence((prev) => toggleExpanded(prev, id));
 
-  const handleOpenLinkConfirm = () => {
-    const normalized = reqIdInput.trim().toUpperCase();
+  const openLinkConfirmFor = (rawId) => {
+    const normalized = String(rawId || reqIdInput || '').trim().toUpperCase();
     if (!/^REQ-[A-Z0-9_-]+$/.test(normalized)) {
-      setFormError('Enter a valid requirement ID starting with REQ- (e.g. REQ-C01).');
+      setFormError('Enter or select a valid requirement ID starting with REQ- (e.g. REQ-C01).');
       return;
     }
     setFormError(null);
     setPendingReqId(normalized);
-    setLinkConfirmed(false);
     setLinkModalError(null);
     setLinkModalOpen(true);
   };
 
+  const handleOpenLinkConfirm = () => openLinkConfirmFor(reqIdInput);
+
   const handleCloseLinkModal = () => {
     if (linking) return;
     setLinkModalOpen(false);
-    setLinkConfirmed(false);
     setLinkModalError(null);
   };
 
   const handleConfirmLink = async () => {
-    if (!issueKey || !pendingReqId || !linkConfirmed || linking) return;
+    if (!issueKey || !pendingReqId || linking) return;
     setLinking(true);
     setLinkModalError(null);
     setBanner(null);
     try {
+      const wasSame = trace?.item?.requirementId === pendingReqId;
       await invoke('linkRequirement', {
         issueKey,
         requirementId: pendingReqId,
       });
       setLinkModalOpen(false);
-      setLinkConfirmed(false);
       setReqIdInput(pendingReqId);
       setBanner({
         appearance: 'success',
-        title: 'Requirement linked',
-        body: `Linked ${issueKey} to ${pendingReqId} and captured a snapshot of the current requirement version.`,
+        title: wasSame ? 'Baseline snapshot updated' : 'Requirement linked',
+        body: wasSame
+          ? `Re-baselined ${issueKey} against the latest snapshot of ${pendingReqId}.`
+          : `Linked ${issueKey} to ${pendingReqId} and captured a baseline snapshot of the current requirement version.`,
       });
       await reload({ force: true, silent: true });
     } catch (err) {
       setLinkModalError(errorMessage(err, 'Failed to link requirement.'));
     } finally {
       setLinking(false);
+    }
+  };
+
+  const projectKey = context?.extension?.project?.key || (issueKey ? issueKey.split('-')[0] : null);
+
+  const handleAcknowledge = async () => {
+    if (!projectKey || !ackTarget || ackSubmitting) return;
+    setAckSubmitting(true);
+    setAckError(null);
+    try {
+      const res = await invoke('acknowledgeFinding', { projectKey, findingId: ackTarget.id, note: ackNote.trim() });
+      if (res && res.ok === false) {
+        setAckError(res.error || 'Could not acknowledge finding.');
+        return;
+      }
+      setAckTarget(null);
+      setAckNote('');
+      setBanner({ appearance: 'success', title: 'Finding acknowledged', body: `${ackTarget.title || formatRuleLabel(ackTarget.ruleId)} marked as acknowledged.` });
+      await reload({ force: true, silent: true });
+    } catch (err) {
+      setAckError(errorMessage(err, 'Failed to acknowledge finding.'));
+    } finally {
+      setAckSubmitting(false);
+    }
+  };
+
+  const handleCreateFix = async () => {
+    if (!projectKey || !fixTarget || fixSubmitting) return;
+    setFixSubmitting(true);
+    setFixError(null);
+    try {
+      const res = await invoke('createFixTask', { projectKey, findingId: fixTarget.id });
+      const createdKey = res?.issueKey || null;
+      const linkWarn = res?.linkWarning ? ` (${res.linkWarning})` : '';
+      setFixTarget(null);
+      setBanner({
+        appearance: res?.linkWarning ? 'warning' : 'success',
+        title: createdKey ? `Fix task ${createdKey} created` : 'Fix task created',
+        body: `Created ${createdKey || 'a new issue'}${res?.linkedTo ? ` (linked to ${res.linkedTo})` : ''} with requirement evidence.${linkWarn}`,
+        issueKey: createdKey,
+      });
+      await reload({ force: true, silent: true });
+    } catch (err) {
+      setFixError(errorMessage(err, 'Failed to create fix task.'));
+    } finally {
+      setFixSubmitting(false);
     }
   };
 
@@ -158,8 +220,19 @@ function IssuePanelApp() {
   const item = trace?.item || null;
   const requirement = trace?.requirement || null;
   const versionsBehind = trace?.versionsBehind ?? null;
+  const linkStatus = trace?.linkStatus || (!item?.requirementId ? 'unlinked' : requirement ? 'linked' : 'dangling');
   const findings = Array.isArray(trace?.findings) ? trace.findings : [];
+  const availableRequirements = Array.isArray(trace?.availableRequirements) ? trace.availableRequirements : [];
+  const canEditIssues = trace?.permissions?.canEditIssues !== false;
+  const canCreateIssues = trace?.permissions?.canCreateIssues !== false;
   const snapshotVersion = item?.snapshot?.requirementVersion ?? null;
+  const isUnlinked = !item?.requirementId && linkStatus !== 'exempt_no_req';
+  const reqSelectOptions = availableRequirements.map((r) => ({
+    label: `${r.id} — ${r.title} (${packShortLabel(r.pack)} v${r.version}${r.status === 'deprecated' ? ', deprecated' : ''})`,
+    value: r.id,
+  }));
+  const selectedReqOption = reqSelectOptions.find((o) => o.value === reqIdInput.trim().toUpperCase()) || null;
+  const isSameLinkedReq = Boolean(item?.requirementId && pendingReqId && item.requirementId === pendingReqId);
 
   const renderVersionsBehind = () => {
     // versionsBehind is null both when unlinked and when the linked requirement is missing from sources.
@@ -175,17 +248,33 @@ function IssuePanelApp() {
         {
           key: `${f.id}-sev`,
           content: (
-            <Lozenge appearance={severityAppearance(f.severity)}>
-              {severityLabel(f.severity)}
-            </Lozenge>
+            <Stack space="space.050">
+              <Lozenge appearance={severityAppearance(f.severity)}>{severityLabel(f.severity)}</Lozenge>
+              <Lozenge appearance={findingStatusAppearance(statusVal)}>{findingStatusLabel(statusVal)}</Lozenge>
+            </Stack>
           ),
         },
         {
           key: `${f.id}-rule`,
           content: (
             <Stack space="space.025">
-              <Text weight="semibold">{f.ruleId}</Text>
-              <Text size="small">{f.title}</Text>
+              <Text weight="semibold">{f.title || formatRuleLabel(f.ruleId)}</Text>
+              <Inline space="space.075" alignBlock="center" shouldWrap>
+                <Lozenge appearance="default">{packShortLabel(f.pack)}</Lozenge>
+                <Text size="small" color="color.text.subtle">
+                  {formatRuleLabel(f.ruleId)}
+                </Text>
+              </Inline>
+              {f.fixIssueKey ? (
+                <Link href={`/browse/${f.fixIssueKey}`} openNewTab>
+                  {`Fix task ${f.fixIssueKey}`}
+                </Link>
+              ) : null}
+              {f.note ? (
+                <Text size="small" color="color.text.subtle">
+                  Note: {f.note}
+                </Text>
+              ) : null}
             </Stack>
           ),
         },
@@ -196,17 +285,133 @@ function IssuePanelApp() {
           ),
         },
         {
-          key: `${f.id}-status`,
+          key: `${f.id}-actions`,
           content: (
-            <Stack space="space.025">
-              <Lozenge appearance={findingStatusAppearance(statusVal)}>{findingStatusLabel(statusVal)}</Lozenge>
-              {f.note ? <Text size="small">Note: {f.note}</Text> : null}
+            <Stack space="space.050">
+              <Button appearance="subtle" spacing="compact" onClick={() => setDetailFinding(f)}>
+                Inspect diff
+              </Button>
+              <ButtonGroup>
+                {f.ruleId === 'ORPHAN_WORK_ITEM' ? (
+                  <Button
+                    appearance="primary"
+                    spacing="compact"
+                    isDisabled={!canEditIssues}
+                    onClick={() => {
+                      const candidate = reqIdInput || (availableRequirements[0] && availableRequirements[0].id) || '';
+                      if (candidate) openLinkConfirmFor(candidate);
+                    }}
+                  >
+                    Link requirement
+                  </Button>
+                ) : (
+                  <Button
+                    appearance="default"
+                    spacing="compact"
+                    isDisabled={!canCreateIssues}
+                    onClick={() => {
+                      setFixTarget(f);
+                      setFixError(null);
+                    }}
+                  >
+                    {f.fixIssueKey ? `Fix task: ${f.fixIssueKey}` : 'Create fix'}
+                  </Button>
+                )}
+                <Button
+                  appearance="subtle"
+                  spacing="compact"
+                  isDisabled={!canEditIssues}
+                  onClick={() => {
+                    setAckTarget(f);
+                    setAckNote(f.note || '');
+                    setAckError(null);
+                  }}
+                >
+                  {f.note ? 'Edit note' : 'Acknowledge'}
+                </Button>
+              </ButtonGroup>
             </Stack>
           ),
         },
       ],
     };
   });
+
+  const linkCard = (
+    <Box xcss={sectionCardStyle}>
+      <Stack space="space.150">
+        <Inline spread="space-between" alignBlock="center" shouldWrap>
+          <Heading size="xsmall">
+            {item?.requirementId ? 'Change or re-baseline requirement link' : 'Link requirement'}
+          </Heading>
+          {reqSelectOptions.length > 0 ? (
+            <Button appearance="subtle" spacing="compact" onClick={() => setManualReqMode((v) => !v)}>
+              {manualReqMode ? 'Choose from list' : 'Enter ID manually'}
+            </Button>
+          ) : null}
+        </Inline>
+        {isUnlinked ? (
+          <SectionMessage appearance="information" title="Work item is not linked to a requirement">
+            <Text>
+              Select the requirement this issue implements so Drift Ledger can track spec updates, or add the Jira label &quot;no-req&quot; if it is internal/hygiene work.
+            </Text>
+          </SectionMessage>
+        ) : null}
+        {formError ? (
+          <SectionMessage appearance="error" title="Invalid requirement ID">
+            <Text>{formError}</Text>
+          </SectionMessage>
+        ) : null}
+
+        <Form onSubmit={handleOpenLinkConfirm}>
+          <Stack space="space.100">
+            {reqSelectOptions.length > 0 && !manualReqMode ? (
+              <Stack space="space.050">
+                <Label labelFor="issue-req-select">Requirement from project sources</Label>
+                <Select
+                  inputId="issue-req-select"
+                  isSearchable
+                  placeholder="Search requirements (REQ-...)"
+                  options={reqSelectOptions}
+                  value={selectedReqOption}
+                  isDisabled={!canEditIssues || linking}
+                  onChange={(opt) => {
+                    setReqIdInput(opt ? opt.value : '');
+                    if (formError) setFormError(null);
+                  }}
+                />
+              </Stack>
+            ) : (
+              <Stack space="space.050">
+                <Label labelFor="issue-req-input">Requirement ID</Label>
+                <Textfield
+                  id="issue-req-input"
+                  name="requirementId"
+                  value={reqIdInput}
+                  placeholder="e.g. REQ-C01"
+                  isDisabled={!canEditIssues || linking}
+                  onChange={(e) => {
+                    setReqIdInput(e.target.value);
+                    if (formError) setFormError(null);
+                  }}
+                />
+              </Stack>
+            )}
+            <Inline space="space.100" alignBlock="center" shouldWrap>
+              <Button type="submit" appearance="primary" isDisabled={!canEditIssues || linking}>
+                {item?.requirementId && item.requirementId === reqIdInput.trim().toUpperCase()
+                  ? 'Re-baseline snapshot'
+                  : 'Link requirement'}
+              </Button>
+            </Inline>
+            <Text size="small" color="color.text.subtle">
+              Links {issueKey} to the latest version of the requirement and saves a baseline snapshot on this Jira issue.
+            </Text>
+          </Stack>
+        </Form>
+      </Stack>
+    </Box>
+  );
 
   return (
     <Box xcss={panelStyle}>
@@ -231,7 +436,16 @@ function IssuePanelApp() {
 
         {banner ? (
           <SectionMessage appearance={banner.appearance} title={banner.title}>
-            <Text>{banner.body}</Text>
+            <Stack space="space.050">
+              <Text>{banner.body}</Text>
+              {banner.issueKey ? (
+                <Box>
+                  <Link href={`/browse/${banner.issueKey}`} openNewTab>
+                    {`Open ${banner.issueKey} in Jira`}
+                  </Link>
+                </Box>
+              ) : null}
+            </Stack>
           </SectionMessage>
         ) : null}
 
@@ -239,13 +453,12 @@ function IssuePanelApp() {
           <TraceSkeleton issueKey={issueKey} compact />
         ) : (
           <>
+            {isUnlinked ? linkCard : null}
+
             {/* Linked Requirement Summary */}
             <Box xcss={sectionCardStyle}>
               <Stack space="space.100">
-                <Inline spread="space-between" alignBlock="center" shouldWrap>
-                  <Heading size="xsmall">Linked requirement</Heading>
-                  {renderVersionsBehind()}
-                </Inline>
+                <Heading size="xsmall">Linked requirement</Heading>
 
                 {requirement ? (
                   <Stack space="space.075">
@@ -255,11 +468,11 @@ function IssuePanelApp() {
                       <Lozenge appearance={requirement.status === 'deprecated' ? 'removed' : 'success'}>
                         {requirement.status}
                       </Lozenge>
-                      <Lozenge appearance="default">{packLabel(requirement.pack)}</Lozenge>
+                      <Lozenge appearance="default">{packShortLabel(requirement.pack)}</Lozenge>
                     </Inline>
-                    <Text size="small">
-                      Built against: {snapshotVersion !== null ? `v${snapshotVersion}` : 'not recorded'} | Now required: v
-                      {requirement.version} | Source: {requirement.source}
+                    <Text size="small" color="color.text.subtle">
+                      Built against: {snapshotVersion !== null ? `v${snapshotVersion}` : 'not recorded'} · Now required: v
+                      {requirement.version} · Source: {requirement.source}
                       {notionPageUrl(requirement.url) ? (
                         <>
                           {' · '}
@@ -270,9 +483,9 @@ function IssuePanelApp() {
                       ) : null}
                     </Text>
                     {requirement.updatedAt || requirement.updatedBy ? (
-                      <Text size="small">
-                        Last updated: {formatTimestamp(requirement.updatedAt) || 'unknown'} by{' '}
-                        {requirement.updatedBy || 'unknown'}
+                      <Text size="small" color="color.text.subtle">
+                        Last updated: {formatTimestamp(requirement.updatedAt) || 'unknown'}
+                        {formatAuthor(requirement.updatedBy) ? ` by ${formatAuthor(requirement.updatedBy)}` : ''}
                       </Text>
                     ) : null}
                   </Stack>
@@ -282,9 +495,13 @@ function IssuePanelApp() {
                       This issue is linked to {item.requirementId}, but no matching requirement was found in the project&apos;s configured Confluence, Notion, or demo sources.
                     </Text>
                   </SectionMessage>
+                ) : linkStatus === 'exempt_no_req' ? (
+                  <Text size="small" color="color.text.subtle">
+                    Exempt from requirement linking via the &quot;no-req&quot; Jira label.
+                  </Text>
                 ) : (
-                  <Text size="small">
-                    This work item is not linked to any requirement yet. Use the form below to link one.
+                  <Text size="small" color="color.text.subtle">
+                    Use the card above to link this work item to a requirement.
                   </Text>
                 )}
               </Stack>
@@ -302,7 +519,11 @@ function IssuePanelApp() {
 
                 {findings.length === 0 ? (
                   <SectionMessage appearance="success" title="No drift detected">
-                    <Text>This issue matches its linked requirement snapshot with no active findings.</Text>
+                    <Text>
+                      {isUnlinked
+                        ? 'No findings recorded yet. Link a requirement above to monitor spec drift.'
+                        : 'This issue matches its linked requirement snapshot with no active findings.'}
+                    </Text>
                   </SectionMessage>
                 ) : (
                   <DynamicTable head={ISSUE_FINDINGS_HEAD} rows={findingRows} />
@@ -310,40 +531,7 @@ function IssuePanelApp() {
               </Stack>
             </Box>
 
-            {/* Link requirement form */}
-            <Box xcss={sectionCardStyle}>
-              <Stack space="space.150">
-                <Heading size="xsmall">Link requirement</Heading>
-                {formError ? (
-                  <SectionMessage appearance="error" title="Invalid requirement ID">
-                    <Text>{formError}</Text>
-                  </SectionMessage>
-                ) : null}
-
-                <Form onSubmit={handleOpenLinkConfirm}>
-                  <Stack space="space.100">
-                    <Text weight="semibold">Requirement ID</Text>
-                    <Inline space="space.100" alignBlock="center">
-                      <Textfield
-                        name="requirementId"
-                        value={reqIdInput}
-                        placeholder="e.g. REQ-C01"
-                        onChange={(e) => {
-                          setReqIdInput(e.target.value);
-                          if (formError) setFormError(null);
-                        }}
-                      />
-                      <Button type="submit" appearance="primary" isDisabled={linking}>
-                        Link requirement
-                      </Button>
-                    </Inline>
-                    <Text size="small">
-                      Links {issueKey} to the latest version of the requirement and saves a baseline snapshot on the Jira issue.
-                    </Text>
-                  </Stack>
-                </Form>
-              </Stack>
-            </Box>
+            {!isUnlinked ? linkCard : null}
           </>
         )}
       </Stack>
@@ -353,7 +541,7 @@ function IssuePanelApp() {
         {linkModalOpen ? (
           <Modal onClose={handleCloseLinkModal} width="small">
             <ModalHeader>
-              <ModalTitle>Confirm requirement link</ModalTitle>
+              <ModalTitle>{isSameLinkedReq ? 'Confirm snapshot re-baseline' : 'Confirm requirement link'}</ModalTitle>
             </ModalHeader>
             <ModalBody>
               <Stack space="space.150">
@@ -363,30 +551,125 @@ function IssuePanelApp() {
                   </SectionMessage>
                 ) : null}
 
-                <SectionMessage appearance="warning" title="This action updates the Jira issue">
+                <SectionMessage
+                  appearance={isSameLinkedReq ? 'information' : 'warning'}
+                  title={isSameLinkedReq ? 'Re-baseline snapshot on this Jira issue' : 'This action updates the Jira issue'}
+                >
                   <Text>
-                    Linking {issueKey} to {pendingReqId} will write the &quot;drift-ledger.link&quot; issue property with a snapshot of the current requirement fields and acceptance criteria.
+                    {isSameLinkedReq
+                      ? `Re-baselining updates the stored baseline snapshot on ${issueKey} to the latest version of ${pendingReqId}. Open drift findings will resolve if fields now match.`
+                      : `Linking ${issueKey} to ${pendingReqId} will store a baseline snapshot of the current requirement fields and acceptance criteria on this Jira issue.`}
                   </Text>
                 </SectionMessage>
-
-                <Checkbox
-                  name="confirmLinkRequirement"
-                  label={`I confirm linking ${issueKey} to ${pendingReqId}.`}
-                  isChecked={linkConfirmed}
-                  onChange={(e) => setLinkConfirmed(Boolean(e.target.checked))}
-                />
               </Stack>
             </ModalBody>
             <ModalFooter>
               <Button appearance="subtle" isDisabled={linking} onClick={handleCloseLinkModal}>
                 Cancel
               </Button>
-              <Button
-                appearance="primary"
-                isDisabled={!linkConfirmed || linking}
-                onClick={handleConfirmLink}
-              >
-                {linking ? 'Linking...' : 'Confirm & link'}
+              <Button appearance="primary" isDisabled={linking} onClick={handleConfirmLink}>
+                {linking ? 'Saving...' : isSameLinkedReq ? 'Re-baseline snapshot' : 'Confirm & link'}
+              </Button>
+            </ModalFooter>
+          </Modal>
+        ) : null}
+      </ModalTransition>
+
+      <DiffDetailModal
+        finding={detailFinding}
+        onClose={() => setDetailFinding(null)}
+        onAcknowledge={
+          canEditIssues
+            ? (f) => {
+                setAckTarget(f);
+                setAckNote(f.note || '');
+                setAckError(null);
+              }
+            : null
+        }
+        onCreateFix={
+          canCreateIssues
+            ? (f) => {
+                setFixTarget(f);
+                setFixError(null);
+              }
+            : null
+        }
+      />
+
+      {/* Acknowledge Finding Modal */}
+      <ModalTransition>
+        {ackTarget ? (
+          <Modal onClose={() => !ackSubmitting && setAckTarget(null)} width="medium">
+            <ModalHeader>
+              <ModalTitle>{ackTarget.note ? 'Edit acknowledgement note' : 'Acknowledge finding'}</ModalTitle>
+            </ModalHeader>
+            <ModalBody>
+              <Stack space="space.150">
+                {ackError ? (
+                  <SectionMessage appearance="error" title="Could not acknowledge">
+                    <Text>{ackError}</Text>
+                  </SectionMessage>
+                ) : null}
+                <Inline space="space.100" alignBlock="center" shouldWrap>
+                  <Lozenge appearance={severityAppearance(ackTarget.severity)}>{severityLabel(ackTarget.severity)}</Lozenge>
+                  <Lozenge appearance="default">{packShortLabel(ackTarget.pack)}</Lozenge>
+                  <Text size="small" color="color.text.subtle">
+                    {formatRuleLabel(ackTarget.ruleId)}
+                  </Text>
+                </Inline>
+                <Text weight="semibold">{ackTarget.title || formatRuleLabel(ackTarget.ruleId)}</Text>
+                <Textfield
+                  name="issueAckNote"
+                  value={ackNote}
+                  maxLength={500}
+                  placeholder="Optional note (e.g. scheduled for next sprint)"
+                  onChange={(e) => setAckNote(e.target.value)}
+                />
+              </Stack>
+            </ModalBody>
+            <ModalFooter>
+              <Button appearance="subtle" isDisabled={ackSubmitting} onClick={() => setAckTarget(null)}>
+                Cancel
+              </Button>
+              <Button appearance="primary" isDisabled={ackSubmitting} onClick={handleAcknowledge}>
+                {ackSubmitting ? 'Saving...' : 'Acknowledge'}
+              </Button>
+            </ModalFooter>
+          </Modal>
+        ) : null}
+      </ModalTransition>
+
+      {/* Create Fix Task Modal */}
+      <ModalTransition>
+        {fixTarget ? (
+          <Modal onClose={() => !fixSubmitting && setFixTarget(null)} width="medium">
+            <ModalHeader>
+              <ModalTitle>Create fix task</ModalTitle>
+            </ModalHeader>
+            <ModalBody>
+              <Stack space="space.150">
+                {fixError ? (
+                  <SectionMessage appearance="error" title="Could not create fix task">
+                    <Text>{fixError}</Text>
+                  </SectionMessage>
+                ) : null}
+                <SectionMessage appearance="warning" title="This action creates a Jira issue">
+                  <Text>Creates a fix task in {projectKey} linked to {issueKey} with the requirement evidence.</Text>
+                </SectionMessage>
+                {evidenceView(fixTarget.evidence, { expanded: true }).items.map((itemRow, idx) => (
+                  <Text key={`issue-fix-ev-${idx}`} size="small">
+                    {itemRow.text}
+                  </Text>
+                ))}
+              </Stack>
+            </ModalBody>
+            <ModalFooter>
+              <Button appearance="subtle" isDisabled={fixSubmitting} onClick={() => setFixTarget(null)}>
+                Cancel
+              </Button>
+              <Button appearance="primary" isDisabled={fixSubmitting} onClick={handleCreateFix}>
+                {fixSubmitting ? 'Creating...' : 'Create fix task'}
               </Button>
             </ModalFooter>
           </Modal>

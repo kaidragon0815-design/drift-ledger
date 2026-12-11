@@ -86,6 +86,7 @@ test('scheduledScan & handleIssueUpdatedEvent: auto-scan respects autoScan toggl
   let searches = 0;
   const jira = {
     canBrowseProject: async () => true,
+    canAdministerProject: async () => true,
     searchProjectIssues: async () => {
       searches += 1;
       return [];
@@ -94,7 +95,8 @@ test('scheduledScan & handleIssueUpdatedEvent: auto-scan respects autoScan toggl
   const notion = {
     fetchNotionRequirementsWithMeta: async () => ({ requirements: [], hasMore: false, warnings: [] }),
   };
-  const svc = createService({ kvs, jira, notion, clock: () => '2026-12-07T15:00:00.000Z' });
+  let now = 1_000_000;
+  const svc = createService({ kvs, jira, notion, clock: () => '2026-12-07T15:00:00.000Z', nowMs: () => now });
   await svc.saveConfig({ projectKey: 'DL', notionDatabaseId: '42ed941b6cd7815bbb80c8b92f4e3ef2', packs: ['campaign'], autoScan: true });
   await svc.store.setSecret('notion:token', 'ntn_test_token_12345678');
 
@@ -103,6 +105,7 @@ test('scheduledScan & handleIssueUpdatedEvent: auto-scan respects autoScan toggl
   assert.equal(sched.results[0].ok, true);
   assert.equal(searches, 1);
 
+  now += 65_000;
   const evRes = await svc.handleIssueUpdatedEvent({ issue: { key: 'DL-14' } });
   assert.equal(evRes.ok, true);
   assert.equal(searches, 2);
@@ -119,6 +122,8 @@ test('createFixTask: links fix task back to drifted Jira issue and embeds Notion
   const linked = [];
   const jira = {
     canBrowseProject: async () => true,
+    canEditIssues: async () => true,
+    canCreateIssues: async () => true,
     createIssue: async (args) => {
       created.push(args);
       return 'DL-99';

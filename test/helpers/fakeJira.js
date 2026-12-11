@@ -17,12 +17,15 @@ function makeClock(start = '2026-12-06T00:00:00.000Z', stepMs = 60000) {
  * `noDeletePermission`: project keys where the DELETE_ISSUES permission check says no.
  * `moved`: Map old key → new key (GET of the old key returns the moved issue under its new key).
  */
-function createFakeJira(clock, { denied = [], admin = false, cannotDelete = [], noDeletePermission = [] } = {}) {
+function createFakeJira(clock, { denied = [], admin = false, cannotDelete = [], noDeletePermission = [], noAdminPermission = [], noEditPermission = [], noCreatePermission = [] } = {}) {
   const issues = new Map();
   const counters = {};
   const calls = [];
   const deniedSet = new Set(denied);
   const noDeleteSet = new Set(noDeletePermission);
+  const noAdminSet = new Set(noAdminPermission);
+  const noEditSet = new Set(noEditPermission);
+  const noCreateSet = new Set(noCreatePermission);
   const moved = new Map();
   return {
     issues,
@@ -37,6 +40,28 @@ function createFakeJira(clock, { denied = [], admin = false, cannotDelete = [], 
     async canBrowseProject(pk) {
       calls.push(['browse', pk]);
       return !deniedSet.has(pk);
+    },
+    async canAdministerProject(pk) {
+      calls.push(['canAdminProject', pk]);
+      return !deniedSet.has(pk) && !noAdminSet.has(pk);
+    },
+    async canEditIssues(pk) {
+      calls.push(['canEdit', pk]);
+      return !deniedSet.has(pk) && !noEditSet.has(pk);
+    },
+    async canCreateIssues(pk) {
+      calls.push(['canCreate', pk]);
+      return !deniedSet.has(pk) && !noCreateSet.has(pk);
+    },
+    async getProjectPermissions(pk) {
+      const browse = !deniedSet.has(pk);
+      return {
+        browseProject: browse,
+        administerProject: browse && !noAdminSet.has(pk),
+        editIssues: browse && !noEditSet.has(pk),
+        createIssues: browse && !noCreateSet.has(pk),
+        deleteIssues: browse && !noDeleteSet.has(pk),
+      };
     },
     async searchProjectIssues(pk) {
       calls.push(['search', pk]);
@@ -53,6 +78,19 @@ function createFakeJira(clock, { denied = [], admin = false, cannotDelete = [], 
       const w = issues.get(key);
       w.requirementId = value.requirementId;
       w.snapshot = value.snapshot;
+      return true;
+    },
+    async deleteLinkProperty(key) {
+      calls.push(['deleteLink', key]);
+      const w = issues.get(key);
+      if (w) {
+        w.requirementId = null;
+        w.snapshot = null;
+      }
+      return true;
+    },
+    async linkIssues({ inwardKey, outwardKey }) {
+      calls.push(['linkIssues', inwardKey, outwardKey]);
       return true;
     },
     async createIssue({ projectKey, summary, labels = [], dueDate = null }) {

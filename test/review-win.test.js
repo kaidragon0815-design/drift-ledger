@@ -37,7 +37,7 @@ const projectKeys = (kvs, pk) => [...kvs.map.keys()].filter((k) => k.endsWith(`:
 
 test('High-1 resetDemo never deletes a recorded issue that was moved to another project (live key differs)', async () => {
   const { svc, jira } = setup();
-  await svc.loadDemo({ projectKey: 'DL', scenario: 'print-proof', phase: 1, dryRun: false });
+  await svc.loadDemo({ projectKey: 'DL', scenario: 'print-proof', phase: 1, dryRun: false, confirm: 'CONFIRM' });
   // DL-1 was moved to PROD: Jira resolves the old key DL-1 to PROD-99, which still carries the demo label.
   const movedIssue = { ...jira.issues.get('DL-1'), key: 'PROD-99' };
   jira.issues.delete('DL-1');
@@ -57,7 +57,7 @@ test('High-1 resetDemo never deletes a recorded issue that was moved to another 
 
 test('High-2 resetDemo without Delete issues permission touches nothing (no GET/DELETE, KVS intact)', async () => {
   const { svc, jira, kvs } = setup({ noDeletePermission: ['DL'] });
-  await svc.loadDemo({ projectKey: 'DL', scenario: 'print-proof', phase: 1, dryRun: false });
+  await svc.loadDemo({ projectKey: 'DL', scenario: 'print-proof', phase: 1, dryRun: false, confirm: 'CONFIRM' });
   const before = structuredClone([...kvs.map.entries()]);
   const calls = jira.calls.length;
   const r = await svc.resetDemo({ projectKey: 'DL', confirm: 'RESET' });
@@ -86,7 +86,7 @@ test('High-2 resetDemo with no demo record returns "No demo loaded" and never wi
 
 test('High-2 resetDemo keeps the ledger and history when a recorded, labelled issue fails to delete', async () => {
   const { svc, kvs } = setup({ cannotDelete: ['DL-1'] });
-  await svc.loadDemo({ projectKey: 'DL', scenario: 'print-proof', phase: 1, dryRun: false });
+  await svc.loadDemo({ projectKey: 'DL', scenario: 'print-proof', phase: 1, dryRun: false, confirm: 'CONFIRM' });
   await kvs.set('reqhist:DL:REQ-N01', { versions: [] });
   await kvs.set('reqhistindex:DL', ['REQ-N01']);
   const r = await svc.resetDemo({ projectKey: 'DL', confirm: 'RESET' });
@@ -148,6 +148,16 @@ function fakeJiraRest(latencyMs) {
       const method = init.method || 'GET';
       let m;
       if (method === 'GET' && /^\/rest\/api\/3\/project\/[A-Z]+$/.test(p)) return reply(200, { key: p.split('/').pop() });
+      if (method === 'GET' && p === '/rest/api/3/mypermissions') {
+        return reply(200, {
+          permissions: {
+            BROWSE_PROJECTS: { havePermission: true },
+            ADMINISTER_PROJECTS: { havePermission: true },
+            EDIT_ISSUES: { havePermission: true },
+            CREATE_ISSUES: { havePermission: true },
+          },
+        });
+      }
       if (method === 'GET' && /\/issue\/createmeta\/[A-Z]+\/issuetypes$/.test(p)) {
         stats.createmeta++;
         return reply(200, { issueTypes: [{ id: '10001', name: 'Task', subtask: false }] });
@@ -200,7 +210,7 @@ test('High-3 loadDemo: 12 issues with 300 ms per Jira request finish well under 
   const rest = fakeJiraRest(300);
   const svc = createService({ kvs: slowKvs(30), jira: createJiraClient({ forge: rest.forge }), confluence: { fetchRequirementsFromPage: async () => [] }, env: {} });
   const t0 = Date.now();
-  const res = await svc.loadDemo({ projectKey: 'DL', scenario: 'all', phase: 1, dryRun: false });
+  const res = await svc.loadDemo({ projectKey: 'DL', scenario: 'all', phase: 1, dryRun: false, confirm: 'CONFIRM' });
   const elapsed = Date.now() - t0;
   assert.equal(res.partial, false);
   assert.equal(res.created.length, 12);
@@ -220,7 +230,7 @@ test('High-3 loadDemo is time-boxed: partial results resume on the next call wit
   const calls = [];
   for (let round = 0; round < 5; round++) {
     const svc = factory({ demoBudgetMs: 0, nowMs: () => (now += 1) });
-    const r = await svc.loadDemo({ projectKey: 'DL', scenario: 'all', phase: 1, dryRun: false });
+    const r = await svc.loadDemo({ projectKey: 'DL', scenario: 'all', phase: 1, dryRun: false, confirm: 'CONFIRM' });
     calls.push(r);
     if (!r.partial) break;
     assert.equal(r.next, 'call again');
