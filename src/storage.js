@@ -713,8 +713,14 @@ function createStore(kvsArg) {
       dataKeys.push(`reqcache:${projectKey}`);
       if (rc && rc.sharded && Number.isInteger(rc.shards)) {
         const rcGen = Number.isInteger(rc.gen) && rc.gen > 0 ? rc.gen : 0;
-        const shardPrefix = rcGen ? `reqcache:${projectKey}:v${rcGen}:shard:` : `reqcache:${projectKey}:shard:`;
-        for (let i = 0; i < rc.shards; i++) dataKeys.push(`${shardPrefix}${i}`);
+        const maxSweep = Math.max(rc.shards, 8);
+        if (rcGen > 0) {
+          for (let i = 0; i < rc.shards; i++) dataKeys.push(`reqcache:${projectKey}:v${rcGen}:shard:${i}`);
+          if (rcGen > 1) {
+            for (let i = 0; i < maxSweep; i++) dataKeys.push(`reqcache:${projectKey}:v${rcGen - 1}:shard:${i}`);
+          }
+        }
+        for (let i = 0; i < maxSweep; i++) dataKeys.push(`reqcache:${projectKey}:shard:${i}`);
       }
       await deleteShardedValue(`gatecache:${projectKey}`);
       await deleteShardedValue(`scanstatus:${projectKey}`);
@@ -739,9 +745,13 @@ function createStore(kvsArg) {
 }
 
 function normalizeReqHistIndex(v) {
-  if (Array.isArray(v)) return { v: 2, scan: 0, seen: Object.fromEntries(v.filter((x) => typeof x === 'string').map((id) => [id, 0])) };
+  if (Array.isArray(v)) {
+    const seen = Object.create(null);
+    for (const x of v) if (typeof x === 'string') seen[x] = 0;
+    return { v: 2, scan: 0, seen };
+  }
   if (v && typeof v === 'object' && v.seen && typeof v.seen === 'object') {
-    const seen = {};
+    const seen = Object.create(null);
     for (const [id, n] of Object.entries(v.seen)) seen[id] = Number.isInteger(n) ? n : 0;
     return { v: 2, scan: Number.isInteger(v.scan) ? v.scan : 0, seen };
   }

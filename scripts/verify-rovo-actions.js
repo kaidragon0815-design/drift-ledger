@@ -100,10 +100,13 @@ async function verifyRovoAndMcp() {
     ver = 2;
     discount = '25%';
 
-    // 3. run-scan (confirmationRequired -> confirmed: true)
+    // 3. run-scan (confirmationRequired + string "true" forgery -> confirmed: true)
     const scanGate = await actions.runScan({ context: { jira: { projectKey: 'DL' } } });
     assert.equal(scanGate.confirmationRequired, true);
     assert.equal(scanGate.written, false);
+    const scanForged = await actions.runScan({ confirmed: 'true', context: { jira: { projectKey: 'DL' } } });
+    assert.equal(scanForged.confirmationRequired, true);
+    assert.equal(scanForged.written, false);
     const scanDone = await actions.runScan({ confirmed: true, context: { jira: { projectKey: 'DL' }, accountId: 'acc-1' } });
     assert.equal(scanDone.ok, true);
     assert.ok(scanDone.summary.total >= 1);
@@ -130,17 +133,23 @@ async function verifyRovoAndMcp() {
     assert.ok(portfolio.totalProjects >= 1);
     assert.equal(portfolio.projects[0].projectKey, 'DL');
 
-    // 8. acknowledge-drift (with workItemKey + confirmation gate)
+    // 8. acknowledge-drift (with workItemKey + confirmation gate + string "true" forgery)
     const ackGate = await actions.acknowledgeDrift({ findingId: fid, workItemKey: issueKey, note: 'On it', context: { jira: { projectKey: 'DL' } } });
     assert.equal(ackGate.confirmationRequired, true);
     assert.equal(ackGate.written, false);
+    const ackForged = await actions.acknowledgeDrift({ findingId: fid, workItemKey: issueKey, note: 'On it', confirmed: 'true', context: { jira: { projectKey: 'DL' } } });
+    assert.equal(ackForged.confirmationRequired, true);
+    assert.equal(ackForged.written, false);
     const ackDone = await actions.acknowledgeDrift({ findingId: fid, workItemKey: issueKey, note: 'On it', confirmed: true, context: { jira: { projectKey: 'DL' }, accountId: 'acc-1' } });
     assert.equal(ackDone.ok, true);
 
-    // 9. create-fix-task (confirmation gate + Jira task creation)
+    // 9. create-fix-task (confirmation gate + string "true" forgery + Jira task creation)
     const fixGate = await actions.createFixTask({ findingId: fid, context: { jira: { projectKey: 'DL' } } });
     assert.equal(fixGate.confirmationRequired, true);
     assert.equal(fixGate.written, false);
+    const fixForged = await actions.createFixTask({ findingId: fid, confirmed: 'true', context: { jira: { projectKey: 'DL' } } });
+    assert.equal(fixForged.confirmationRequired, true);
+    assert.equal(fixForged.written, false);
     const fixDone = await actions.createFixTask({ findingId: fid, confirmed: true, context: { jira: { projectKey: 'DL' }, accountId: 'acc-1' } });
     assert.match(fixDone.issueKey, /^DL-\d+$/);
 
@@ -160,6 +169,7 @@ async function verifyRovoAndMcp() {
       ],
       promptInjectionBlocked: true,
       stringConfirmForgeryBlocked: true,
+      stringConfirmForgeryBlockedCount: 4,
       confirmationGatesVerified: 4,
       createdFixIssueKey: fixDone.issueKey,
     };

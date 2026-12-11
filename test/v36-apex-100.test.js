@@ -161,6 +161,7 @@ test('v3.6.0 offline Rovo & MCP verifier passes end-to-end and modular UI Kit st
     'VersionTimelineSection.jsx',
     'ActionModals.jsx',
     'KpiSummaryGrid.jsx',
+    'findingRows.jsx',
     'OnboardingHero.jsx',
     'ExportAuditModal.jsx',
   ]) {

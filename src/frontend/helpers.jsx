@@ -1152,3 +1152,77 @@ export function formatAuditCsv(findings) {
   }
   return rows.join('\n');
 }
+
+export function isWorkItemDone(finding) {
+  if (!finding) return false;
+  if (finding.workItemStatusCategory === 'done') return true;
+  return typeof finding.workItemStatus === 'string' && /done|closed|resolved|完成|已完成|已結案|已關閉/i.test(finding.workItemStatus);
+}
+
+/**
+ * Executive Rework Risk Telemetry: rolls up active findings into 3-second business KPIs
+ * (Done at risk, Ship Gate blockers, mean versions behind, and deduplicated numeric rework highlights).
+ */
+export function computeProjectRiskTelemetry(findings) {
+  const list = Array.isArray(findings) ? findings.filter(Boolean) : [];
+  let openHigh = 0;
+  let openCount = 0;
+  let ackCount = 0;
+  let doneAtRisk = 0;
+  let inProgressAtRisk = 0;
+  let versionsSum = 0;
+  let versionsCount = 0;
+  const exposures = [];
+  const seenExp = new Set();
+
+  for (const f of list) {
+    const st = f.status || 'open';
+    if (st === 'resolved') continue;
+    if (st === 'acknowledged') {
+      ackCount += 1;
+      continue;
+    }
+    openCount += 1;
+    if (f.severity === 'high') openHigh += 1;
+    if (isWorkItemDone(f)) {
+      doneAtRisk += 1;
+    } else if (f.workItemStatusCategory === 'indeterminate' || /in progress|review|doing|開發|進行中|審核/i.test(String(f.workItemStatus || ''))) {
+      inProgressAtRisk += 1;
+    }
+    const vb = Number(f.versionsBehind);
+    if (Number.isFinite(vb) && vb > 0) {
+      versionsSum += vb;
+      versionsCount += 1;
+    }
+    const exp = estimateReworkExposure(f);
+    if (exp && !seenExp.has(exp) && exposures.length < 3) {
+      seenExp.add(exp);
+      exposures.push(exp);
+    }
+  }
+
+  const avgVersionsBehind = versionsCount > 0 ? Math.round((versionsSum / versionsCount) * 10) / 10 : 0;
+  const parts = [];
+  if (openHigh > 0) parts.push(`${openHigh} Ship Gate blocker(s)`);
+  if (doneAtRisk > 0) parts.push(`${doneAtRisk} Done item(s) out of sync`);
+  if (inProgressAtRisk > 0) parts.push(`${inProgressAtRisk} In-Progress item(s) drifting`);
+  if (avgVersionsBehind > 0) parts.push(`avg ${avgVersionsBehind} version(s) behind`);
+
+  const headline = parts.length
+    ? parts.join(' · ')
+    : ackCount > 0
+      ? `0 open risks (${ackCount} acknowledged)`
+      : 'All tracked deliverables match their current requirement';
+
+  return {
+    openCount,
+    ackCount,
+    openHigh,
+    doneAtRisk,
+    inProgressAtRisk,
+    shipGateBlockedCount: openHigh,
+    avgVersionsBehind,
+    topExposures: exposures,
+    headline,
+  };
+}

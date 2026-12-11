@@ -22,6 +22,7 @@ import {
   formatFieldName,
   formatRuleLabel,
   isEvidenceItem,
+  isWorkItemDone,
   packShortLabel,
   severityAppearance,
   severityLabel,
@@ -58,6 +59,7 @@ const latestBoxStyle = xcss({
 
 export function LiveContrastStrip({
   findings = [],
+  excludeFindingId = null,
   isPreviewMode = false,
   canEditIssues = false,
   busy = false,
@@ -68,13 +70,14 @@ export function LiveContrastStrip({
     .filter((f) => f && (f.status || 'open') === 'open' && Array.isArray(f.evidence) && f.evidence.some(isEvidenceItem))
     .sort(
       (a, b) =>
-        Number(b.workItemStatusCategory === 'done') - Number(a.workItemStatusCategory === 'done') ||
+        Number(isWorkItemDone(b)) - Number(isWorkItemDone(a)) ||
         severityRank(a.severity) - severityRank(b.severity) ||
         Number(Array.isArray(b.evidence) && b.evidence.some((e) => e && e.actual !== undefined && e.expected !== undefined)) -
           Number(Array.isArray(a.evidence) && a.evidence.some((e) => e && e.actual !== undefined && e.expected !== undefined)),
     );
 
-  const top = openFindings[0];
+  const distinct = excludeFindingId ? openFindings.filter((f) => f.id !== excludeFindingId) : openFindings;
+  const top = distinct[0] || openFindings[0];
   if (!top) return null;
 
   const ev = top.evidence.find((e) => isEvidenceItem(e) && e.field && (e.actual !== undefined || e.expected !== undefined)) || top.evidence.find(isEvidenceItem);
@@ -84,9 +87,7 @@ export function LiveContrastStrip({
   const builtAgainst = truncateText(displayValue(ev.actual), 90);
   const nowRequired = truncateText(displayValue(ev.expected), 90);
   const exposure = estimateReworkExposure(top);
-  const isDone =
-    top.workItemStatusCategory === 'done' ||
-    (typeof top.workItemStatus === 'string' && /done|closed|resolved|已完成|已結案|已關閉/i.test(top.workItemStatus));
+  const isDone = isWorkItemDone(top);
 
   return (
     <Box xcss={stripBoxStyle}>

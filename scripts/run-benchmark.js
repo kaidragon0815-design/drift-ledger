@@ -1,0 +1,153 @@
+// Drift Ledger — zero-dependency self-audit & deterministic scale benchmark runner. Created 2026-12-06.
+// Usage: node scripts/run-benchmark.js
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { performance } = require('node:perf_hooks');
+
+const timing = require('../src/timing');
+timing.setTimingSink(() => {});
+
+const engine = require('../src/engine');
+const { verifyBundleObject } = require('./verify-bundle');
+const { verifyRovoAndMcp } = require('./verify-rovo-actions');
+
+function runBenchmark() {
+  const root = path.join(__dirname, '..');
+
+  // 1. Scale throughput: 100 requirements x 200 work items across all 4 industry packs
+  const packs = ['campaign', 'mold-eco', 'print-proof', 'insurance'];
+  const requirements = [];
+  const items = [];
+  for (let i = 0; i < 100; i += 1) {
+    const reqId = `REQ-${String(i + 1).padStart(3, '0')}`;
+    const pack = packs[i % packs.length];
+    requirements.push({
+      id: reqId,
+      source: 'notion',
+      title: `Spec ${reqId}`,
+      version: 2,
+      status: 'active',
+      pack,
+      fields: {
+        discountPct: '25%',
+        offerPrice: 'TWD 1200',
+        tolerance: '±0.05 mm',
+        approvedProofVersion: 'v4',
+        termsVersion: '2026-Q4',
+      },
+      acceptance: ['Must match latest brief terms'],
+    });
+  }
+  for (let j = 0; j < 200; j += 1) {
+    const reqId = `REQ-${String((j % 100) + 1).padStart(3, '0')}`;
+    const drifted = j % 2 === 0;
+    items.push({
+      key: `DL-${j + 1}`,
+      summary: `Work item ${j + 1}`,
+      status: 'In Progress',
+      statusCategory: 'indeterminate',
+      requirementId: reqId,
+      snapshot: {
+        requirementVersion: drifted ? 1 : 2,
+        capturedAt: '2026-12-01T00:00:00Z',
+        acceptance: ['Must match latest brief terms'],
+        fields: drifted
+          ? { discountPct: '20%', offerPrice: '1280', tolerance: '0.1 mm', approvedProofVersion: 'v3', termsVersion: '2026-Q3' }
+          : { discountPct: '25%', offerPrice: 'TWD 1,200', tolerance: '50 um', approvedProofVersion: 'v4', termsVersion: '2026-Q4' },
+      },
+    });
+  }
+
+  const t0 = performance.now();
+  const scanRes = engine.scan({ requirements, workItems: items, packs, now: '2026-12-12T00:00:00Z' });
+  const engineMs = Math.round((performance.now() - t0) * 100) / 100;
+
+  // 2. Cryptographic dual-digest + HMAC ledger applyScan + offline tamper test (200 findings)
+  const hmacKey = '0123456789abcdef'.repeat(4);
+  const sampleFindings = scanRes.findings.slice(0, 200);
+  const t1 = performance.now();
+  const entries = engine.applyScan([], sampleFindings, { now: '2026-12-12T00:00:00Z', by: 'bench', hmacKey });
+  const ledgerMs = Math.round((performance.now() - t1) * 100) / 100;
+  const headHash = entries.length ? entries[entries.length - 1].hash : null;
+  const cleanVerify = verifyBundleObject({ projectKey: 'BENCH', summary: { headHash }, entries }, { hmacKey });
+  const tamperedEntries = entries.map((e, idx) => (idx === 0 ? { ...e, finding: { ...e.finding, title: 'tampered' } } : e));
+  const tamperVerify = verifyBundleObject({ projectKey: 'BENCH', summary: { headHash }, entries: tamperedEntries }, { hmacKey });
+
+  // 3. Security & UI Kit structural invariants
+  const engineFiles = fs.readdirSync(path.join(root, 'src', 'engine')).filter((f) => f.endsWith('.js'));
+  const forgeImportsInEngine = engineFiles.filter((f) => /@forge\//.test(fs.readFileSync(path.join(root, 'src', 'engine', f), 'utf8')));
+  const feDir = path.join(root, 'src', 'frontend');
+  const feFiles = fs.readdirSync(feDir).filter((f) => f.endsWith('.jsx'));
+  let inlineStyleCount = 0;
+  for (const f of feFiles) {
+    const matches = fs.readFileSync(path.join(feDir, f), 'utf8').match(/style=/g);
+    if (matches) inlineStyleCount += matches.length;
+  }
+  const projectPageLines = fs.readFileSync(path.join(feDir, 'projectPage.jsx'), 'utf8').split('\n').length;
+  const manifestText = fs.readFileSync(path.join(root, 'manifest.yml'), 'utf8');
+  const scopesCount = (manifestText.match(/^\s+- (read|write|storage):/gm) || []).length;
+  const egressCount = (manifestText.match(/https:\/\/api\.notion\.com/g) || []).length;
+
+  return verifyRovoAndMcp().then((rovo) => {
+    const ok =
+      engineMs < 500 &&
+      scanRes.findings.length > 0 &&
+      cleanVerify.ok === true &&
+      tamperVerify.ok === false &&
+      rovo.ok === true &&
+      forgeImportsInEngine.length === 0 &&
+      inlineStyleCount === 0 &&
+      projectPageLines < 1700 &&
+      scopesCount === 4 &&
+      egressCount >= 1;
+
+    return {
+      ok,
+      scaleBenchmark: {
+        requirements: requirements.length,
+        workItems: items.length,
+        packs: packs.length,
+        findingsGenerated: scanRes.findings.length,
+        engineMs,
+      },
+      ledgerSecurity: {
+        entriesSealed: entries.length,
+        ledgerMs,
+        bundleVerified: cleanVerify.ok,
+        tamperDetected: !tamperVerify.ok,
+      },
+      rovoAndMcp: {
+        ok: rovo.ok,
+        manifestActionSchemasVerified: rovo.manifestActionSchemasVerified,
+        rovoActionsVerified: rovo.rovoActionsVerified.length,
+        mcpToolsVerified: rovo.mcpToolsVerified.length,
+        stringConfirmForgeryBlockedCount: rovo.stringConfirmForgeryBlockedCount,
+        promptInjectionBlocked: rovo.promptInjectionBlocked,
+      },
+      invariants: {
+        forgeImportsInEngine: forgeImportsInEngine.length,
+        zeroLlmCalls: !/@forge\/llm/.test(manifestText),
+        inlineStyleCount,
+        projectPageLines,
+        scopesCount,
+        readOnlyNotionEgress: egressCount,
+      },
+    };
+  });
+}
+
+if (require.main === module) {
+  runBenchmark()
+    .then((res) => {
+      console.log(JSON.stringify(res, null, 2));
+      process.exit(res.ok ? 0 : 1);
+    })
+    .catch((err) => {
+      console.error(JSON.stringify({ ok: false, error: err && err.message ? err.message : String(err) }, null, 2));
+      process.exit(1);
+    });
+}
+
+module.exports = { runBenchmark };

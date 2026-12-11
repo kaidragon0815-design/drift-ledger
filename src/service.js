@@ -5,6 +5,7 @@
  */
 'use strict';
 
+const crypto = require('node:crypto');
 const engine = require('./engine');
 const { compareFindings, buildSnapshot, SEVERITIES, valuesEqual, hashAcceptance } = require('./engine/model');
 const { PACKS_BY_KEY } = require('./engine/packs');
@@ -458,7 +459,8 @@ function createService(deps = {}) {
     const useSharedSourceCache = background && typeof store.getSourceCache === 'function' && typeof store.setSourceCache === 'function';
     const fieldAliases = config.fieldAliases || null;
     const aliasSig = fieldAliases ? Object.entries(fieldAliases).map(([k, v]) => `${k}=${v}`).sort().join(';') : '';
-    const prefixSig = `${reqIdPrefixes.join(',')}${aliasSig ? `|${aliasSig}` : ''}`;
+    const aliasHash = aliasSig ? crypto.createHash('sha256').update(aliasSig).digest('hex').slice(0, 12) : '';
+    const prefixSig = `${reqIdPrefixes.join(',')}${aliasHash ? `:a${aliasHash}` : ''}`;
     const fetchConfluencePageCached = async (pageId) => {
       const ck = `conf:${pageId}:${prefixSig}`;
       if (useSharedSourceCache) {
@@ -644,7 +646,7 @@ function createService(deps = {}) {
       } else {
         await mapLimit(stale, HISTORY_CONCURRENCY, (id) => store.deleteReqHistory(projectKey, id));
       }
-      const next = { ...index.seen };
+      const next = Object.assign(Object.create(null), index.seen);
       for (const id of stale) delete next[id];
       for (const id of current) next[id] = scan;
       await store.setReqHistIndex(projectKey, { v: 2, scan, seen: next });
@@ -1905,7 +1907,10 @@ function createService(deps = {}) {
       )
       .catch((e) => ({ failed: notionErrorMessage(e, token) }));
     if (meta.failed) throw new Error(`Notion database: ${meta.failed}`);
-    const h = await applyNotionHistory(pk, meta.requirements, { persist: !isDry });
+    const h = await applyNotionHistory(pk, meta.requirements, {
+      persist: !isDry,
+      reqIdPrefixes: normalizeReqIdPrefixes(config.reqIdPrefixes),
+    });
     const notionReqs = h.requirements.map((r) => ({ ...r, source: r.source || 'notion' }));
     const { plan, warnings } = buildNotionDemoPlan(notionReqs, { demo, now });
     warnings.unshift(...[...meta.warnings, ...h.warnings].map((w) => `Notion database: ${redact(w, token)}`));

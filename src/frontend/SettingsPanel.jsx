@@ -331,6 +331,29 @@ export function SettingsPanel({
         </Stack>
       </Box>
 
+      {/* Workflow Ship Gate & Source Health Verification Guide */}
+      <Box xcss={subSectionStyle}>
+        <Stack space="space.100">
+          <Inline spread="space-between" alignBlock="center" shouldWrap>
+            <Heading size="small">Workflow Ship Gate &amp; Source Health</Heading>
+            <Inline space="space.075">
+              <Lozenge appearance={confluenceIdsInput.trim() ? 'success' : 'default'}>
+                {confluenceIdsInput.trim() ? 'Confluence Zero-Egress Ready' : 'Confluence Unset'}
+              </Lozenge>
+              <Lozenge appearance={notionDbInput.trim() ? 'inprogress' : 'default'}>
+                {notionDbInput.trim() ? 'Notion Read-Only Ready' : 'Notion Unset'}
+              </Lozenge>
+              <Lozenge appearance={autoScanEnabled ? 'success' : 'default'}>
+                {autoScanEnabled ? 'Auto-Scan ON' : 'Auto-Scan Manual'}
+              </Lozenge>
+            </Inline>
+          </Inline>
+          <Text size="small" color="color.text.subtle">
+            {`Active column aliases: ${fieldAliasesInput.trim() ? fieldAliasesInput.split(/[,\r\n]+/).filter((x) => x.includes('=')).length : 0} mapping(s). Attach "Drift Ledger — Block open high-risk drift" or "Drift Ledger — Strict compliance gate" via Project settings → Workflows → Done transition → Add validator.`}
+          </Text>
+        </Stack>
+      </Box>
+
       {/* Demo & Notion simulation section */}
       <Box xcss={subSectionStyle}>
         <Stack space="space.100">

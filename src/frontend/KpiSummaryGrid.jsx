@@ -59,6 +59,7 @@ export function KpiSummaryGrid({
   trendLine,
   isPreviewMode,
   scoreNextActionHint,
+  riskTelemetry = null,
   severityFilter,
   activeSummary,
   severityCountsByStatus,
@@ -124,6 +125,18 @@ export function KpiSummaryGrid({
                 })}
               />
             </Box>
+          ) : null}
+          {riskTelemetry ? (
+            <Inline spread="space-between" alignBlock="center" shouldWrap space="space.100">
+              <Text size="small" weight="medium">
+                {`Executive telemetry: ${riskTelemetry.headline}`}
+              </Text>
+              {riskTelemetry.topExposures && riskTelemetry.topExposures.length > 0 ? (
+                <Text size="small" color="color.text.subtle">
+                  {`Quantified rework: ${riskTelemetry.topExposures[0]}`}
+                </Text>
+              ) : null}
+            </Inline>
           ) : null}
         </Stack>
       </Box>

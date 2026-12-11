@@ -5,9 +5,9 @@
  */
 import React, { useState } from 'react';
 import { Button, Inline, Lozenge, SectionMessage, Stack, Text } from '@forge/react';
-import { estimateReworkExposure, severityRank } from './helpers.jsx';
+import { estimateReworkExposure, isWorkItemDone, severityRank } from './helpers.jsx';
 
-export function SpotlightBanner({ findings = [], onInspectTop, onFilterHigh }) {
+export function SpotlightBanner({ findings = [], suppressSingleOverlap = false, onInspectTop, onFilterHigh }) {
   const [selectedIdx, setSelectedIdx] = useState(0);
   const list = Array.isArray(findings) ? findings : [];
   const doneOrBlocking = list
@@ -15,17 +15,18 @@ export function SpotlightBanner({ findings = [], onInspectTop, onFilterHigh }) {
       (f) =>
         f &&
         (f.status || 'open') === 'open' &&
-        (f.workItemStatusCategory === 'done' || f.severity === 'high' || f.ruleId === 'CAMPAIGN_CREATIVE_STALE' || f.ruleId === 'SUPERSEDED_REVISION'),
+        (isWorkItemDone(f) || f.severity === 'high' || f.ruleId === 'CAMPAIGN_CREATIVE_STALE' || f.ruleId === 'SUPERSEDED_REVISION'),
     )
     .sort(
       (a, b) =>
-        Number(b.workItemStatusCategory === 'done') - Number(a.workItemStatusCategory === 'done') ||
+        Number(isWorkItemDone(b)) - Number(isWorkItemDone(a)) ||
         severityRank(a.severity) - severityRank(b.severity),
     );
 
   if (!doneOrBlocking.length) return null;
+  if (suppressSingleOverlap && doneOrBlocking.length === 1) return null;
 
-  const doneFindings = doneOrBlocking.filter((f) => f.workItemStatusCategory === 'done');
+  const doneFindings = doneOrBlocking.filter((f) => isWorkItemDone(f));
   const doneCount = doneFindings.length;
   const doneHighOpenCount = doneFindings.filter((f) => f.severity === 'high').length;
   const topBlockers = doneOrBlocking.slice(0, 3);

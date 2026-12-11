@@ -11,7 +11,6 @@ import ForgeReconciler, {
   Heading,
   HorizontalStackBarChart,
   Inline,
-  Label,
   Link,
   Lozenge,
   Modal,
@@ -42,16 +41,15 @@ import {
   RESET_DEMO_CONFIRM_PHRASE,
   buildPackSeverityChartData,
   computeFallbackScore,
+  computeProjectRiskTelemetry,
   errorMessage,
-  estimateReworkExposure,
   filterFindings,
-  findingStatusAppearance,
-  findingStatusLabel,
   formatFieldAliases,
   formatRuleLabel,
   formatTimestamp,
   groupFindingsByRequirement,
   groupFindingsByWorkItem,
+  isWorkItemDone,
   packShortLabel,
   parseConfluenceIds,
   parseFieldAliases,
@@ -60,15 +58,13 @@ import {
   parseWatchedFields,
   resetResultView,
   scoreView,
-  severityAppearance,
-  severityLabel,
   severityRank,
   summarizeFindingsForFilter,
   toggleExpanded,
   trendText,
 } from './helpers.jsx';
 import { DiffDetailModal } from './DiffDetailModal.jsx';
-import { EvidenceCell } from './issueTrace.jsx';
+import { buildFindingRows } from './findingRows.jsx';
 import { SpotlightBanner } from './SpotlightBanner.jsx';
 import { OnboardingHero } from './OnboardingHero.jsx';
 import { ExportAuditModal } from './ExportAuditModal.jsx';
@@ -1111,346 +1107,33 @@ function ProjectPageApp() {
     { high: { open: 0, ack: 0 }, medium: { open: 0, ack: 0 }, low: { open: 0, ack: 0 } },
   );
 
-  const buildFlatRow = (finding) => {
-    const statusValue = finding.status || 'open';
-    const isChecked = selectedFindingIds.includes(finding.id);
-    return {
-      key: finding.id,
-      cells: [
-        {
-          key: `sel-${finding.id}`,
-          content: (
-            <Checkbox
-              name={`sel-${finding.id}`}
-              label=""
-              isChecked={isChecked}
-              onChange={() => toggleFindingSelection(finding.id)}
-            />
-          ),
-        },
-        {
-          // DynamicTable sorts by cell `key`, so sortable cells carry their sort value as key.
-          key: `${severityRank(finding.severity)}-${finding.id}`,
-          content: (
-            <Stack space="space.050">
-              <Lozenge appearance={severityAppearance(finding.severity)}>
-                {severityLabel(finding.severity)}
-              </Lozenge>
-              <Lozenge appearance={findingStatusAppearance(statusValue)}>
-                {findingStatusLabel(statusValue)}
-              </Lozenge>
-            </Stack>
-          ),
-        },
-        {
-          key: `${finding.ruleId || ''}-${finding.id}`,
-          content: (
-            <Stack space="space.050">
-              <Text weight="medium">{finding.title || formatRuleLabel(finding.ruleId)}</Text>
-              <Inline space="space.075" alignBlock="center" shouldWrap>
-                <Lozenge appearance="default">{packShortLabel(finding.pack)}</Lozenge>
-                {!focusMode ? (
-                  <Text size="small" color="color.text.subtle">
-                    {formatRuleLabel(finding.ruleId)}
-                  </Text>
-                ) : null}
-              </Inline>
-              {finding.fixIssueKey ? (
-                <Link href={`/browse/${finding.fixIssueKey}`} openNewTab>
-                  {`View ${finding.fixIssueKey}`}
-                </Link>
-              ) : null}
-              {finding.note ? (
-                <Text size="small" color="color.text.subtle">
-                  {`Note: ${finding.note}${finding.expiresAt ? ` (expires ${String(finding.expiresAt).slice(0, 10)})` : ''}`}
-                </Text>
-              ) : null}
-            </Stack>
-          ),
-        },
-        {
-          key: `${finding.requirementId || ''}-${finding.workItemKey || ''}-${finding.id}`,
-          content: (
-            <Stack space="space.050">
-              <Text weight="medium">
-                {finding.requirementId
-                  ? reqTitles[finding.requirementId]
-                    ? `${finding.requirementId} — ${reqTitles[finding.requirementId]}`
-                    : finding.requirementId
-                  : '—'}
-              </Text>
-              {finding.workItemKey ? (
-                <Stack space="space.025">
-                  <Inline space="space.075" alignBlock="center" shouldWrap>
-                    <Link href={`/browse/${finding.workItemKey}`} openNewTab>
-                      {finding.workItemKey}
-                    </Link>
-                    {finding.workItemStatus ? (
-                      <Lozenge
-                        appearance={
-                          finding.workItemStatusCategory === 'done' || /done|closed|resolved|已完成|已結案|已關閉/i.test(finding.workItemStatus)
-                            ? 'success'
-                            : 'inprogress'
-                        }
-                      >
-                        {finding.workItemStatus}
-                      </Lozenge>
-                    ) : null}
-                  </Inline>
-                  {finding.workItemSummary ? (
-                    <Text size="small" color="color.text.subtle">
-                      {finding.workItemSummary}
-                    </Text>
-                  ) : null}
-                  {finding.workItemAssignee ? (
-                    <Text size="small" color="color.text.subtle">
-                      {`Owner: ${finding.workItemAssignee}`}
-                    </Text>
-                  ) : null}
-                </Stack>
-              ) : (
-                <Text size="small" color="color.text.subtle">
-                  Unlinked
-                </Text>
-              )}
-            </Stack>
-          ),
-        },
-        {
-          key: `${finding.id}-ev`,
-          content: (
-            <EvidenceCell
-              findingId={finding.id}
-              evidence={finding.evidence}
-              expanded={Boolean(expandedEvidence[finding.id])}
-              onToggle={toggleEvidence}
-            />
-          ),
-        },
-        {
-          key: `${finding.id}-actions`,
-          content: (
-            <Stack space="space.050">
-              <Button appearance="subtle" spacing="compact" onClick={() => setDetailFinding(finding)}>
-                Inspect diff
-              </Button>
-              <ButtonGroup>
-                {finding.ruleId === 'ORPHAN_WORK_ITEM' && finding.workItemKey ? (
-                  <Button
-                    appearance="default"
-                    spacing="compact"
-                    isDisabled={isPreviewMode || !canEditIssues || bulkBusy}
-                    onClick={() => handleBulkNoReq([finding.workItemKey])}
-                  >
-                    Mark no-req
-                  </Button>
-                ) : !finding.fixIssueKey ? (
-                  <Button
-                    appearance="default"
-                    spacing="compact"
-                    isDisabled={isPreviewMode || !canCreateIssues}
-                    onClick={() => openFixModal(finding)}
-                  >
-                    Create fix
-                  </Button>
-                ) : null}
-                <Button
-                  appearance="subtle"
-                  spacing="compact"
-                  isDisabled={isPreviewMode || !canEditIssues}
-                  onClick={() => openAckModal(finding)}
-                >
-                  {finding.note ? 'Edit note' : 'Acknowledge'}
-                </Button>
-              </ButtonGroup>
-            </Stack>
-          ),
-        },
-      ],
-    };
-  };
+  const rows = buildFindingRows({
+    groupedView,
+    filteredFindings,
+    workItemGroups,
+    selectedFindingIds,
+    toggleFindingSelection,
+    expandedEvidence,
+    toggleEvidence,
+    expandedWorkItems,
+    setExpandedWorkItems,
+    reqTitles,
+    focusMode,
+    isPreviewMode,
+    canEditIssues,
+    canCreateIssues,
+    bulkBusy,
+    setDetailFinding,
+    openFixModal,
+    openAckModal,
+    handleBulkNoReq,
+  });
 
-  const rows = groupedView
-    ? workItemGroups.map((group) => {
-        const primary = group.findings[0];
-        const groupIds = group.findings.map((f) => f.id);
-        const allChecked = groupIds.length > 0 && groupIds.every((id) => selectedFindingIds.includes(id));
-        const isExpanded = Boolean(expandedWorkItems[group.groupKey]);
-        const exposure = estimateReworkExposure(primary);
-        return {
-          key: `grp-${group.groupKey}`,
-          cells: [
-            {
-              key: `sel-grp-${group.groupKey}`,
-              content: (
-                <Checkbox
-                  name={`sel-grp-${group.groupKey}`}
-                  label=""
-                  isChecked={allChecked}
-                  onChange={() => toggleFindingSelection(groupIds)}
-                />
-              ),
-            },
-            {
-              key: `${severityRank(group.topSeverity)}-${group.groupKey}`,
-              content: (
-                <Stack space="space.050">
-                  <Lozenge appearance={severityAppearance(group.topSeverity)}>{severityLabel(group.topSeverity)}</Lozenge>
-                  {group.blocksShipGate ? <Lozenge appearance="removed">Blocks release</Lozenge> : null}
-                </Stack>
-              ),
-            },
-            {
-              key: `title-${group.groupKey}`,
-              content: (
-                <Stack space="space.075">
-                  <Inline space="space.075" alignBlock="center" shouldWrap>
-                    <Text weight="semibold">{primary.title || formatRuleLabel(primary.ruleId)}</Text>
-                    {group.findings.length > 1 ? (
-                      <Lozenge appearance="moved">{`+${group.findings.length - 1} more check(s)`}</Lozenge>
-                    ) : null}
-                  </Inline>
-                  {exposure ? (
-                    <Text size="small" color="color.text.subtle">
-                      {exposure}
-                    </Text>
-                  ) : null}
-                  {group.findings.length > 1 ? (
-                    <Box>
-                      <Button
-                        appearance="subtle"
-                        spacing="compact"
-                        onClick={() => setExpandedWorkItems((prev) => toggleExpanded(prev, group.groupKey))}
-                      >
-                        {isExpanded ? 'Hide checks' : `Show all ${group.findings.length} checks`}
-                      </Button>
-                    </Box>
-                  ) : null}
-                  {isExpanded && group.findings.length > 1 ? (
-                    <Stack space="space.050">
-                      {group.findings.map((sub) => (
-                        <Inline key={`sub-${sub.id}`} space="space.075" alignBlock="center" shouldWrap>
-                          <Checkbox
-                            name={`sel-sub-${sub.id}`}
-                            label=""
-                            isChecked={selectedFindingIds.includes(sub.id)}
-                            onChange={() => toggleFindingSelection(sub.id)}
-                          />
-                          <Lozenge appearance={severityAppearance(sub.severity)}>{severityLabel(sub.severity)}</Lozenge>
-                          <Text size="small">{sub.title}</Text>
-                          <Button appearance="subtle" spacing="compact" onClick={() => setDetailFinding(sub)}>
-                            Diff
-                          </Button>
-                          {!sub.fixIssueKey && sub.ruleId !== 'ORPHAN_WORK_ITEM' ? (
-                            <Button
-                              appearance="subtle"
-                              spacing="compact"
-                              isDisabled={isPreviewMode || !canCreateIssues}
-                              onClick={() => openFixModal(sub)}
-                            >
-                              Create fix
-                            </Button>
-                          ) : null}
-                          <Button
-                            appearance="subtle"
-                            spacing="compact"
-                            isDisabled={isPreviewMode || !canEditIssues}
-                            onClick={() => openAckModal(sub)}
-                          >
-                            {sub.note ? 'Edit note' : 'Ack'}
-                          </Button>
-                        </Inline>
-                      ))}
-                    </Stack>
-                  ) : null}
-                </Stack>
-              ),
-            },
-            {
-              key: `link-${group.groupKey}`,
-              content: (
-                <Stack space="space.050">
-                  <Text weight="medium">
-                    {group.requirementId
-                      ? group.requirementTitle
-                        ? `${group.requirementId} — ${group.requirementTitle}`
-                        : group.requirementId
-                      : '—'}
-                  </Text>
-                  {group.workItemKey ? (
-                    <Inline space="space.075" alignBlock="center" shouldWrap>
-                      <Link href={`/browse/${group.workItemKey}`} openNewTab>
-                        {group.workItemKey}
-                      </Link>
-                      {group.workItemStatus ? (
-                        <Lozenge appearance={group.workItemStatusCategory === 'done' ? 'success' : 'inprogress'}>
-                          {group.workItemStatus}
-                        </Lozenge>
-                      ) : null}
-                    </Inline>
-                  ) : null}
-                  {group.workItemAssignee ? (
-                    <Text size="small" color="color.text.subtle">
-                      {`Owner: ${group.workItemAssignee}`}
-                    </Text>
-                  ) : null}
-                </Stack>
-              ),
-            },
-            {
-              key: `ev-${group.groupKey}`,
-              content: (
-                <EvidenceCell
-                  findingId={primary.id}
-                  evidence={primary.evidence}
-                  expanded={Boolean(expandedEvidence[primary.id])}
-                  onToggle={toggleEvidence}
-                />
-              ),
-            },
-            {
-              key: `act-${group.groupKey}`,
-              content: (
-                <Stack space="space.050">
-                  <Button appearance="primary" spacing="compact" onClick={() => setDetailFinding(primary)}>
-                    Inspect diff
-                  </Button>
-                  <ButtonGroup>
-                    {primary.ruleId === 'ORPHAN_WORK_ITEM' && group.workItemKey ? (
-                      <Button
-                        appearance="default"
-                        spacing="compact"
-                        isDisabled={isPreviewMode || !canEditIssues || bulkBusy}
-                        onClick={() => handleBulkNoReq([group.workItemKey])}
-                      >
-                        No req
-                      </Button>
-                    ) : !primary.fixIssueKey ? (
-                      <Button
-                        appearance="default"
-                        spacing="compact"
-                        isDisabled={isPreviewMode || !canCreateIssues}
-                        onClick={() => openFixModal(primary)}
-                      >
-                        Create fix
-                      </Button>
-                    ) : null}
-                    <Button
-                      appearance="subtle"
-                      spacing="compact"
-                      isDisabled={isPreviewMode || !canEditIssues}
-                      onClick={() => openAckModal(primary)}
-                    >
-                      {primary.note ? 'Edit note' : 'Ack'}
-                    </Button>
-                  </ButtonGroup>
-                </Stack>
-              ),
-            },
-          ],
-        };
-      })
-    : filteredFindings.map(buildFlatRow);
+  const riskTelemetry = computeProjectRiskTelemetry(scopedBaseFindings);
+  const spotlightCandidates = (scopedBaseFindings || [])
+    .filter((f) => f && (f.status || 'open') === 'open' && (isWorkItemDone(f) || f.severity === 'high' || f.ruleId === 'CAMPAIGN_CREATIVE_STALE' || f.ruleId === 'SUPERSEDED_REVISION'))
+    .sort((a, b) => Number(isWorkItemDone(b)) - Number(isWorkItemDone(a)) || severityRank(a.severity) - severityRank(b.severity));
+  const spotlightPrimaryId = spotlightCandidates[0]?.id || null;
 
   const demoWriteBlocked = !demoDryRun && demoConfirmText.trim().toUpperCase() !== JIRA_WRITE_CONFIRM_PHRASE;
   const resetConfirmBlocked = resetConfirmText.trim().toUpperCase() !== RESET_DEMO_CONFIRM_PHRASE;
@@ -1691,6 +1374,7 @@ function ProjectPageApp() {
                 <Stack space="space.150">
                   <SpotlightBanner
                     findings={scopedBaseFindings}
+                    suppressSingleOverlap
                     onInspectTop={(top) => setDetailFinding(top)}
                     onFilterHigh={() => {
                       toggleKpiSeverity('high');
@@ -1698,6 +1382,7 @@ function ProjectPageApp() {
                   />
                   <LiveContrastStrip
                     findings={scopedBaseFindings}
+                    excludeFindingId={spotlightCandidates.length > 1 ? spotlightPrimaryId : null}
                     isPreviewMode={isPreviewMode}
                     canEditIssues={canEditIssues}
                     busy={bulkBusy}
@@ -1710,6 +1395,7 @@ function ProjectPageApp() {
                     trendLine={trendLine}
                     isPreviewMode={isPreviewMode}
                     scoreNextActionHint={scoreNextActionHint}
+                    riskTelemetry={riskTelemetry}
                     severityFilter={severityFilter}
                     activeSummary={activeSummary}
                     severityCountsByStatus={severityCountsByStatus}
@@ -1902,6 +1588,18 @@ function ProjectPageApp() {
         fixError={fixError}
         fixSubmitting={fixSubmitting}
         handleCreateFixTask={handleCreateFixTask}
+        clearAllOpen={clearAllOpen}
+        setClearAllOpen={setClearAllOpen}
+        clearAllError={clearAllError}
+        setClearAllError={setClearAllError}
+        clearAllSubmitting={clearAllSubmitting}
+        demoLoaded={onboarding.demoLoaded}
+        clearAllLinks={clearAllLinks}
+        setClearAllLinks={setClearAllLinks}
+        clearAllConfirm={clearAllConfirm}
+        setClearAllConfirm={setClearAllConfirm}
+        clearAllBlocked={clearAllBlocked}
+        handleClearAllProjectData={handleClearAllProjectData}
       />
 
       <DiffDetailModal
@@ -1929,67 +1627,6 @@ function ProjectPageApp() {
         auditBundleLoading={auditBundleLoading}
         auditBundleText={auditBundleText}
       />
-
-      {/* Clear All Project Data Modal */}
-      <ModalTransition>
-        {clearAllOpen ? (
-          <Modal onClose={() => !clearAllSubmitting && setClearAllOpen(false)} width="medium">
-            <ModalHeader>
-              <ModalTitle>{`Clear all Drift Ledger data in ${projectKey}`}</ModalTitle>
-            </ModalHeader>
-            <ModalBody>
-              <Stack space="space.150">
-                {clearAllError ? (
-                  <SectionMessage appearance="error" title="Could not clear data">
-                    <Text>{clearAllError}</Text>
-                  </SectionMessage>
-                ) : null}
-                <SectionMessage appearance="warning" title="Project administrators only">
-                  <Text>
-                    This permanently removes this project&apos;s Drift Ledger findings, observed Notion history, cache, and source settings. Jira issues themselves are untouched.
-                  </Text>
-                </SectionMessage>
-                {onboarding.demoLoaded ? (
-                  <SectionMessage appearance="warning" title="Demo work items still loaded">
-                    <Text>
-                      Demo work items remain in Jira unless you run Reset demo first (under Settings &amp; Demo).
-                    </Text>
-                  </SectionMessage>
-                ) : null}
-                <Checkbox
-                  name="clearAllLinks"
-                  label="Also remove Drift Ledger link properties from Jira issues"
-                  isChecked={clearAllLinks}
-                  isDisabled={clearAllSubmitting}
-                  onChange={(e) => setClearAllLinks(Boolean(e.target.checked))}
-                />
-                <Stack space="space.050">
-                  <Label labelFor="clear-all-confirm">{`Type ${CLEAR_DATA_CONFIRM_PHRASE} to confirm:`}</Label>
-                  <Textfield
-                    id="clear-all-confirm"
-                    name="clearAllConfirmText"
-                    value={clearAllConfirm}
-                    placeholder={CLEAR_DATA_CONFIRM_PHRASE}
-                    isDisabled={clearAllSubmitting}
-                    onChange={(e) => {
-                      setClearAllConfirm(e.target.value);
-                      if (clearAllError) setClearAllError(null);
-                    }}
-                  />
-                </Stack>
-              </Stack>
-            </ModalBody>
-            <ModalFooter>
-              <Button appearance="subtle" isDisabled={clearAllSubmitting} onClick={() => setClearAllOpen(false)}>
-                Cancel
-              </Button>
-              <Button appearance="danger" isDisabled={clearAllBlocked} onClick={handleClearAllProjectData}>
-                {clearAllSubmitting ? 'Clearing...' : 'Clear all project data'}
-              </Button>
-            </ModalFooter>
-          </Modal>
-        ) : null}
-      </ModalTransition>
 
       {/* Reset Demo Confirm Modal */}
       <ModalTransition>

@@ -85,7 +85,21 @@ export function ActionModals({
   fixError,
   fixSubmitting,
   handleCreateFixTask,
+  // Clear all data modal
+  clearAllOpen,
+  setClearAllOpen,
+  clearAllError,
+  setClearAllError,
+  clearAllSubmitting,
+  demoLoaded,
+  clearAllLinks,
+  setClearAllLinks,
+  clearAllConfirm,
+  setClearAllConfirm,
+  clearAllBlocked,
+  handleClearAllProjectData,
 }) {
+  const clearDataConfirmPhrase = `DELETE ${projectKey || 'PROJECT'}`;
   return (
     <>
       {/* Load Demo Modal */}
@@ -412,6 +426,67 @@ export function ActionModals({
                 onClick={handleCreateFixTask}
               >
                 {fixSubmitting ? 'Creating...' : 'Create fix task'}
+              </Button>
+            </ModalFooter>
+          </Modal>
+        ) : null}
+      </ModalTransition>
+
+      {/* Clear All Project Data Modal */}
+      <ModalTransition>
+        {clearAllOpen ? (
+          <Modal onClose={() => !clearAllSubmitting && setClearAllOpen(false)} width="medium">
+            <ModalHeader>
+              <ModalTitle>{`Clear all Drift Ledger data in ${projectKey}`}</ModalTitle>
+            </ModalHeader>
+            <ModalBody>
+              <Stack space="space.150">
+                {clearAllError ? (
+                  <SectionMessage appearance="error" title="Could not clear data">
+                    <Text>{clearAllError}</Text>
+                  </SectionMessage>
+                ) : null}
+                <SectionMessage appearance="warning" title="Project administrators only">
+                  <Text>
+                    This permanently removes this project&apos;s Drift Ledger findings, observed Notion history, cache, and source settings. Jira issues themselves are untouched.
+                  </Text>
+                </SectionMessage>
+                {demoLoaded ? (
+                  <SectionMessage appearance="warning" title="Demo work items still loaded">
+                    <Text>
+                      Demo work items remain in Jira unless you run Reset demo first (under Settings &amp; Demo).
+                    </Text>
+                  </SectionMessage>
+                ) : null}
+                <Checkbox
+                  name="clearAllLinks"
+                  label="Also remove Drift Ledger link properties from Jira issues"
+                  isChecked={clearAllLinks}
+                  isDisabled={clearAllSubmitting}
+                  onChange={(e) => setClearAllLinks(Boolean(e.target.checked))}
+                />
+                <Stack space="space.050">
+                  <Label labelFor="clear-all-confirm">{`Type ${clearDataConfirmPhrase} to confirm:`}</Label>
+                  <Textfield
+                    id="clear-all-confirm"
+                    name="clearAllConfirmText"
+                    value={clearAllConfirm}
+                    placeholder={clearDataConfirmPhrase}
+                    isDisabled={clearAllSubmitting}
+                    onChange={(e) => {
+                      setClearAllConfirm(e.target.value);
+                      if (clearAllError) setClearAllError(null);
+                    }}
+                  />
+                </Stack>
+              </Stack>
+            </ModalBody>
+            <ModalFooter>
+              <Button appearance="subtle" isDisabled={clearAllSubmitting} onClick={() => setClearAllOpen(false)}>
+                Cancel
+              </Button>
+              <Button appearance="danger" isDisabled={clearAllBlocked} onClick={handleClearAllProjectData}>
+                {clearAllSubmitting ? 'Clearing...' : 'Clear all project data'}
               </Button>
             </ModalFooter>
           </Modal>

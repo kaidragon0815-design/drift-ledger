@@ -21,6 +21,7 @@ import {
   xcss,
 } from '@forge/react';
 import {
+  computeProjectRiskTelemetry,
   formatAuditCsv,
   formatAuditMarkdown,
   formatSlackDigest,
@@ -52,6 +53,7 @@ export function ExportAuditModal({
   auditBundleText = '',
 }) {
   const counts = severityCounts(filteredFindings);
+  const telemetry = computeProjectRiskTelemetry(filteredFindings);
   const headShort = ledgerIntegrity?.headHash ? String(ledgerIntegrity.headHash).slice(0, 12) : null;
   const affectedItems = new Set((filteredFindings || []).map((f) => f?.workItemKey).filter(Boolean)).size;
   const affectedReqs = new Set((filteredFindings || []).map((f) => f?.requirementId).filter(Boolean)).size;
@@ -67,27 +69,32 @@ export function ExportAuditModal({
             <Stack space="space.150">
               {/* Executive Audit Summary & Hash-Chain Receipt Strip */}
               <Box xcss={receiptStripStyle}>
-                <Inline spread="space-between" alignBlock="center" shouldWrap>
-                  <Inline space="space.075" alignBlock="center" shouldWrap>
-                    <Lozenge appearance={rawScore && rawScore.value >= 80 ? 'success' : rawScore && rawScore.value >= 50 ? 'moved' : 'removed'}>
-                      {`Score: ${rawScore && typeof rawScore.value === 'number' ? rawScore.value : '—'}/100`}
-                    </Lozenge>
-                    <Lozenge appearance="removed">{`${counts.high} HIGH`}</Lozenge>
-                    <Lozenge appearance="moved">{`${counts.medium} MED`}</Lozenge>
-                    <Lozenge appearance="default">{`${counts.low} LOW`}</Lozenge>
-                    <Text size="small" color="color.text.subtle">
-                      {`${affectedReqs} brief(s) · ${affectedItems} Jira item(s)`}
-                    </Text>
-                  </Inline>
-                  <Inline space="space.075" alignBlock="center" shouldWrap>
-                    {ledgerIntegrity?.verified ? (
-                      <Lozenge appearance="success">
-                        {`Hash-chain verified (${ledgerIntegrity.hashedEntries || 0} entries)`}
+                <Stack space="space.075">
+                  <Inline spread="space-between" alignBlock="center" shouldWrap>
+                    <Inline space="space.075" alignBlock="center" shouldWrap>
+                      <Lozenge appearance={rawScore && rawScore.value >= 80 ? 'success' : rawScore && rawScore.value >= 50 ? 'moved' : 'removed'}>
+                        {`Score: ${rawScore && typeof rawScore.value === 'number' ? rawScore.value : '—'}/100`}
                       </Lozenge>
-                    ) : null}
-                    {headShort ? <Lozenge appearance="default">{`Head ${headShort}`}</Lozenge> : null}
+                      <Lozenge appearance="removed">{`${counts.high} HIGH`}</Lozenge>
+                      <Lozenge appearance="moved">{`${counts.medium} MED`}</Lozenge>
+                      <Lozenge appearance="default">{`${counts.low} LOW`}</Lozenge>
+                      <Text size="small" color="color.text.subtle">
+                        {`${affectedReqs} brief(s) · ${affectedItems} Jira item(s)`}
+                      </Text>
+                    </Inline>
+                    <Inline space="space.075" alignBlock="center" shouldWrap>
+                      {ledgerIntegrity?.verified ? (
+                        <Lozenge appearance="success">
+                          {`Hash-chain verified (${ledgerIntegrity.hashedEntries || 0} entries)`}
+                        </Lozenge>
+                      ) : null}
+                      {headShort ? <Lozenge appearance="default">{`Head ${headShort}`}</Lozenge> : null}
+                    </Inline>
                   </Inline>
-                </Inline>
+                  <Text size="small" color="color.text.subtle">
+                    {`${telemetry.headline}${telemetry.topExposures.length ? ` · ${telemetry.topExposures[0]}` : ''}`}
+                  </Text>
+                </Stack>
               </Box>
 
               <Inline spread="space-between" alignBlock="center" shouldWrap>
