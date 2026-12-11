@@ -25,6 +25,8 @@ const { scoreFindings, trend } = require('./engine/health');
 const { observeVersion, withObservedVersion, effectiveEditTime } = require('./engine/history');
 const { compactId } = require('./notionId');
 const { mapLimit } = require('./concurrency');
+const { ensureSiteHmacKey, readSiteHmacKey, writeJiraCheckpoint, recordSiteDeletionAudit, getSiteDeletionAudit, buildOfflineAuditBundle } = require('./auditAnchor');
+const { detectRequirementMatches } = require('./services/matching');
 
 const FINDING_ID_RE = /^F-[0-9a-f]{12}$/;
 const { NOTION_URL_RE } = engine;
@@ -55,12 +57,13 @@ class AdminRequiredError extends Error {
 }
 
 const RESET_CONFIRM = 'RESET';
-const CLEAR_DATA_CONFIRM = 'DELETE ALL';
+const CLEAR_DATA_CONFIRM = 'DELETE <PROJECT_KEY>';
 const NOTION_DEMO_CONFIRM = 'CONFIRM';
 const AUTOSCAN_COOLDOWN_MS = 60000;
 const SCHEDULED_BUDGET_MS = 25000;
-const RELEVANT_CHANGELOG_FIELDS = new Set(['summary', 'status', 'assignee', 'duedate', 'labels', 'fixversions']);
+const RELEVANT_CHANGELOG_FIELDS = new Set(['summary', 'status', 'assignee', 'duedate', 'labels', 'fixversions', 'attachment']);
 const INVALID_NOTION_ID = 'Invalid Notion database id (expected 32 hex characters, dashes optional)';
+const REJECTED_RESOLUTIONS = new Set(["won't do", 'wont do', 'duplicate', 'declined', 'cannot reproduce', 'invalid', "won't fix"]);
 
 /**
  * Replace every occurrence of a secret in a message (defence in depth; adapters never include it).
@@ -210,6 +213,13 @@ function normalizeConfig(input = {}) {
   if (input.autoScan !== undefined) {
     out.autoScan = Boolean(input.autoScan);
   }
+  if (input.autoRebaselineOnFixDone !== undefined) {
+    out.autoRebaselineOnFixDone = Boolean(input.autoRebaselineOnFixDone);
+  }
+  if (input.auditCheckpointIssueKey !== undefined) {
+    const rawKey = input.auditCheckpointIssueKey ? String(input.auditCheckpointIssueKey).trim().toUpperCase() : '';
+    out.auditCheckpointIssueKey = rawKey ? assertIssueKey(rawKey) : null;
+  }
   return out;
 }
 
@@ -229,11 +239,18 @@ function computeShipGate(findingsList) {
   let openMedium = 0;
   let openLow = 0;
   let acknowledged = 0;
+  let earliestAckExpiresAt = null;
   let topRule = null;
   for (const f of list) {
     if (!f || f.status === 'resolved') continue;
     if (f.status === 'acknowledged') {
       acknowledged += 1;
+      if (f.expiresAt) {
+        const ms = Date.parse(f.expiresAt);
+        if (!Number.isNaN(ms) && (earliestAckExpiresAt === null || ms < earliestAckExpiresAt)) {
+          earliestAckExpiresAt = ms;
+        }
+      }
       continue;
     }
     if (f.severity === 'high') {
@@ -254,6 +271,7 @@ function computeShipGate(findingsList) {
     openLow,
     acknowledged,
     total: openHigh + openMedium + openLow + acknowledged,
+    earliestAckExpiresAt,
     topRule,
     propertyKey: 'drift-ledger.status',
   };
@@ -377,11 +395,14 @@ function createService(deps = {}) {
     return demo && Array.isArray(demo.requirements) ? demo.requirements : [];
   }
 
+  const SOURCE_CACHE_TTL_MS = 5 * 60 * 1000;
+
   /**
    * Fetch requirements from all configured sources (errors are collected, not thrown).
    * persist=false keeps the call read-only (used by GET actions); warnings are sanitised either way.
+   * When background=true, app-scoped sourcecache avoids redundant Notion/Confluence fan-out across projects.
    */
-  async function loadRequirements(projectKey, config, { persist = true } = {}) {
+  async function loadRequirements(projectKey, config, { persist = true, background = false } = {}) {
     const rawRequirements = [];
     const warnings = [];
     const pageIds = config.confluencePageIds || [];
@@ -390,15 +411,42 @@ function createService(deps = {}) {
     const { allowlist, allowed: notionAllowed } = dbIds.length ? await getNotionAllowlistPolicy(projectKey) : { allowlist: [], allowed: true };
     const token = dbIds.length && notionAllowed ? await notionAuth.resolveToken() : null;
     const notionWanted = dbIds.length > 0 && notionAllowed && Boolean(token);
+    const useSharedSourceCache = background && typeof store.getSourceCache === 'function' && typeof store.setSourceCache === 'function';
+    const prefixSig = reqIdPrefixes.join(',');
+    const fetchConfluencePageCached = async (pageId) => {
+      const ck = `conf:${pageId}:${prefixSig}`;
+      if (useSharedSourceCache) {
+        const hit = await store.getSourceCache(ck).catch(() => null);
+        if (hit && Number.isFinite(hit.cachedAtMs) && nowMs() - hit.cachedAtMs < SOURCE_CACHE_TTL_MS) {
+          return hit.data;
+        }
+      }
+      const res = await confluence().fetchRequirementsFromPage(pageId, { asApp: Boolean(deps.asApp), reqIdPrefixes });
+      if (useSharedSourceCache) {
+        const serializable = Array.isArray(res) ? [...res] : res;
+        await store.setSourceCache(ck, { cachedAtMs: nowMs(), data: serializable }).catch(() => {});
+      }
+      return res;
+    };
+    const fetchNotionDbCached = async (dbId) => {
+      const ck = `notion:${dbId}:${prefixSig}`;
+      if (useSharedSourceCache) {
+        const hit = await store.getSourceCache(ck).catch(() => null);
+        if (hit && Number.isFinite(hit.cachedAtMs) && nowMs() - hit.cachedAtMs < SOURCE_CACHE_TTL_MS) {
+          return hit.data;
+        }
+      }
+      const res = await fetchNotion(dbId, token, { reqIdPrefixes });
+      if (useSharedSourceCache) {
+        await store.setSourceCache(ck, { cachedAtMs: nowMs(), data: res }).catch(() => {});
+      }
+      return res;
+    };
     const settled = await timings.track(
       'sources',
       Promise.allSettled([
-        ...pageIds.map((pageId) =>
-          Promise.resolve().then(() => confluence().fetchRequirementsFromPage(pageId, { asApp: Boolean(deps.asApp), reqIdPrefixes })),
-        ),
-        ...(notionWanted
-          ? dbIds.map((dbId) => Promise.resolve().then(() => fetchNotion(dbId, token, { reqIdPrefixes })))
-          : []),
+        ...pageIds.map((pageId) => Promise.resolve().then(() => fetchConfluencePageCached(pageId))),
+        ...(notionWanted ? dbIds.map((dbId) => Promise.resolve().then(() => fetchNotionDbCached(dbId))) : []),
       ]),
     );
     let sourceFailed = false;
@@ -408,6 +456,12 @@ function createService(deps = {}) {
         const val = r.value;
         const reqList = Array.isArray(val) ? val : (val && val.requirements) || [];
         rawRequirements.push(...reqList);
+        if (val && val.truncated) {
+          warnings.push(`Confluence page ${pageId}: table exceeded 500-row cap; trailing rows were omitted.`);
+        }
+        if (val && Array.isArray(val.parseWarnings) && val.parseWarnings.length) {
+          warnings.push(`Confluence page ${pageId}: skipped ${val.parseWarnings.length} invalid row(s) (${sanitizeMessage(val.parseWarnings[0])}).`);
+        }
         if (val && Array.isArray(val.warnings)) {
           for (const w of val.warnings) warnings.push(`Confluence page ${pageId}: ${sanitizeMessage(w)}`);
         }
@@ -446,7 +500,23 @@ function createService(deps = {}) {
       const existingCache = sourceFailed ? await store.getReqCache(projectKey) : null;
       if (!sourceFailed || !existingCache || !(existingCache.requirements || []).length) {
         try {
-          await store.setReqCache(projectKey, fitReqCache({ at: clock(), requirements, warnings }));
+          const payload = { at: clock(), requirements, warnings };
+          const fitsSingle = Buffer.byteLength(JSON.stringify(payload), 'utf8') <= REQCACHE_SOFT_LIMIT;
+          let toStore = payload;
+          if (!fitsSingle) {
+            for (const keep of [2, 0]) {
+              const shrunk = {
+                ...payload,
+                requirements: requirements.map((r) => (Array.isArray(r.history) ? { ...r, history: keep ? r.history.slice(-keep) : [] } : r)),
+              };
+              if (Buffer.byteLength(JSON.stringify(shrunk), 'utf8') <= REQCACHE_SOFT_LIMIT) {
+                toStore = shrunk;
+                break;
+              }
+            }
+          }
+          // When trimmed history still exceeds single-key limit, store.setReqCache shards all requirements without dropping >200 rows.
+          await store.setReqCache(projectKey, toStore);
         } catch {
           warnings.push('Requirement cache exceeded storage size limit; running with live data only.');
         }
@@ -580,18 +650,18 @@ function createService(deps = {}) {
   }
 
   /**
-   * Sync per-issue drift summary to Jira Issue Property `drift-ledger.status` on both interactive and background scans
-   * so Forge Workflow Validators & Jira Automation stay current in real time with zero extra scopes.
-   * Visible Jira labels (`drift-high`) are only synced during interactive user scans (`!background`).
+   * Delta-sync per-issue drift summary to Jira Issue Property `drift-ledger.status` (no 100-item hard cap).
+   * Writes only when an issue's gate signature changed vs `gatecache:<pk>` and surfaces failed keys as warnings.
    */
   async function syncIssueDriftStatuses(pk, targetKeys, ledgerEntries, config, { background = false, workItemsByKey } = {}) {
     const client = jira();
     const hasSetProp = typeof client.setDriftStatus === 'function';
     const hasSyncLabels = !background && Boolean(config && config.syncLabels) && typeof client.syncDriftLabels === 'function';
-    if (!hasSetProp && !hasSyncLabels) return;
-    const keys = [...new Set((targetKeys || []).filter((k) => k && projectKeyOf(k) === pk))].slice(0, 100);
-    if (!keys.length) return;
-    const replayed = engine.replay(ledgerEntries);
+    if (!hasSetProp && !hasSyncLabels) return { syncedCount: 0, failedKeys: [] };
+    const keys = [...new Set((targetKeys || []).filter((k) => k && projectKeyOf(k) === pk))];
+    if (!keys.length) return { syncedCount: 0, failedKeys: [] };
+    const now = clock();
+    const replayed = engine.replay(ledgerEntries, { now });
     const byItem = new Map();
     for (const st of replayed.values()) {
       if (!st || st.status === 'resolved' || !st.finding || !st.finding.workItemKey) continue;
@@ -599,12 +669,17 @@ function createService(deps = {}) {
       if (!byItem.has(wk)) byItem.set(wk, []);
       byItem.get(wk).push(withState(st));
     }
-    const updatedAt = clock();
+    const prevCache = typeof store.getGateCache === 'function' ? await store.getGateCache(pk).catch(() => ({})) : {};
+    const nextCache = { ...prevCache };
+    const failedKeys = [];
+    let syncedCount = 0;
+    const updatedAt = now;
     await mapLimit(keys, 5, async (k) => {
       const gate = computeShipGate(byItem.get(k) || []);
-      if (hasSetProp) {
-        await client
-          .setDriftStatus(k, {
+      const sig = `${gate.status}|${gate.openHigh}|${gate.openMedium}|${gate.openLow}|${gate.acknowledged}|${gate.earliestAckExpiresAt || ''}|${gate.topRule || ''}`;
+      if (hasSetProp && (keys.length === 1 || prevCache[k] !== sig)) {
+        try {
+          await client.setDriftStatus(k, {
             status: gate.status,
             blocked: gate.blocked,
             openHigh: gate.openHigh,
@@ -612,10 +687,15 @@ function createService(deps = {}) {
             openLow: gate.openLow,
             acknowledged: gate.acknowledged,
             total: gate.total,
+            earliestAckExpiresAt: gate.earliestAckExpiresAt,
             topRule: gate.topRule,
             updatedAt,
-          })
-          .catch(() => {});
+          });
+          nextCache[k] = sig;
+          syncedCount += 1;
+        } catch (e) {
+          failedKeys.push({ key: k, error: sanitizeMessage(e) });
+        }
       }
       if (hasSyncLabels) {
         const existingLabels = workItemsByKey && workItemsByKey.get(k) ? workItemsByKey.get(k).labels || [] : null;
@@ -627,10 +707,83 @@ function createService(deps = {}) {
         }
       }
     });
+    if (hasSetProp && typeof store.setGateCache === 'function' && (syncedCount > 0 || Object.keys(prevCache).length === 0)) {
+      await store.setGateCache(pk, nextCache).catch(() => {});
+    }
+    return { syncedCount, failedKeys };
+  }
+
+  async function buildAndSavePortfolioProject(pk, ledgerEntries, warnings, now) {
+    if (typeof store.upsertPortfolioProject !== 'function') return;
+    const replayed = engine.replay(ledgerEntries, { now });
+    let openHigh = 0;
+    let openTotal = 0;
+    let ackExpiringSoon = 0;
+    let ageMsSum = 0;
+    let ageCount = 0;
+    const nowMsVal = Date.parse(now);
+    const sevenDaysMs = 7 * 86400000;
+    for (const s of replayed.values()) {
+      if (!s || s.status === 'resolved' || !s.finding) continue;
+      if (s.status === 'open') {
+        openTotal += 1;
+        if (s.finding.severity === 'high') openHigh += 1;
+        const openedMs = s.openedAt ? Date.parse(s.openedAt) : NaN;
+        if (!Number.isNaN(nowMsVal) && !Number.isNaN(openedMs) && nowMsVal >= openedMs) {
+          ageMsSum += nowMsVal - openedMs;
+          ageCount += 1;
+        }
+      } else if (s.status === 'acknowledged' && s.expiresAt) {
+        const expMs = Date.parse(s.expiresAt);
+        if (!Number.isNaN(nowMsVal) && !Number.isNaN(expMs) && expMs >= nowMsVal && expMs - nowMsVal <= sevenDaysMs) {
+          ackExpiringSoon += 1;
+        }
+      }
+    }
+    const openFindings = [...replayed.values()].filter((s) => s && s.status !== 'resolved' && s.finding).map((s) => withState(s));
+    const score = scoreFindings(openFindings);
+    const avgOpenDays = ageCount > 0 ? Number((ageMsSum / ageCount / 86400000).toFixed(1)) : 0;
+    await store
+      .upsertPortfolioProject(pk, {
+        projectKey: pk,
+        lastScanAt: now,
+        scoreValue: score && typeof score.value === 'number' ? score.value : 100,
+        scoreLabel: (score && score.label) || 'Healthy',
+        openHigh,
+        openTotal,
+        ackExpiringSoon,
+        avgOpenDays,
+        warningCount: Array.isArray(warnings) ? warnings.length : 0,
+      })
+      .catch(() => {});
+  }
+
+  async function maybeWriteCheckpoint(pk, config, ledgerEntries, reason, by, warnings) {
+    if (!config || !config.auditCheckpointIssueKey || !ledgerEntries.length) return null;
+    const last = [...ledgerEntries].sort((a, b) => (a.seq || 0) - (b.seq || 0)).at(-1);
+    if (!last || !last.hash) return null;
+    const cp = await writeJiraCheckpoint({
+      jira: jira(),
+      issueKey: config.auditCheckpointIssueKey,
+      projectKey: pk,
+      seq: last.seq || ledgerEntries.length,
+      totalEntries: ledgerEntries.length,
+      headHash: last.hash,
+      hmac: last.hmac || null,
+      by: by || 'drift-ledger',
+      at: clock(),
+      reason,
+    });
+    if (!cp.written && Array.isArray(warnings)) {
+      warnings.push(`Audit checkpoint comment on ${config.auditCheckpointIssueKey} could not be written (${cp.reason || 'permission check'}).`);
+    }
+    return cp;
   }
 
   async function getOverview({ projectKey }, extra = {}) {
     const pk = await authorize(projectKey);
+    const hmacKey = await readSiteHmacKey(store);
+    const now = clock();
     const [config, entries, demo, notionStatus, scanStatus, cache, permissions] = await Promise.all([
       getConfig(pk),
       store.readLedger(pk),
@@ -640,7 +793,7 @@ function createService(deps = {}) {
       store.getReqCache(pk),
       extra.skipPermissions ? Promise.resolve(null) : currentPermissions(pk),
     ]);
-    const state = engine.replay(entries);
+    const state = engine.replay(entries, { now });
     const reqTitles = {};
     for (const r of [...((cache && cache.requirements) || []), ...((demo && demo.requirements) || [])]) {
       if (r && r.id && r.title) reqTitles[r.id] = r.title;
@@ -656,7 +809,7 @@ function createService(deps = {}) {
     const persistedWarnings = scanStatus && Array.isArray(scanStatus.warnings) ? scanStatus.warnings : [];
     const warnings = extra.warnings !== undefined ? extra.warnings : persistedWarnings;
     const configStale = Boolean(config.configChangedAt && (!lastScanAt || config.configChangedAt > lastScanAt));
-    const ledgerIntegrity = engine.verifyLedgerIntegrity(entries);
+    const ledgerIntegrity = engine.verifyLedgerIntegrity(entries, { hmacKey });
     return {
       config,
       summary: engine.summarize(findings),
@@ -693,8 +846,8 @@ function createService(deps = {}) {
       }
     }
     const config = await getConfig(pk);
-    const { requirements, warnings } = await loadRequirements(pk, config);
-    const workItems = await timings.track('jira', jira().searchProjectIssues(pk));
+    const { requirements, warnings } = await loadRequirements(pk, config, { background });
+    const workItems = await timings.track('jira', jira().searchProjectIssues(pk, { twoPhase: true }));
     const jiraTruncated = Boolean(workItems && workItems.hasMore);
     const securitySkipped = background ? Number(workItems && workItems.securitySkippedCount) || 0 : 0;
     if (jiraTruncated) {
@@ -704,7 +857,10 @@ function createService(deps = {}) {
       warnings.push(`Background scan skipped ${securitySkipped} security-restricted Jira issue(s); existing findings stay open until a manual scan.`);
     }
     const reqSourcesComplete = warnings.every(
-      (w) => w.startsWith('Jira project has more than 500') || w.startsWith('Background scan skipped '),
+      (w) =>
+        w.startsWith('Jira project has more than 500') ||
+        w.startsWith('Background scan skipped ') ||
+        w.startsWith('Audit checkpoint comment '),
     );
     const sourcesComplete = reqSourcesComplete && !jiraTruncated && securitySkipped === 0;
     const allowResolve = reqSourcesComplete && securitySkipped === 0;
@@ -718,28 +874,51 @@ function createService(deps = {}) {
         ignoreOrphans: Boolean(config.ignoreOrphans),
         now,
         sourcesComplete,
+        jiraTruncated,
       }),
     );
+    const hmacKey = await ensureSiteHmacKey(store);
+    const actorBy = by || (background ? 'drift-ledger:auto' : 'drift-ledger');
     const entries = await store.readLedger(pk);
-    const newEntries = engine.applyScan(entries, findings, {
-      by: by || (background ? 'drift-ledger:auto' : 'drift-ledger'),
-      now,
-      allowResolve,
-      scopeWorkItemKeys: jiraTruncated ? workItems.map((w) => w.key) : null,
-      skipNoopScan: background,
-    });
-    await store.appendLedger(pk, newEntries, entries);
-    const latestLedger = [...entries, ...newEntries];
-    const workMeta = buildWorkMeta(workItems.filter((w) => findings.some((f) => f.workItemKey === w.key)).slice(0, 200));
+    const buildEntries = (baseEntries) =>
+      engine.applyScan(baseEntries, findings, {
+        by: actorBy,
+        now,
+        allowResolve,
+        scopeWorkItemKeys: jiraTruncated ? workItems.map((w) => w.key) : null,
+        skipNoopScan: background,
+        hmacKey,
+      });
+    const newEntries = buildEntries(entries);
+    const latestLedger = await store.appendLedger(pk, newEntries, entries, { hmacKey, rebase: buildEntries });
+    // Preserve full workMeta map for all issues carrying active findings so My items never truncates beyond 200 items.
+    const workMeta = buildWorkMeta(workItems.filter((w) => findings.some((f) => f.workItemKey === w.key)));
     const workItemsByKey = new Map(workItems.filter((w) => w && w.key).map((w) => [w.key, w]));
+    const gatePrev = typeof store.getGateCache === 'function' ? await store.getGateCache(pk).catch(() => ({})) : {};
+    const blockedInCache = Object.entries(gatePrev)
+      .filter(([, sig]) => typeof sig === 'string' && !sig.startsWith('ready|'))
+      .map(([k]) => k);
     const syncKeys = [
       ...new Set([
         ...findings.map((f) => f.workItemKey).filter(Boolean),
-        ...newEntries.map((e) => e.finding && e.finding.workItemKey).filter(Boolean),
+        ...newEntries.map((e) => (e.finding && e.finding.workItemKey) || e.workItemKey).filter(Boolean),
         ...workItems.filter((w) => w && w.requirementId).map((w) => w.key),
+        ...blockedInCache,
       ]),
     ];
-    await syncIssueDriftStatuses(pk, syncKeys, latestLedger, config, { background, workItemsByKey });
+    const gateSyncRes = await syncIssueDriftStatuses(pk, syncKeys, latestLedger, config, { background, workItemsByKey });
+    if (gateSyncRes && Array.isArray(gateSyncRes.failedKeys) && gateSyncRes.failedKeys.length > 0) {
+      warnings.push(
+        `Ship gate sync failed for ${gateSyncRes.failedKeys.length} issue(s): ${gateSyncRes.failedKeys
+          .slice(0, 5)
+          .map((x) => x.key)
+          .join(', ')}.`,
+      );
+    }
+    if (newEntries.some((e) => e.type !== engine.ENTRY_TYPES.SCAN)) {
+      await maybeWriteCheckpoint(pk, config, latestLedger, background ? 'background-scan' : 'manual-scan', actorBy, warnings);
+    }
+    await buildAndSavePortfolioProject(pk, latestLedger, warnings, now);
     if (typeof store.setScanStatus === 'function') {
       await store
         .setScanStatus(pk, {
@@ -906,7 +1085,61 @@ function createService(deps = {}) {
     return { scanned: results.length, timedOut, results };
   }
 
-  /** Background Jira event trigger: changelog-filtered, self-event safe, lease-guarded per-project cooldown. */
+  /** Internal O(1) single-issue incremental trace against reqcache (no external source HTTP). */
+  async function evaluateSingleIssueIncremental(pk, issueKey, config, { by, background = true } = {}) {
+    if (typeof jira().getWorkItem !== 'function') return null;
+    const cache = await store.getReqCache(pk);
+    if (!cache || !Array.isArray(cache.requirements)) return null;
+    const cacheMs = cache.at ? Date.parse(cache.at) : NaN;
+    if (!Number.isNaN(cacheMs) && nowMs() - cacheMs > 30 * 60 * 1000) return null;
+    const item = await jira().getWorkItem(issueKey).catch(() => null);
+    if (!item || !item.key) return null;
+    const reqs = [...cache.requirements, ...(await demoRequirements(pk))];
+    const now = clock();
+    const scanFn = (input) =>
+      engine.scan({
+        ...input,
+        watchedFields: config.watchedFields || [],
+        ignoreOrphans: Boolean(config.ignoreOrphans),
+        sourcesComplete: !(cache.warnings && cache.warnings.length),
+      });
+    const t = engine.trace(issueKey, {
+      workItems: [item],
+      requirements: reqs,
+      packs: config.packs,
+      watchedFields: config.watchedFields || [],
+      ignoreOrphans: Boolean(config.ignoreOrphans),
+      now,
+      scanFn,
+    });
+    const hmacKey = await ensureSiteHmacKey(store);
+    const entries = await store.readLedger(pk, { fresh: true });
+    const replayed = engine.replay(entries, { now });
+    const existingForIssue = [...replayed.values()].filter(
+      (s) => s && s.status !== 'resolved' && s.finding && s.finding.workItemKey === issueKey,
+    );
+    const nextMap = new Map(t.findings.filter((f) => f.ruleId !== 'UNCOVERED_REQUIREMENT').map((f) => [f.id, f]));
+    let seq = engine.lastSeq ? engine.lastSeq(entries) : entries.reduce((m, e) => Math.max(m, e.seq || 0), 0);
+    const rawNew = [];
+    for (const [id, f] of nextMap) {
+      const prev = replayed.get(id);
+      const ackExpired = prev && prev.status === 'acknowledged' && prev.expiresAt && Date.parse(now) >= Date.parse(prev.expiresAt);
+      if (!prev || prev.status === 'resolved' || ackExpired) {
+        rawNew.push({ seq: ++seq, at: now, type: engine.ENTRY_TYPES.OPENED, findingId: id, by, note: ackExpired ? 'acknowledgement expired' : 'incremental issue update', finding: f });
+      }
+    }
+    for (const prev of existingForIssue) {
+      if (!nextMap.has(prev.findingId)) {
+        rawNew.push({ seq: ++seq, at: now, type: engine.ENTRY_TYPES.RESOLVED, findingId: prev.findingId, workItemKey: issueKey, by, note: 'resolved on issue update' });
+      }
+    }
+    const sealed = rawNew.length ? engine.attachHashChain(rawNew, entries, { hmacKey }) : [];
+    const latestLedger = sealed.length ? await store.appendLedger(pk, sealed, entries, { hmacKey }) : entries;
+    await syncIssueDriftStatuses(pk, [issueKey], latestLedger, config, { background, workItemsByKey: new Map([[issueKey, item]]) });
+    return { ok: true, mode: 'o1_incremental', issueKey, findingCount: nextMap.size, updatedEntries: sealed.length };
+  }
+
+  /** Background Jira event trigger: changelog-filtered, self-event safe, Fix-Done loop closure & O(1) incremental check. */
   async function handleIssueUpdatedEvent(event) {
     const issueKey = event && event.issue && event.issue.key ? String(event.issue.key) : null;
     const pk = issueKey ? projectKeyOf(issueKey) : null;
@@ -914,15 +1147,45 @@ function createService(deps = {}) {
     const labels = (event && event.issue && event.issue.fields && Array.isArray(event.issue.fields.labels) ? event.issue.fields.labels : []).map((l) =>
       String(l).toLowerCase(),
     );
-    if (labels.includes('drift-ledger-demo') || labels.includes('drift-ledger-fix')) {
-      return { skipped: true, reason: 'internal drift-ledger issue event ignored' };
+    if (labels.includes('drift-ledger-demo')) {
+      return { skipped: true, reason: 'internal drift-ledger demo issue event ignored' };
     }
     const cfg = await getConfig(pk);
+    const items = event && event.changelog && Array.isArray(event.changelog.items) ? event.changelog.items : null;
+
+    // Closed-loop handling when a drift-ledger-fix task transitions to Done (non-rejected resolution).
+    if (labels.includes('drift-ledger-fix')) {
+      const statusChanged = !items || items.some((it) => String((it && (it.fieldId || it.field)) || '').toLowerCase() === 'status');
+      if (statusChanged && cfg.autoRebaselineOnFixDone === true) {
+        const fixItem = await jira().getWorkItem(issueKey).catch(() => null);
+        const resName = String((fixItem && fixItem.resolution) || '').toLowerCase().trim();
+        if (fixItem && fixItem.statusCategory === 'done' && !REJECTED_RESOLUTIONS.has(resName)) {
+          const entries = await store.readLedger(pk, { fresh: true });
+          const state = engine.replay(entries, { now: clock() });
+          const matched = [...state.values()].find((s) => s && s.status !== 'resolved' && s.fixIssueKey === issueKey && s.finding && s.finding.workItemKey && s.finding.requirementId);
+          if (matched) {
+            const origKey = matched.finding.workItemKey;
+            const reqId = matched.finding.requirementId;
+            const cache = await store.getReqCache(pk);
+            const req = ((cache && cache.requirements) || []).filter((r) => r && r.id === reqId).sort((a, b) => (b.version || 0) - (a.version || 0))[0];
+            if (req) {
+              const targetEv = (matched.finding.evidence || []).find((e) => e && e.field === 'requirementVersion');
+              const expectedVer = targetEv && Number.isFinite(Number(targetEv.expected)) ? Number(targetEv.expected) : null;
+              if (expectedVer === null || Number(req.version || 1) === expectedVer) {
+                await applyLinkSnapshot(pk, origKey, req, { by: 'drift-ledger:fix-done', note: `Auto re-baselined after fix task ${issueKey} completed`, background: true });
+                return { ok: true, mode: 'fix_done_rebaseline', fixIssueKey: issueKey, workItemKey: origKey, requirementId: reqId };
+              }
+            }
+          }
+        }
+      }
+      return { skipped: true, reason: 'internal drift-ledger issue event ignored' };
+    }
+
     if (cfg.autoScan !== true) return { skipped: true, reason: 'autoScan disabled' };
     if (!configNotionDbIds(cfg).length && !(cfg.confluencePageIds && cfg.confluencePageIds.length)) {
       return { skipped: true, reason: 'no requirement sources configured' };
     }
-    const items = event && event.changelog && Array.isArray(event.changelog.items) ? event.changelog.items : null;
     if (items && items.length > 0) {
       const watchedSet = new Set((cfg.watchedFields || []).map((f) => String(f).toLowerCase()));
       const isManagedLabelOnly =
@@ -944,6 +1207,10 @@ function createService(deps = {}) {
         return { skipped: true, reason: 'unrelated field update ignored' };
       }
     }
+    // Prefer O(1) single-issue incremental trace against warm reqcache (zero Notion/Confluence fan-out).
+    const o1 = await evaluateSingleIssueIncremental(pk, issueKey, cfg, { by: 'drift-ledger:issue-event', background: true });
+    if (o1) return o1;
+
     const now = nowMs();
     if (typeof store.getAutoScanCooldown === 'function') {
       const cd = await store.getAutoScanCooldown(pk);
@@ -990,6 +1257,7 @@ function createService(deps = {}) {
     const key = assertIssueKey(issueKey);
     const pk = assertProjectKey(projectKeyOf(key));
     const authP = authorize(pk);
+    const hmacKeyP = readSiteHmacKey(store);
     const itemP = timings.track('workItem', Promise.resolve().then(() => jira().getWorkItem(key)));
     const permsP = currentPermissions(pk);
     const cancel = new AbortController();
@@ -998,14 +1266,16 @@ function createService(deps = {}) {
     itemP.catch(() => {});
     permsP.catch(() => {});
     kvsP.catch(() => {});
+    hmacKeyP.catch(() => {});
     try {
       await authP;
     } catch (e) {
       cancel.abort(); // stop starting further ledger chunk reads; the error drops all speculative results
       throw e;
     }
-    const [item, [config, entries, cache, demo], permissions] = await Promise.all([itemP, kvsP, permsP]);
+    const [item, [config, entries, cache, demo], permissions, hmacKey] = await Promise.all([itemP, kvsP, permsP, hmacKeyP]);
     const { requirements, warnings } = cache ? requirementsFrom(cache, demo) : await loadRequirements(pk, config, { persist: false });
+    const now = clock();
     const result = timings.sync('engine', () => {
       const scanFn = (input) =>
         engine.scan({
@@ -1020,10 +1290,10 @@ function createService(deps = {}) {
         packs: config.packs,
         watchedFields: config.watchedFields || [],
         ignoreOrphans: Boolean(config.ignoreOrphans),
-        now: clock(),
+        now,
         scanFn,
       });
-      const state = engine.replay(entries);
+      const state = engine.replay(entries, { now });
       const reqTitles = {};
       const availableMap = new Map();
       for (const r of requirements || []) {
@@ -1031,10 +1301,20 @@ function createService(deps = {}) {
         const normId = String(r.id).trim().toUpperCase();
         if (r.title) reqTitles[normId] = r.title;
         if (!availableMap.has(normId) || (Number(r.version) || 1) >= (availableMap.get(normId).version || 1)) {
-          availableMap.set(normId, { id: normId, title: r.title || normId, pack: r.pack || 'core', version: r.version || 1, status: r.status || 'active', pageId: r.pageId || null });
+          availableMap.set(normId, {
+            id: normId,
+            title: r.title || normId,
+            pack: r.pack || 'core',
+            version: r.version || 1,
+            status: r.status || 'active',
+            pageId: r.pageId || null,
+            sourceRef: r.sourceRef || null,
+            fields: r.fields || {},
+          });
         }
       }
-      const availableRequirements = [...availableMap.values()].sort((a, b) => a.id.localeCompare(b.id));
+      const availableList = [...availableMap.values()].sort((a, b) => a.id.localeCompare(b.id));
+      const availableRequirements = availableList.map(({ pageId: _p, sourceRef: _sr, fields: _f, ...rest }) => rest);
       const rawFindings = t.findings
         .filter((f) => f.ruleId !== 'UNCOVERED_REQUIREMENT')
         .map((f) => {
@@ -1051,33 +1331,24 @@ function createService(deps = {}) {
       const isNoReq = Array.isArray(t.item && t.item.labels) && t.item.labels.some((l) => String(l).toLowerCase() === 'no-req');
       const linkStatus = !t.item?.requirementId ? (isNoReq ? 'exempt_no_req' : 'unlinked') : requirement ? 'linked' : 'dangling';
       let suggestedRequirement = null;
+      let suggestedCandidates = [];
       if (!t.item?.requirementId && !isNoReq) {
-        const hay = `${t.item?.summary || ''} ${t.item?.descriptionText || ''}`;
-        const hayUpper = hay.toUpperCase();
-        const hayCompact = hay.toLowerCase().replace(/-/g, '');
-        for (const r of availableRequirements) {
-          const escId = r.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          if (new RegExp(`(^|[^A-Z0-9])${escId}([^A-Z0-9]|$)`).test(hayUpper)) {
-            suggestedRequirement = { id: r.id, title: r.title, matchedBy: 'id' };
-            break;
-          }
-          if (r.pageId && hayCompact.includes(String(r.pageId).toLowerCase())) {
-            suggestedRequirement = { id: r.id, title: r.title, matchedBy: 'notion_url' };
-            break;
-          }
-        }
+        const matched = detectRequirementMatches(t.item, availableList);
+        suggestedRequirement = matched.exactMatch ? { id: matched.exactMatch.id, title: matched.exactMatch.title, matchedBy: matched.exactMatch.matchedBy } : null;
+        suggestedCandidates = matched.suggestedCandidates;
       }
-      const cleanAvailable = availableRequirements.map(({ pageId: _p, ...rest }) => rest);
       const shipGate = computeShipGate(findings);
-      const ledgerIntegrity = engine.verifyLedgerIntegrity(entries);
+      const ledgerIntegrity = engine.verifyLedgerIntegrity(entries, { hmacKey });
       return {
         item: t.item,
         requirement,
         versionsBehind: t.versionsBehind,
         findings,
         linkStatus,
-        availableRequirements: cleanAvailable,
+        availableRequirements,
         ...(suggestedRequirement ? { suggestedRequirement } : {}),
+        ...(suggestedCandidates.length ? { suggestedCandidates } : {}),
+        cacheAt: (cache && cache.at) || null,
         shipGate,
         ledgerIntegrity,
       };
@@ -1085,9 +1356,10 @@ function createService(deps = {}) {
     return { ...result, ...(permissions ? { permissions } : {}), proofMode: 'deterministic', timings: timings.snapshot() };
   }
 
-  async function ensureFindingInLedger(pk, fid, workItemKey, { by } = {}) {
+  async function ensureFindingInLedger(pk, fid, workItemKey, { by, hmacKey } = {}) {
+    const now = clock();
     const entries = await store.readLedger(pk, { fresh: true });
-    let state = engine.replay(entries).get(fid);
+    let state = engine.replay(entries, { now }).get(fid);
     if (state && state.finding) return { entries, state };
     if (!workItemKey) return { entries, state: null };
     const key = assertIssueKey(workItemKey);
@@ -1095,9 +1367,9 @@ function createService(deps = {}) {
     const traceRes = await getIssueTrace({ issueKey: key });
     const matched = (traceRes.findings || []).find((f) => f.id === fid);
     if (!matched) return { entries, state: null };
-    const openBatch = engine.openSingleFinding(entries, matched, { by: by || 'drift-ledger', note: 'opened from issue trace', now: clock() });
-    const updated = await store.appendLedger(pk, openBatch, entries);
-    state = engine.replay(updated).get(fid);
+    const openBatch = engine.openSingleFinding(entries, matched, { by: by || 'drift-ledger', note: 'opened from issue trace', now, hmacKey });
+    const updated = await store.appendLedger(pk, openBatch, entries, { hmacKey });
+    state = engine.replay(updated, { now }).get(fid);
     return { entries: updated, state: state && state.finding ? state : null };
   }
 
@@ -1107,24 +1379,57 @@ function createService(deps = {}) {
     if (expiresAt !== undefined && expiresAt !== null && String(expiresAt).trim() !== '' && Number.isNaN(Date.parse(expiresAt))) {
       throw new Error('Invalid expiry date (expected YYYY-MM-DD or ISO date)');
     }
-    const { entries, state } = await ensureFindingInLedger(pk, fid, workItemKey, { by });
+    const hmacKey = await ensureSiteHmacKey(store);
+    const { entries, state } = await ensureFindingInLedger(pk, fid, workItemKey, { by, hmacKey });
     if (!state) return { ok: false, error: 'Finding not found or already resolved' };
     const cleanNote = note === undefined ? undefined : note === null ? null : String(note).slice(0, 500);
-    const add = engine.acknowledge(entries, fid, { by, note: cleanNote, now: clock(), expiresAt, reasonCode });
+    const add = engine.acknowledge(entries, fid, { by, note: cleanNote, now: clock(), expiresAt, reasonCode, hmacKey });
     if (!add.length) return { ok: false, error: 'Finding not found or already resolved' };
-    const updated = await store.appendLedger(pk, add, entries);
+    const updated = await store.appendLedger(pk, add, entries, { hmacKey });
     const targetItemKey = state.finding && state.finding.workItemKey;
+    const config = await getConfig(pk);
     if (targetItemKey) {
-      const config = await getConfig(pk);
       await syncIssueDriftStatuses(pk, [targetItemKey], updated, config, { background: false });
     }
+    await maybeWriteCheckpoint(pk, config, updated, 'acknowledge', by, null);
     return { ok: true };
   }
 
-  async function saveConfig({ projectKey, confluencePageIds, notionDatabaseId, notionDatabaseIds, packs, watchedFields, reqIdPrefixes, syncLabels, ignoreOrphans, autoScan }, { by } = {}) {
+  async function bulkAcknowledgeFindings({ projectKey, findingIds, note, expiresAt, reasonCode }, { by } = {}) {
+    const pk = await authorizeEditIssues(projectKey);
+    if (expiresAt !== undefined && expiresAt !== null && String(expiresAt).trim() !== '' && Number.isNaN(Date.parse(expiresAt))) {
+      throw new Error('Invalid expiry date (expected YYYY-MM-DD or ISO date)');
+    }
+    const ids = [...new Set((Array.isArray(findingIds) ? findingIds : []).map((id) => assertFindingId(id)))].slice(0, 100);
+    if (!ids.length) return { ok: true, count: 0 };
+    const hmacKey = await ensureSiteHmacKey(store);
+    let entries = await store.readLedger(pk, { fresh: true });
+    const now = clock();
+    const touchedItems = new Set();
+    const batch = [];
+    for (const fid of ids) {
+      const virtual = [...entries, ...batch];
+      const st = engine.replay(virtual, { now }).get(fid);
+      if (!st || st.status === 'resolved') continue;
+      const add = engine.acknowledge(virtual, fid, { by, note, now, expiresAt, reasonCode, hmacKey });
+      if (add.length) {
+        batch.push(...add);
+        if (st.finding && st.finding.workItemKey) touchedItems.add(st.finding.workItemKey);
+      }
+    }
+    if (batch.length) {
+      entries = await store.appendLedger(pk, batch, entries, { hmacKey });
+      const config = await getConfig(pk);
+      await syncIssueDriftStatuses(pk, [...touchedItems], entries, config, { background: false });
+      await maybeWriteCheckpoint(pk, config, entries, 'bulk-acknowledge', by, null);
+    }
+    return { ok: true, count: batch.length };
+  }
+
+  async function saveConfig({ projectKey, confluencePageIds, notionDatabaseId, notionDatabaseIds, packs, watchedFields, reqIdPrefixes, syncLabels, ignoreOrphans, autoScan, auditCheckpointIssueKey, autoRebaselineOnFixDone }, { by } = {}) {
     const pk = await authorizeProjectAdmin(projectKey);
     const prev = await store.getConfig(pk);
-    const parsed = normalizeConfig({ confluencePageIds, notionDatabaseId, notionDatabaseIds, packs, watchedFields, reqIdPrefixes, syncLabels, ignoreOrphans, autoScan });
+    const parsed = normalizeConfig({ confluencePageIds, notionDatabaseId, notionDatabaseIds, packs, watchedFields, reqIdPrefixes, syncLabels, ignoreOrphans, autoScan, auditCheckpointIssueKey, autoRebaselineOnFixDone });
     const now = clock();
     const policyChanged =
       !prev ||
@@ -1133,7 +1438,12 @@ function createService(deps = {}) {
       JSON.stringify(configNotionDbIds(prev)) !== JSON.stringify(configNotionDbIds(parsed)) ||
       JSON.stringify(normalizeReqIdPrefixes(prev.reqIdPrefixes)) !== JSON.stringify(normalizeReqIdPrefixes(parsed.reqIdPrefixes)) ||
       JSON.stringify(prev.packs || []) !== JSON.stringify(parsed.packs || []) ||
-      JSON.stringify(prev.watchedFields || []) !== JSON.stringify(parsed.watchedFields || []);
+      JSON.stringify(prev.watchedFields || []) !== JSON.stringify(parsed.watchedFields || []) ||
+      Boolean(prev.ignoreOrphans) !== Boolean(parsed.ignoreOrphans) ||
+      Boolean(prev.syncLabels) !== Boolean(parsed.syncLabels) ||
+      Boolean(prev.autoScan) !== Boolean(parsed.autoScan) ||
+      Boolean(prev.autoRebaselineOnFixDone) !== Boolean(parsed.autoRebaselineOnFixDone) ||
+      (prev.auditCheckpointIssueKey || null) !== (parsed.auditCheckpointIssueKey || null);
     const config = {
       ...parsed,
       updatedBy: by || null,
@@ -1225,9 +1535,21 @@ function createService(deps = {}) {
       if (!overview.lastScanAt) overview = await runScan({ projectKey: pk }, { by });
       return { ...base, skipped: plan.filter((p) => p.issueKey).map((p) => p.issueKey), noop: true, warnings, plan, overview };
     }
+    const myself = typeof jira().getMyself === 'function' ? await jira().getMyself().catch(() => null) : null;
     const r = await timings.track(
       'jira',
-      createNotionItemsInJira({ jira: jira(), store, projectKey: pk, plan, reqById, now, by: by || null, deadline: startedAt + demoBudgetMs, nowMs }),
+      createNotionItemsInJira({
+        jira: jira(),
+        store,
+        projectKey: pk,
+        plan,
+        reqById,
+        now,
+        by: by || null,
+        assigneeAccountId: (myself && myself.accountId) || null,
+        deadline: startedAt + demoBudgetMs,
+        nowMs,
+      }),
     );
     const done = { ...base, created: r.created, skipped: r.skipped, warnings, plan, progress: r.progress };
     if (r.partial) return { ...done, partial: true, next: 'call again' };
@@ -1245,33 +1567,273 @@ function createService(deps = {}) {
     return { issueKey: key, projectKey: pk, requirementId: reqId, requirementTitle: req.title || reqId, observedVersion: req.version, source: req.source || null };
   }
 
-  async function linkRequirement({ issueKey, requirementId }, { by } = {}) {
-    const key = assertIssueKey(issueKey);
-    const pk = await authorizeEditIssues(projectKeyOf(key));
-    const config = await getConfig(pk);
-    const reqId = String(requirementId || '').trim().toUpperCase();
-    if (!buildReqIdRegex(config.reqIdPrefixes).test(reqId)) throw new Error('Invalid requirement id format for configured project prefixes');
-    let req = (await cachedRequirements(pk)).requirements.filter((r) => r.id === reqId).sort((a, b) => b.version - a.version)[0];
-    if (!req) {
-      const fresh = await loadRequirements(pk, config);
-      req = fresh.requirements.filter((r) => r.id === reqId).sort((a, b) => b.version - a.version)[0];
-    }
-    if (!req) throw new Error(`Requirement ${reqId} not found in configured sources`);
+  /** Write link snapshot, append REBASELINED audit entry, re-evaluate rules & sync real Ship Gate status. */
+  async function applyLinkSnapshot(pk, key, req, { by = null, note = null, background = false, allReqs = null, config: cfgArg = null } = {}) {
+    const config = cfgArg || (await getConfig(pk));
+    const prevLink = typeof jira().getLink === 'function' ? await jira().getLink(key).catch(() => null) : null;
     const now = clock();
+    const snapshot = buildSnapshot(req, now);
     await jira().setLink(key, {
-      requirementId: reqId,
-      snapshot: buildSnapshot(req, now),
+      requirementId: req.id,
+      snapshot,
       requirementSource: req.source || null,
       observedVersion: req.version,
       linkedAt: now,
       linkedBy: by || null,
     });
-    if (typeof jira().setDriftStatus === 'function') {
-      await jira()
-        .setDriftStatus(key, { status: 'ready', blocked: false, openHigh: 0, openMedium: 0, openLow: 0, acknowledged: 0, total: 0, topRule: null, updatedAt: now })
-        .catch(() => {});
+    const hmacKey = await ensureSiteHmacKey(store);
+    let entries = await store.readLedger(pk, { fresh: true });
+    const rebaselineEntry = engine.recordRebaseline(entries, {
+      workItemKey: key,
+      requirementId: req.id,
+      fromVersion: prevLink && prevLink.observedVersion ? prevLink.observedVersion : null,
+      toVersion: req.version,
+      by: by || 'drift-ledger',
+      note: note || (prevLink && prevLink.requirementId === req.id ? `Re-baselined ${req.id} to v${req.version}` : `Linked ${key} to ${req.id} v${req.version}`),
+      now,
+      hmacKey,
+    });
+    entries = await store.appendLedger(pk, rebaselineEntry, entries, { hmacKey });
+
+    // Run real single-issue rule evaluation so deprecated/missing-attachment issues never falsely write ready.
+    const fetchedItem = typeof jira().getWorkItem === 'function' ? await jira().getWorkItem(key).catch(() => null) : null;
+    let shipGate = null;
+    if (fetchedItem && fetchedItem.key) {
+      const evalItem = { ...fetchedItem, requirementId: req.id, snapshot };
+      const reqPool = Array.isArray(allReqs) && allReqs.length ? allReqs : [req];
+      const traceRes = engine.trace(key, {
+        workItems: [evalItem],
+        requirements: reqPool,
+        packs: config.packs,
+        watchedFields: config.watchedFields || [],
+        ignoreOrphans: Boolean(config.ignoreOrphans),
+        now,
+        scanFn: (input) => engine.scan({ ...input, watchedFields: config.watchedFields || [], ignoreOrphans: Boolean(config.ignoreOrphans) }),
+      });
+      const state = engine.replay(entries, { now });
+      const activeForItem = new Map(traceRes.findings.filter((f) => f.ruleId !== 'UNCOVERED_REQUIREMENT').map((f) => [f.id, f]));
+      let seq = engine.lastSeq ? engine.lastSeq(entries) : entries.reduce((m, e) => Math.max(m, e.seq || 0), 0);
+      const rawDelta = [];
+      for (const [id, f] of activeForItem) {
+        const s = state.get(id);
+        if (!s || s.status === 'resolved') {
+          rawDelta.push({ seq: ++seq, at: now, type: engine.ENTRY_TYPES.OPENED, findingId: id, by: by || 'drift-ledger', note: 'detected on link/re-baseline', finding: f });
+        }
+      }
+      for (const s of state.values()) {
+        if (s && s.status !== 'resolved' && s.finding && s.finding.workItemKey === key && !activeForItem.has(s.findingId)) {
+          rawDelta.push({ seq: ++seq, at: now, type: engine.ENTRY_TYPES.RESOLVED, findingId: s.findingId, workItemKey: key, by: by || 'drift-ledger', note: 'resolved on link/re-baseline' });
+        }
+      }
+      if (rawDelta.length) {
+        const sealedDelta = engine.attachHashChain(rawDelta, entries, { hmacKey });
+        entries = await store.appendLedger(pk, sealedDelta, entries, { hmacKey });
+      }
+      const nextState = engine.replay(entries, { now });
+      const currentFindings = [...nextState.values()]
+        .filter((s) => s && s.status !== 'resolved' && s.finding && s.finding.workItemKey === key)
+        .map((s) => withState(s));
+      shipGate = computeShipGate(currentFindings);
+      await syncIssueDriftStatuses(pk, [key], entries, config, { background, workItemsByKey: new Map([[key, evalItem]]) });
+    } else {
+      await syncIssueDriftStatuses(pk, [key], entries, config, { background });
     }
-    return { ok: true, requirementId: reqId, requirementTitle: req.title || reqId, observedVersion: req.version, source: req.source || null };
+    await maybeWriteCheckpoint(pk, config, entries, 'rebaseline', by, null);
+    return {
+      ok: true,
+      requirementId: req.id,
+      requirementTitle: req.title || req.id,
+      observedVersion: req.version,
+      source: req.source || null,
+      shipGate,
+    };
+  }
+
+  async function linkRequirement({ issueKey, requirementId, note }, { by } = {}) {
+    const key = assertIssueKey(issueKey);
+    const pk = await authorizeEditIssues(projectKeyOf(key));
+    const config = await getConfig(pk);
+    const reqId = String(requirementId || '').trim().toUpperCase();
+    if (!buildReqIdRegex(config.reqIdPrefixes).test(reqId)) throw new Error('Invalid requirement id format for configured project prefixes');
+    const cached = await cachedRequirements(pk);
+    let allReqs = cached.requirements || [];
+    let req = allReqs.filter((r) => r.id === reqId).sort((a, b) => b.version - a.version)[0];
+    if (!req) {
+      const fresh = await loadRequirements(pk, config);
+      allReqs = fresh.requirements || [];
+      req = allReqs.filter((r) => r.id === reqId).sort((a, b) => b.version - a.version)[0];
+    }
+    if (!req) throw new Error(`Requirement ${reqId} not found in configured sources`);
+    return applyLinkSnapshot(pk, key, req, { by, note, background: false, allReqs, config });
+  }
+
+  async function unlinkRequirement({ issueKey }, { by } = {}) {
+    const key = assertIssueKey(issueKey);
+    const pk = await authorizeEditIssues(projectKeyOf(key));
+    if (typeof jira().deleteLinkProperty === 'function') await jira().deleteLinkProperty(key);
+    const hmacKey = await ensureSiteHmacKey(store);
+    const now = clock();
+    let entries = await store.readLedger(pk, { fresh: true });
+    const state = engine.replay(entries, { now });
+    let seq = engine.lastSeq ? engine.lastSeq(entries) : entries.reduce((m, e) => Math.max(m, e.seq || 0), 0);
+    const resolves = [];
+    for (const s of state.values()) {
+      if (s && s.status !== 'resolved' && s.finding && s.finding.workItemKey === key && s.finding.ruleId !== 'ORPHAN_WORK_ITEM') {
+        resolves.push({ seq: ++seq, at: now, type: engine.ENTRY_TYPES.RESOLVED, findingId: s.findingId, workItemKey: key, by: by || 'drift-ledger', note: 'requirement link undone' });
+      }
+    }
+    if (resolves.length) {
+      entries = await store.appendLedger(pk, engine.attachHashChain(resolves, entries, { hmacKey }), entries, { hmacKey });
+    }
+    const config = await getConfig(pk);
+    await syncIssueDriftStatuses(pk, [key], entries, config, { background: false });
+    return { ok: true, issueKey: key };
+  }
+
+  async function markNoReq({ issueKey }, { by } = {}) {
+    const key = assertIssueKey(issueKey);
+    const pk = await authorizeEditIssues(projectKeyOf(key));
+    return bulkMarkNoReq({ projectKey: pk, issueKeys: [key] }, { by });
+  }
+
+  async function bulkMarkNoReq({ projectKey, issueKeys }, { by } = {}) {
+    const pk = await authorizeEditIssues(projectKey);
+    const keys = [...new Set((Array.isArray(issueKeys) ? issueKeys : []).map((k) => assertIssueKey(k)).filter((k) => projectKeyOf(k) === pk))].slice(0, 100);
+    if (!keys.length) return { ok: true, updated: [] };
+    const updated = [];
+    if (typeof jira().syncDriftLabels === 'function') {
+      await mapLimit(keys, 5, async (k) => {
+        if (await jira().syncDriftLabels(k, { add: ['no-req'] }).catch(() => false)) updated.push(k);
+      });
+    }
+    const hmacKey = await ensureSiteHmacKey(store);
+    const now = clock();
+    let entries = await store.readLedger(pk, { fresh: true });
+    const state = engine.replay(entries, { now });
+    let seq = engine.lastSeq ? engine.lastSeq(entries) : entries.reduce((m, e) => Math.max(m, e.seq || 0), 0);
+    const updatedSet = new Set(updated.length ? updated : keys);
+    const resolves = [];
+    for (const s of state.values()) {
+      if (s && s.status !== 'resolved' && s.finding && s.finding.workItemKey && updatedSet.has(s.finding.workItemKey) && s.finding.ruleId === 'ORPHAN_WORK_ITEM') {
+        resolves.push({ seq: ++seq, at: now, type: engine.ENTRY_TYPES.RESOLVED, findingId: s.findingId, workItemKey: s.finding.workItemKey, by: by || 'drift-ledger', note: 'marked no-req' });
+      }
+    }
+    if (resolves.length) {
+      entries = await store.appendLedger(pk, engine.attachHashChain(resolves, entries, { hmacKey }), entries, { hmacKey });
+      const config = await getConfig(pk);
+      await syncIssueDriftStatuses(pk, [...updatedSet], entries, config, { background: false });
+    }
+    return { ok: true, updated: [...updatedSet] };
+  }
+
+  async function batchAutoLink({ projectKey, dryRun = true }, { by } = {}) {
+    const isDry = dryRun !== false;
+    const pk = isDry ? await authorize(projectKey) : await authorizeEditIssues(projectKey);
+    const config = await getConfig(pk);
+    const [{ requirements }, workItems] = await Promise.all([
+      cachedRequirements(pk),
+      jira().searchProjectIssues(pk, { twoPhase: true }),
+    ]);
+    const availableMap = new Map();
+    for (const r of requirements || []) {
+      if (!r || !r.id) continue;
+      const id = String(r.id).trim().toUpperCase();
+      if (!availableMap.has(id) || (Number(r.version) || 1) >= (availableMap.get(id).version || 1)) {
+        availableMap.set(id, r);
+      }
+    }
+    const availableList = [...availableMap.values()];
+    const matches = [];
+    for (const w of workItems || []) {
+      if (!w || w.requirementId) continue;
+      if (Array.isArray(w.labels) && w.labels.some((l) => ['no-req', 'drift-ledger-fix'].includes(String(l).toLowerCase()))) continue;
+      const m = detectRequirementMatches(w, availableList);
+      if (m.exactMatch) {
+        const req = availableMap.get(m.exactMatch.id);
+        if (req) {
+          matches.push({ issueKey: w.key, summary: w.summary || '', requirementId: req.id, requirementTitle: req.title || req.id, matchedBy: m.exactMatch.matchedBy, version: req.version || 1 });
+        }
+      }
+    }
+    if (isDry || !matches.length) {
+      return { ok: true, dryRun: true, count: matches.length, matches, linked: [] };
+    }
+    const linked = [];
+    for (const m of matches.slice(0, 50)) {
+      const req = availableMap.get(m.requirementId);
+      if (!req) continue;
+      await applyLinkSnapshot(pk, m.issueKey, req, { by, note: `Batch auto-linked (${m.matchedBy})`, allReqs: availableList, config });
+      linked.push(m.issueKey);
+    }
+    return { ok: true, dryRun: false, count: linked.length, matches, linked };
+  }
+
+  async function getOfflineAuditBundle({ projectKey, filtered = false }) {
+    const pk = await authorize(projectKey);
+    const hmacKey = await readSiteHmacKey(store);
+    const [config, entries] = await Promise.all([getConfig(pk), store.readLedger(pk)]);
+    const integrity = engine.verifyLedgerIntegrity(entries, { hmacKey });
+    return buildOfflineAuditBundle({
+      projectKey: pk,
+      entries,
+      integrity,
+      checkpointIssueKey: config.auditCheckpointIssueKey || null,
+      filtered: Boolean(filtered),
+      generatedAt: clock(),
+    });
+  }
+
+  async function getPortfolioSummary() {
+    const raw = typeof store.getPortfolioSummary === 'function' ? await store.getPortfolioSummary() : {};
+    const entries = Object.values(raw || {}).filter((x) => x && x.projectKey);
+    const visible = [];
+    await mapLimit(entries, 5, async (item) => {
+      try {
+        if (await jira().canBrowseProject(item.projectKey)) visible.push(item);
+      } catch {
+        // RBAC fail-closed: skip inaccessible project summary
+      }
+    });
+    visible.sort((a, b) => (b.openHigh || 0) - (a.openHigh || 0) || (a.scoreValue || 100) - (b.scoreValue || 100));
+    return { projects: visible, totalProjects: visible.length, totalOpenHigh: visible.reduce((s, p) => s + (p.openHigh || 0), 0), totalExpiringSoon: visible.reduce((s, p) => s + (p.ackExpiringSoon || 0), 0) };
+  }
+
+  async function getSiteAuditLog() {
+    await assertAdmin();
+    const deletions = await getSiteDeletionAudit(store);
+    return { deletions: [...deletions].reverse() };
+  }
+
+  async function refreshSingleRequirement({ issueKey }) {
+    const key = assertIssueKey(issueKey);
+    const pk = await authorize(projectKeyOf(key));
+    const [config, item] = await Promise.all([getConfig(pk), jira().getWorkItem(key)]);
+    if (item && item.requirementId) {
+      const cache = (await store.getReqCache(pk)) || { at: clock(), requirements: [], warnings: [] };
+      const existingReq = (cache.requirements || []).find((r) => r && r.id === item.requirementId);
+      const token = configNotionDbIds(config).length ? await notionAuth.resolveToken().catch(() => null) : null;
+      let refreshed = null;
+      if (existingReq && existingReq.source === 'notion' && existingReq.pageId && token && typeof notion().fetchNotionPageRequirement === 'function') {
+        const prefix = normalizeReqIdPrefixes(config.reqIdPrefixes);
+        const fetched = await notion().fetchNotionPageRequirement(existingReq.pageId, { token, reqIdPrefixes: prefix }).catch(() => null);
+        if (fetched) {
+          const hist = await applyNotionHistory(pk, [fetched], { persist: true, skipPrune: true, reqIdPrefixes: prefix });
+          refreshed = hist.requirements[0] || fetched;
+        }
+      } else if (existingReq && existingReq.source === 'confluence') {
+        const m = /^confluence:(\d{1,20})/.exec(String(existingReq.sourceRef || ''));
+        if (m) {
+          const pageReqs = await confluence().fetchRequirementsFromPage(m[1], { asApp: Boolean(deps.asApp), reqIdPrefixes: normalizeReqIdPrefixes(config.reqIdPrefixes) }).catch(() => []);
+          const found = (Array.isArray(pageReqs) ? pageReqs : []).find((r) => r && r.id === item.requirementId);
+          if (found) refreshed = found;
+        }
+      }
+      if (refreshed) {
+        const nextReqs = [...(cache.requirements || []).filter((r) => r && r.id !== refreshed.id), refreshed];
+        await store.setReqCache(pk, { ...cache, at: clock(), requirements: nextReqs }).catch(() => {});
+      }
+    }
+    return getIssueTrace({ issueKey: key });
   }
 
   async function findFinding(projectKey, findingId) {
@@ -1338,12 +1900,13 @@ function createService(deps = {}) {
       else linkWarning = `Fix task ${issueKey} was created, but Jira Relates link to ${f.workItemKey} failed (check Link Issues permission).`;
     }
     // Bypass per-invocation memo and re-read fresh ledger AFTER Jira writes so concurrent scans are preserved.
+    const hmacKey = await ensureSiteHmacKey(store);
     const latestEntries = await store.readLedger(pk, { fresh: true });
-    const latestState = engine.replay(latestEntries).get(fid);
+    const latestState = engine.replay(latestEntries, { now: clock() }).get(fid);
     if (latestState && latestState.status !== 'resolved') {
-      const add = engine.recordFixTask(latestEntries, f.id, { fixIssueKey: issueKey, by, note: `Fix task ${issueKey} created`, now: clock() });
+      const add = engine.recordFixTask(latestEntries, f.id, { fixIssueKey: issueKey, by, note: `Fix task ${issueKey} created`, now: clock(), hmacKey });
       if (add.length) {
-        const updatedLedger = await store.appendLedger(pk, add, latestEntries);
+        const updatedLedger = await store.appendLedger(pk, add, latestEntries, { hmacKey });
         if (f.workItemKey) {
           const config = await getConfig(pk);
           await syncIssueDriftStatuses(pk, [f.workItemKey], updatedLedger, config, { background: false });
@@ -1551,8 +2114,8 @@ function createService(deps = {}) {
   }
 
   async function resetDemo({ projectKey, confirm }) {
-    const pk = await authorize(projectKey);
     if (confirm !== RESET_CONFIRM) throw new Error(`Type ${RESET_CONFIRM} to confirm: this deletes the demo issues and clears the Drift Ledger data of the project.`);
+    const pk = await authorize(projectKey);
     const { DEMO_LABEL } = demoLoader();
     const demo = await store.getDemo(pk);
     const recorded = [...new Set(Object.values((demo && demo.items) || {}).map(String))];
@@ -1563,6 +2126,18 @@ function createService(deps = {}) {
     if (!(await canDeleteIssues(pk))) {
       return { ok: false, ...untouched, error: `You need the Delete issues permission in ${pk} to reset the demo: nothing was deleted and no Drift Ledger data was cleared.` };
     }
+    const existingEntries = await store.readLedger(pk);
+    const recordedSet = new Set(recorded);
+    const hasProductionEntries = existingEntries.some((e) => {
+      if (!e) return false;
+      if (e.type === engine.ENTRY_TYPES.REBASELINED || e.type === engine.ENTRY_TYPES.ACKNOWLEDGED) {
+        const wk = e.workItemKey || (e.finding && e.finding.workItemKey) || null;
+        return Boolean(wk && !recordedSet.has(wk));
+      }
+      const f = e.finding;
+      const wk = e.workItemKey || (f && f.workItemKey) || null;
+      return Boolean(wk && !recordedSet.has(wk) && (!f || f.ruleId !== 'ORPHAN_WORK_ITEM'));
+    });
     const startedAt = nowMs();
     const deadline = startedAt + demoBudgetMs;
     const client = jira();
@@ -1608,13 +2183,24 @@ function createService(deps = {}) {
     const kept = outcomes.filter((o) => o.kind === 'kept' || o.kind === 'failed' || o.kind === 'pending').map((o) => o.key);
     const reasons = Object.fromEntries(outcomes.filter((o) => o.reason).map((o) => [o.key, o.reason]));
     let kvsCleared = [];
+    let ledgerPreserved = false;
     if (!failed.length) {
-      kvsCleared = await store.clearProjectData(pk);
+      const canClearFullProject =
+        !hasProductionEntries &&
+        (typeof client.canAdministerProject !== 'function' || (await client.canAdministerProject(pk).catch(() => false)) === true);
+      if (!canClearFullProject) {
+        // Protect real production audit history (or require project admin) before wiping project-wide KVS.
+        await store.setDemo(pk, { items: {}, linked: {}, requirements: [] });
+        kvsCleared = [`demo:${pk}`];
+        ledgerPreserved = true;
+      } else {
+        kvsCleared = await store.clearProjectData(pk);
+      }
     } else {
       const keep = (obj) => Object.fromEntries(Object.entries(obj || {}).filter(([id]) => failed.includes(String((demo.items || {})[id]))));
       await store.setDemo(pk, { ...demo, items: keep(demo.items), linked: keep(demo.linked), resetPending: true });
     }
-    const result = { ok: failed.length === 0, partial, deleted, kept, missing, reasons, kvsCleared };
+    const result = { ok: failed.length === 0, partial, deleted, kept, missing, reasons, kvsCleared, ...(ledgerPreserved ? { ledgerPreserved: true } : {}) };
     if (failed.length) {
       result.error = sanitizeMessage(
         partial
@@ -1625,23 +2211,43 @@ function createService(deps = {}) {
     return result;
   }
 
-  /** Clear all Drift Ledger KVS data and settings for a project (project admin only). */
-  async function clearProjectData({ projectKey, confirm, clearLinks = false }) {
+  /** Clear all Drift Ledger KVS data and settings for a project (project admin only; strict DELETE <PK> + immutable deletion log). */
+  async function clearProjectData({ projectKey, confirm, clearLinks = false }, { by } = {}) {
     const pk = await authorizeProjectAdmin(projectKey);
-    if (confirm !== CLEAR_DATA_CONFIRM && confirm !== `DELETE ${pk}`) {
-      throw new Error(`Type DELETE ${pk} (or ${CLEAR_DATA_CONFIRM}) to confirm clearing all Drift Ledger data and settings for this project.`);
+    if (confirm !== `DELETE ${pk}`) {
+      throw new Error(`Type DELETE ${pk} to confirm clearing all Drift Ledger data and settings for this project.`);
     }
-    const demo = await store.getDemo(pk);
+    const [demo, entries, config, hmacKey] = await Promise.all([
+      store.getDemo(pk),
+      store.readLedger(pk),
+      getConfig(pk),
+      ensureSiteHmacKey(store),
+    ]);
     const demoKeys = [...new Set(Object.values((demo && demo.items) || {}).map(String))];
     const linksCleared = [];
     if (clearLinks && typeof jira().searchProjectIssues === 'function' && typeof jira().deleteLinkProperty === 'function') {
-      const workItems = await jira().searchProjectIssues(pk).catch(() => []);
+      const workItems = await jira().searchProjectIssues(pk, { twoPhase: true, maxIssues: 5000, maxPages: 50 }).catch(() => []);
       const linkedKeys = workItems.filter((w) => w && w.requirementId).map((w) => w.key);
       await mapLimit(linkedKeys, RESET_CONCURRENCY, async (k) => {
         if (await jira().deleteLinkProperty(k).catch(() => false)) linksCleared.push(k);
         if (typeof jira().deleteDriftStatus === 'function') await jira().deleteDriftStatus(k).catch(() => false);
       });
     }
+    const last = entries.length ? [...entries].sort((a, b) => (a.seq || 0) - (b.seq || 0)).at(-1) : null;
+    await maybeWriteCheckpoint(pk, config, entries, 'clearProjectData', by, null);
+    await recordSiteDeletionAudit(
+      store,
+      {
+        projectKey: pk,
+        by: by || null,
+        at: clock(),
+        deletedEntries: entries.length,
+        lastSeq: (last && last.seq) || 0,
+        deletedHeadHash: (last && last.hash) || null,
+        clearLinks: Boolean(clearLinks),
+      },
+      hmacKey,
+    );
     const kvsCleared =
       typeof store.clearAllProjectData === 'function' ? await store.clearAllProjectData(pk) : await store.clearProjectData(pk);
     return {
@@ -1668,11 +2274,20 @@ function createService(deps = {}) {
     runScheduledScans,
     handleIssueUpdatedEvent,
     getIssueTrace,
+    refreshSingleRequirement,
     acknowledgeFinding,
+    bulkAcknowledgeFindings,
     saveConfig,
     loadDemo,
     createNotionDemoItems,
     linkRequirement,
+    unlinkRequirement,
+    markNoReq,
+    bulkMarkNoReq,
+    batchAutoLink,
+    getOfflineAuditBundle,
+    getPortfolioSummary,
+    getSiteAuditLog,
     previewLinkRequirement,
     createFixTask,
     previewFixTask,

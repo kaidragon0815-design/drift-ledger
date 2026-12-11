@@ -25,4 +25,17 @@ async function ensureOk(res, what) {
   throw httpError(what, res ? res.status : undefined);
 }
 
-module.exports = { forgeApi, ensureOk };
+/** Retry HTTP 429 rate-limit responses honoring Retry-After (bounded <= 3000ms). */
+async function fetchWithRetry(fn, { maxRetries = 2, baseDelayMs = 400 } = {}) {
+  let attempt = 0;
+  while (true) {
+    const res = await fn();
+    if (!res || res.status !== 429 || attempt >= maxRetries) return res;
+    attempt += 1;
+    const hdr = res.headers && typeof res.headers.get === 'function' ? Number(res.headers.get('retry-after')) : NaN;
+    const delayMs = Number.isFinite(hdr) && hdr > 0 ? Math.min(hdr * 1000, 3000) : Math.min(baseDelayMs * attempt, 3000);
+    await new Promise((r) => setTimeout(r, delayMs));
+  }
+}
+
+module.exports = { forgeApi, ensureOk, fetchWithRetry };

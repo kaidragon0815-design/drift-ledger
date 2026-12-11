@@ -156,12 +156,19 @@ async function traceIssue(payload) {
       out.availableRequirementsCount = out.availableRequirements.length;
       delete out.availableRequirements;
     }
+    if (Array.isArray(out.suggestedCandidates)) {
+      out.suggestedCandidates = out.suggestedCandidates.slice(0, 3);
+    }
     if (Array.isArray(out.findings)) {
-      out.findings = out.findings.map((f) => ({
-        ...f,
-        suggestedFix: f.suggestedFix || suggestFix(f),
-        proofChain: f.proofChain || proofChain(f),
-      }));
+      out.findings = out.findings.map((f) => {
+        const pc = f.proofChain || proofChain(f);
+        const boundedPc = pc && Array.isArray(pc.facts) ? { ...pc, facts: pc.facts.slice(0, 5) } : pc;
+        return {
+          ...f,
+          suggestedFix: f.suggestedFix || suggestFix(f),
+          proofChain: boundedPc,
+        };
+      });
     }
     return out;
   });
@@ -212,12 +219,32 @@ async function createFixTask(payload, runtimeContext) {
   });
 }
 
+async function acknowledgeDrift(payload, runtimeContext) {
+  return safe('acknowledgeDrift', async (svc) => {
+    const findingId = resolveFindingId(payload);
+    if (!findingId) return { ok: false, errorCode: 'MISSING_FINDING_ID', error: 'findingId is required.' };
+    const projectKey = resolveProjectKey(payload);
+    if (!projectKey) return NEED_PROJECT;
+    const args = {
+      projectKey,
+      findingId,
+      ...(typeof payload?.note === 'string' && payload.note.trim() ? { note: payload.note.trim().slice(0, 500) } : {}),
+      ...(typeof payload?.expiresAt === 'string' && payload.expiresAt.trim() ? { expiresAt: payload.expiresAt.trim().slice(0, 40) } : {}),
+    };
+    if (!isConfirmed(payload)) {
+      return confirmationRequest('acknowledge-drift', args);
+    }
+    return svc().acknowledgeFinding(args, { by: accountId(payload, runtimeContext) });
+  });
+}
+
 module.exports = {
   listDrift,
   explainDrift,
   traceIssue,
   linkRequirement,
   createFixTask,
+  acknowledgeDrift,
   resolveProjectKey,
   resolveIssueKey,
   isConfirmed,

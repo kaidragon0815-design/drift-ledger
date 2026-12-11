@@ -56,7 +56,7 @@ function buildReqIdRegex(prefixes) {
 
 const LIST_FIELDS = new Set(['skuList', 'channels']);
 const SPECIAL = {
-  reqId: 'id', requirementId: 'id', controlId: 'id', ecoId: 'id', sowId: 'id', specId: 'id', id: 'id',
+  reqId: 'id', requirementId: 'id', controlId: 'id', ecoId: 'id', sowId: 'id', specId: 'id', id: 'id', iD: 'id',
   需求編號: 'id', 規格編號: 'id',
   title: 'title', name: 'title', 標題: 'title',
   pack: 'pack',
@@ -68,7 +68,7 @@ const SPECIAL = {
 /** Fields that hold versions / revisions / identifiers: always kept as strings. */
 const STRING_FIELDS = new Set(['termsVersion', 'approvedProofVersion', 'drawingRev', 'dieline', 'ecoNumber']);
 function isStringField(fieldKey) {
-  return STRING_FIELDS.has(fieldKey) || /(Version|Rev|Revision|Number|Code|Id)$/.test(fieldKey);
+  return STRING_FIELDS.has(fieldKey) || /(Version|Rev|Revision|Number|Code|Id|料號|圖號|版次|編號|代碼)$/.test(fieldKey);
 }
 
 /**
@@ -121,8 +121,11 @@ function rowsToRequirements(header, rows, base, opts = {}) {
     const mapped = SPECIAL[k] || k;
     return FORBIDDEN_FIELD_KEYS.has(mapped) ? '' : mapped;
   });
+  const allRows = Array.isArray(rows) ? rows : [];
+  const truncated = allRows.length > 500;
+  const parseWarnings = [];
   const out = [];
-  for (const row of (rows || []).slice(0, 500)) {
+  allRows.slice(0, 500).forEach((row, idx) => {
     const rec = { fields: {}, acceptance: [] };
     keys.forEach((k, i) => {
       const cell = row[i] === undefined ? '' : row[i];
@@ -142,7 +145,14 @@ function rowsToRequirements(header, rows, base, opts = {}) {
         }
       }
     });
-    if (!rec.id || !reqIdRe.test(rec.id)) continue;
+    if (!rec.id) {
+      parseWarnings.push(`Row ${idx + 1} skipped: missing requirement ID`);
+      return;
+    }
+    if (!reqIdRe.test(rec.id)) {
+      parseWarnings.push(`Row ${idx + 1} (${rec.id}) skipped: does not match configured prefix`);
+      return;
+    }
     rec.id = rec.id.toUpperCase();
     const status = String(rec.status || '').toLowerCase();
     out.push({
@@ -151,13 +161,20 @@ function rowsToRequirements(header, rows, base, opts = {}) {
       sourceRef: base.sourceRef ? `${base.sourceRef}#${rec.id}` : rec.id,
       title: rec.title || rec.id,
       version: rec.version || base.version || 1,
-      status: /deprecat|retired|superseded|withdrawn/.test(status) ? 'deprecated' : 'active',
+      status: /deprecat|retired|superseded|withdrawn|已作廢|作廢|廢止|停用|已下架|已取消/.test(status) ? 'deprecated' : 'active',
       updatedAt: base.updatedAt || null,
       updatedBy: base.updatedBy || null,
       pack: String(rec.pack || base.defaultPack || 'core').toLowerCase().trim(),
       fields: rec.fields,
       acceptance: rec.acceptance,
     });
+  });
+  if (truncated) {
+    Object.defineProperty(out, 'truncated', { value: true, enumerable: false });
+    Object.defineProperty(out, 'droppedRows', { value: allRows.length - 500, enumerable: false });
+  }
+  if (parseWarnings.length) {
+    Object.defineProperty(out, 'parseWarnings', { value: parseWarnings.slice(0, 20), enumerable: false });
   }
   return out;
 }

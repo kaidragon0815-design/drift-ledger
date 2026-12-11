@@ -87,6 +87,8 @@ function buildHandlers(serviceFactory = () => createService()) {
           syncLabels: payload && payload.syncLabels,
           ignoreOrphans: payload && payload.ignoreOrphans,
           autoScan: payload && payload.autoScan,
+          auditCheckpointIssueKey: payload && payload.auditCheckpointIssueKey,
+          autoRebaselineOnFixDone: payload && payload.autoRebaselineOnFixDone,
         },
         who(context),
       ),
@@ -113,7 +115,38 @@ function buildHandlers(serviceFactory = () => createService()) {
         who(context),
       ),
     linkRequirement: async ({ payload, context, svc }) =>
-      svc().linkRequirement({ issueKey: issueKeyFrom(payload, context), requirementId: payload && payload.requirementId }, who(context)),
+      svc().linkRequirement(
+        { issueKey: issueKeyFrom(payload, context), requirementId: payload && payload.requirementId, note: payload && payload.note },
+        who(context),
+      ),
+    unlinkRequirement: async ({ payload, context, svc }) =>
+      svc().unlinkRequirement({ issueKey: issueKeyFrom(payload, context) }, who(context)),
+    markNoReq: async ({ payload, context, svc }) =>
+      svc().markNoReq({ issueKey: issueKeyFrom(payload, context) }, who(context)),
+    bulkMarkNoReq: async ({ payload, context, svc }) =>
+      svc().bulkMarkNoReq({ projectKey: projectKeyFrom(payload, context), issueKeys: payload && payload.issueKeys }, who(context)),
+    bulkAcknowledgeFindings: async ({ payload, context, svc }) =>
+      svc().bulkAcknowledgeFindings(
+        {
+          projectKey: projectKeyFrom(payload, context),
+          findingIds: payload && payload.findingIds,
+          note: payload && payload.note,
+          expiresAt: payload && payload.expiresAt,
+          reasonCode: payload && payload.reasonCode,
+        },
+        who(context),
+      ),
+    batchAutoLink: async ({ payload, context, svc }) =>
+      svc().batchAutoLink(
+        { projectKey: projectKeyFrom(payload, context), dryRun: !(payload && payload.dryRun === false) },
+        who(context),
+      ),
+    getOfflineAuditBundle: async ({ payload, context, svc }) =>
+      svc().getOfflineAuditBundle({ projectKey: projectKeyFrom(payload, context), filtered: Boolean(payload && payload.filtered) }),
+    getPortfolioSummary: async ({ svc }) => svc().getPortfolioSummary(),
+    getSiteAuditLog: async ({ svc }) => svc().getSiteAuditLog(),
+    refreshSingleRequirement: async ({ payload, context, svc }) =>
+      svc().refreshSingleRequirement({ issueKey: issueKeyFrom(payload, context) }),
     createFixTask: async ({ payload, context, svc }) =>
       svc().createFixTask(
         {
@@ -125,11 +158,14 @@ function buildHandlers(serviceFactory = () => createService()) {
       ),
     resetDemo: async ({ payload, context, svc }) => svc().resetDemo({ projectKey: projectKeyFrom(payload, context), confirm: payload && payload.confirm }),
     clearProjectData: async ({ payload, context, svc }) =>
-      svc().clearProjectData({
-        projectKey: projectKeyFrom(payload, context),
-        confirm: payload && payload.confirm,
-        clearLinks: Boolean(payload && payload.clearLinks),
-      }),
+      svc().clearProjectData(
+        {
+          projectKey: projectKeyFrom(payload, context),
+          confirm: payload && payload.confirm,
+          clearLinks: Boolean(payload && payload.clearLinks),
+        },
+        who(context),
+      ),
     // Admin page (Jira admins only; the service checks ADMINISTER as the calling user before anything else).
     // The Notion token is accepted here but never returned, logged or echoed in an error.
     getAdminSettings: async ({ svc }) => svc().getAdminSettings(),

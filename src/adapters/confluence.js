@@ -7,7 +7,7 @@
 'use strict';
 
 const { decodeEntities, rowsToRequirements, toFieldKey } = require('./text');
-const { forgeApi, ensureOk } = require('./forge');
+const { forgeApi, ensureOk, fetchWithRetry } = require('./forge');
 
 function stripTags(html) {
   return decodeEntities(String(html).replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ' ')).replace(/[ \t\u00a0]+/g, ' ').replace(/ *\n */g, '\n').trim();
@@ -107,11 +107,42 @@ function parseRequirementTable(body, pageMeta = {}, opts = {}) {
     updatedBy: pageMeta.lastUpdatedBy || null,
   };
   const out = [];
+  const parseWarnings = [];
+  let truncated = false;
   for (const rows of tables) {
     const idx = rows.findIndex(isHeaderRow);
-    if (idx === -1) continue;
-    out.push(...rowsToRequirements(rows[idx], rows.slice(idx + 1), base, { reqIdPrefixes: opts.reqIdPrefixes }));
+    let horizWarnings = [];
+    if (idx !== -1) {
+      const parsed = rowsToRequirements(rows[idx], rows.slice(idx + 1), base, { reqIdPrefixes: opts.reqIdPrefixes });
+      if (parsed.truncated) truncated = true;
+      if (parsed.length > 0) {
+        if (Array.isArray(parsed.parseWarnings)) parseWarnings.push(...parsed.parseWarnings);
+        out.push(...parsed);
+        continue;
+      }
+      if (Array.isArray(parsed.parseWarnings)) horizWarnings = parsed.parseWarnings;
+    }
+    // Support Confluence Page Properties 2-column vertical Key | Value tables (e.g. hardware/ECO specs).
+    const twoCol = rows.length >= 2 && rows.every((r) => Array.isArray(r) && r.length === 2);
+    if (twoCol) {
+      const hasIdKey = rows.some(
+        (r) => isHeaderRow([r[0], r[1]]) || ['id', 'iD'].includes(toFieldKey(Array.isArray(r[0]) ? r[0].join(' ') : r[0])),
+      );
+      if (hasIdKey) {
+        const kvHeader = rows.map((r) => (Array.isArray(r[0]) ? r[0].join(' ') : String(r[0] || '')));
+        const kvRow = rows.map((r) => r[1]);
+        const parsed = rowsToRequirements(kvHeader, [kvRow], base, { reqIdPrefixes: opts.reqIdPrefixes });
+        if (parsed.length > 0) {
+          if (Array.isArray(parsed.parseWarnings)) parseWarnings.push(...parsed.parseWarnings);
+          out.push(...parsed);
+          continue;
+        }
+      }
+    }
+    if (horizWarnings.length) parseWarnings.push(...horizWarnings);
   }
+  if (truncated) Object.defineProperty(out, 'truncated', { value: true, enumerable: false });
+  if (parseWarnings.length) Object.defineProperty(out, 'parseWarnings', { value: parseWarnings.slice(0, 20), enumerable: false });
   return out;
 }
 
@@ -121,16 +152,20 @@ async function fetchRequirementsFromPage(pageId, { asApp = false, reqIdPrefixes 
   const { api, route } = forgeApi();
   const actor = asApp ? api.asApp() : api.asUser();
   // Prefer atlas_doc_format (structured JSON immune to nested XHTML regex issues), falling back to storage if needed.
-  let res = await actor.requestConfluence(route`/wiki/api/v2/pages/${pageId}?body-format=atlas_doc_format`, {
-    headers: { Accept: 'application/json' },
-  });
+  let res = await fetchWithRetry(() =>
+    actor.requestConfluence(route`/wiki/api/v2/pages/${pageId}?body-format=atlas_doc_format`, {
+      headers: { Accept: 'application/json' },
+    }),
+  );
   await ensureOk(res, `Confluence page ${pageId}`);
   let page = await res.json();
   let body = (page.body && page.body.atlas_doc_format && page.body.atlas_doc_format.value) || null;
   if (!body) {
-    res = await actor.requestConfluence(route`/wiki/api/v2/pages/${pageId}?body-format=storage`, {
-      headers: { Accept: 'application/json' },
-    });
+    res = await fetchWithRetry(() =>
+      actor.requestConfluence(route`/wiki/api/v2/pages/${pageId}?body-format=storage`, {
+        headers: { Accept: 'application/json' },
+      }),
+    );
     await ensureOk(res, `Confluence page ${pageId}`);
     page = await res.json();
     body = page.body && page.body.storage ? page.body.storage.value : '';

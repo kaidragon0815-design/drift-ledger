@@ -70,6 +70,7 @@ modules:
         - trace-issue
         - link-requirement
         - create-fix-task
+        - acknowledge-drift
   rovo:mcp:
     - key: drift-ledger-mcp
       name: Drift Ledger MCP
@@ -203,6 +204,39 @@ modules:
           description: Set to true ONLY after the user explicitly said yes to this exact
             write in the current conversation. Without true, nothing is written
             and a confirmation request is returned.
+    - key: acknowledge-drift
+      name: Acknowledge drift finding
+      function: acknowledge-drift-fn
+      actionVerb: UPDATE
+      description: Acknowledges an open drift finding with an optional business justification and expiry date. Writes only when confirmed is true; ask the user to confirm first.
+      inputs:
+        findingId:
+          title: Finding ID
+          type: string
+          required: true
+          description: Drift Ledger finding id, e.g. F-1a2b3c4d5e6f.
+        projectKey:
+          title: Project key
+          type: string
+          required: false
+          description: Jira project key that owns the finding. Defaults to the project in context.
+        note:
+          title: Reason or note
+          type: string
+          required: false
+          description: Optional justification note for acknowledging the drift.
+        expiresAt:
+          title: Expiry date
+          type: string
+          required: false
+          description: Optional expiry date (YYYY-MM-DD) after which the acknowledgement expires and blocks shipping again.
+        confirmed:
+          title: Confirmed by user
+          type: boolean
+          required: false
+          description: Set to true ONLY after the user explicitly said yes to this exact
+            write in the current conversation. Without true, nothing is written
+            and a confirmation request is returned.
   scheduledTrigger:
     - key: drift-ledger-hourly-scan
       function: scheduled-scan-fn
@@ -225,6 +259,8 @@ modules:
       handler: index.linkRequirement
     - key: create-fix-task-fn
       handler: index.createFixTask
+    - key: acknowledge-drift-fn
+      handler: index.acknowledgeDrift
     - key: scheduled-scan-fn
       handler: index.scheduledScan
     - key: issue-updated-fn
@@ -240,6 +276,14 @@ modules:
       description: Blocks a workflow transition when Drift Ledger detects any open high- or medium-severity requirement drift on this work item.
       expression: "issue.properties['drift-ledger.status'] == null || (issue.properties['drift-ledger.status'].openHigh == 0 && issue.properties['drift-ledger.status'].openMedium == 0)"
       errorMessage: "Blocked by Drift Ledger (strict compliance): open high- or medium-severity requirement drift must be resolved, re-baselined, or acknowledged before transitioning."
+  jira:entityProperty:
+    - key: drift-ledger-link-property
+      entityType: issue
+      propertyKey: drift-ledger.link
+      values:
+        - path: requirementId
+          type: string
+          searchAlias: driftRequirementId
 
 resources:
   - key: projectPage

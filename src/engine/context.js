@@ -59,7 +59,7 @@ function isHistoricalValidInsurance(req, item, now) {
  * Build the evaluation context shared by all rules.
  * @param {{requirements:object[], workItems:object[], packs:Map<string,object>, now?:string, sourcesComplete?:boolean}} input
  */
-function buildContext({ requirements = [], workItems = [], packs, now, sourcesComplete = true, watchedFields = [], ignoreOrphans = false } = {}) {
+function buildContext({ requirements = [], workItems = [], packs, now, sourcesComplete = true, watchedFields = [], ignoreOrphans = false, jiraTruncated = false } = {}) {
   const reqs = requirements.map(normalizeRequirement).filter((r) => r.id);
   const items = workItems.map(normalizeWorkItem).filter((w) => w.key);
   const reqById = new Map();
@@ -87,6 +87,7 @@ function buildContext({ requirements = [], workItems = [], packs, now, sourcesCo
     sourcesComplete: sourcesComplete !== false,
     watchedFields: watched,
     ignoreOrphans: Boolean(ignoreOrphans),
+    jiraTruncated: Boolean(jiraTruncated),
   };
 }
 

@@ -8,6 +8,7 @@ import ForgeReconciler, {
   Box,
   Button,
   ButtonGroup,
+  DatePicker,
   DynamicTable,
   Form,
   Heading,
@@ -32,7 +33,9 @@ import ForgeReconciler, {
 import { invoke } from '@forge/bridge';
 import {
   EVIDENCE_COLUMN_LABEL,
+  REQ_PREFIX_RE,
   errorMessage,
+  estimateReworkExposure,
   evidenceView,
   findingStatusAppearance,
   findingStatusLabel,
@@ -113,13 +116,49 @@ function IssuePanelApp() {
 
   const toggleEvidence = (id) => setExpandedEvidence((prev) => toggleExpanded(prev, id));
 
-  const openLinkConfirmFor = (rawId) => {
+  const executeLink = async (targetReqId, { undoable = false } = {}) => {
+    if (!issueKey || !targetReqId || linking) return;
+    setLinking(true);
+    setLinkModalError(null);
+    setBanner(null);
+    try {
+      const wasSame = trace?.item?.requirementId === targetReqId;
+      await invoke('linkRequirement', {
+        issueKey,
+        requirementId: targetReqId,
+      });
+      setLinkModalOpen(false);
+      setReqIdInput(targetReqId);
+      setBanner({
+        appearance: 'success',
+        title: wasSame ? 'Baseline snapshot updated' : 'Requirement linked',
+        body: wasSame
+          ? `Re-baselined ${issueKey} against the latest snapshot of ${targetReqId}.`
+          : `Linked ${issueKey} to ${targetReqId} and captured a baseline snapshot of the current requirement version.`,
+        canUndo: undoable && !wasSame,
+      });
+      await reload({ force: true, silent: true });
+    } catch (err) {
+      if (linkModalOpen) setLinkModalError(errorMessage(err, 'Failed to link requirement.'));
+      else setBanner({ appearance: 'error', title: 'Could not link requirement', body: errorMessage(err, 'Failed to link requirement.') });
+    } finally {
+      setLinking(false);
+    }
+  };
+
+  const openLinkConfirmFor = async (rawId, { skipModal = false } = {}) => {
     const normalized = String(rawId || reqIdInput || '').trim().toUpperCase();
-    if (!/^[A-Z][A-Z0-9]{1,7}-[A-Z0-9_-]+$/.test(normalized)) {
-      setFormError('Enter or select a valid requirement ID (e.g. REQ-C01 or ECO-12).');
+    const prefix = normalized.split('-')[0];
+    if (!normalized.includes('-') || !REQ_PREFIX_RE.test(prefix) || !/^[A-Z0-9_-]+$/.test(normalized.slice(prefix.length + 1))) {
+      setFormError('Enter or select a valid requirement ID (e.g. REQ-C01 or ECO_TW-12).');
       return;
     }
     setFormError(null);
+    const shouldDirectLink = skipModal || !trace?.item?.requirementId;
+    if (shouldDirectLink) {
+      await executeLink(normalized, { undoable: !trace?.item?.requirementId });
+      return;
+    }
     setPendingReqId(normalized);
     setLinkModalError(null);
     setLinkModalOpen(true);
@@ -133,29 +172,45 @@ function IssuePanelApp() {
     setLinkModalError(null);
   };
 
-  const handleConfirmLink = async () => {
-    if (!issueKey || !pendingReqId || linking) return;
+  const handleConfirmLink = () => executeLink(pendingReqId);
+
+  const handleUndoLink = async () => {
+    if (!issueKey || linking) return;
     setLinking(true);
-    setLinkModalError(null);
-    setBanner(null);
     try {
-      const wasSame = trace?.item?.requirementId === pendingReqId;
-      await invoke('linkRequirement', {
-        issueKey,
-        requirementId: pendingReqId,
-      });
-      setLinkModalOpen(false);
-      setReqIdInput(pendingReqId);
-      setBanner({
-        appearance: 'success',
-        title: wasSame ? 'Baseline snapshot updated' : 'Requirement linked',
-        body: wasSame
-          ? `Re-baselined ${issueKey} against the latest snapshot of ${pendingReqId}.`
-          : `Linked ${issueKey} to ${pendingReqId} and captured a baseline snapshot of the current requirement version.`,
-      });
+      await invoke('unlinkRequirement', { issueKey });
+      setBanner({ appearance: 'information', title: 'Requirement link undone', body: `Removed the link from ${issueKey}.` });
       await reload({ force: true, silent: true });
     } catch (err) {
-      setLinkModalError(errorMessage(err, 'Failed to link requirement.'));
+      setBanner({ appearance: 'error', title: 'Could not undo link', body: errorMessage(err, 'Failed to undo link.') });
+    } finally {
+      setLinking(false);
+    }
+  };
+
+  const handleMarkNoReq = async () => {
+    if (!issueKey || linking) return;
+    setLinking(true);
+    try {
+      await invoke('markNoReq', { issueKey });
+      setBanner({ appearance: 'success', title: 'Marked as no-req', body: `${issueKey} is now exempt from requirement drift checks.` });
+      await reload({ force: true, silent: true });
+    } catch (err) {
+      setBanner({ appearance: 'error', title: 'Could not mark no-req', body: errorMessage(err, 'Failed to add no-req label.') });
+    } finally {
+      setLinking(false);
+    }
+  };
+
+  const handleLiveRefresh = async () => {
+    if (!issueKey || linking) return;
+    setLinking(true);
+    try {
+      await invoke('refreshSingleRequirement', { issueKey });
+      setBanner({ appearance: 'information', title: 'Checked live source', body: `Refreshed requirement details for ${issueKey} from source.` });
+      await reload({ force: true, silent: true });
+    } catch (err) {
+      setBanner({ appearance: 'error', title: 'Live check failed', body: errorMessage(err, 'Could not refresh live requirement.') });
     } finally {
       setLinking(false);
     }
@@ -385,24 +440,56 @@ function IssuePanelApp() {
           >
             <Stack space="space.100">
               <Text>
-                {`Matched "${trace.suggestedRequirement.title}" via ${trace.suggestedRequirement.matchedBy === 'notion_url' ? 'Notion page link' : 'issue text'}. Lock a baseline snapshot in one click:`}
+                {`Matched "${trace.suggestedRequirement.title}" via ${trace.suggestedRequirement.matchedBy === 'notion_url' ? 'Notion page link' : trace.suggestedRequirement.matchedBy === 'confluence_url' ? 'Confluence page link' : 'issue text'}.`}
               </Text>
-              <Button
-                appearance="primary"
-                spacing="compact"
-                isDisabled={!canEditIssues || linking}
-                onClick={() => openLinkConfirmFor(trace.suggestedRequirement.id)}
-              >
-                {`One-click link ${trace.suggestedRequirement.id}`}
-              </Button>
+              <ButtonGroup>
+                <Button
+                  appearance="primary"
+                  spacing="compact"
+                  isDisabled={!canEditIssues || linking}
+                  onClick={() => openLinkConfirmFor(trace.suggestedRequirement.id, { skipModal: true })}
+                >
+                  {`One-click link ${trace.suggestedRequirement.id}`}
+                </Button>
+                <Button
+                  appearance="subtle"
+                  spacing="compact"
+                  isDisabled={!canEditIssues || linking}
+                  onClick={handleMarkNoReq}
+                >
+                  Not a spec task (no-req)
+                </Button>
+              </ButtonGroup>
             </Stack>
           </SectionMessage>
-        ) : null}
-        {isUnlinked ? (
-          <SectionMessage appearance="information" title="Work item is not linked to a requirement">
-            <Text>
-              Select the requirement this issue implements so Drift Ledger can track spec updates, or add the Jira label &quot;no-req&quot; if it is internal/hygiene work.
-            </Text>
+        ) : isUnlinked ? (
+          <SectionMessage appearance="information" title="Not linked to a requirement yet">
+            <Stack space="space.100">
+              <Text>
+                Choose the matching requirement below, or mark routine/hygiene work so it stays quiet.
+              </Text>
+              {Array.isArray(trace?.suggestedCandidates) && trace.suggestedCandidates.length > 0 ? (
+                <Inline space="space.075" alignBlock="center" shouldWrap>
+                  <Text size="small" weight="semibold">Suggested:</Text>
+                  {trace.suggestedCandidates.map((cand) => (
+                    <Button
+                      key={`cand-${cand.id}`}
+                      appearance="default"
+                      spacing="compact"
+                      isDisabled={!canEditIssues || linking}
+                      onClick={() => openLinkConfirmFor(cand.id, { skipModal: true })}
+                    >
+                      {`Link ${cand.id} (${cand.title})`}
+                    </Button>
+                  ))}
+                </Inline>
+              ) : null}
+              <Box>
+                <Button appearance="subtle" spacing="compact" isDisabled={!canEditIssues || linking} onClick={handleMarkNoReq}>
+                  Not a spec task (no-req)
+                </Button>
+              </Box>
+            </Stack>
           </SectionMessage>
         ) : null}
         {formError ? (
@@ -476,10 +563,50 @@ function IssuePanelApp() {
               <Lozenge appearance="success">Ship gate: Ready</Lozenge>
             )}
           </Inline>
-          <Button appearance="subtle" isDisabled={loading} onClick={() => reload({ force: true })}>
-            Refresh
-          </Button>
+          <ButtonGroup>
+            {!isUnlinked && requirement ? (
+              <Button appearance="subtle" spacing="compact" isDisabled={loading || linking} onClick={handleLiveRefresh}>
+                Live check
+              </Button>
+            ) : null}
+            <Button appearance="subtle" isDisabled={loading} onClick={() => reload({ force: true })}>
+              Refresh
+            </Button>
+          </ButtonGroup>
         </Inline>
+
+        {!loading && trace?.shipGate ? (
+          <SectionMessage
+            appearance={trace.shipGate.blocked ? 'error' : isUnlinked || linkStatus === 'exempt_no_req' ? 'information' : 'success'}
+            title={
+              trace.shipGate.blocked
+                ? `Release blocked: ${findings[0]?.title || 'Specification changed after work started'}`
+                : linkStatus === 'exempt_no_req'
+                  ? 'Exempt from requirement tracking (no-req)'
+                  : isUnlinked
+                    ? 'Awaiting requirement link'
+                    : `Ready to ship — aligned with ${requirement?.id || ''} v${requirement?.version || 1}`
+            }
+          >
+            <Stack space="space.075">
+              {findings[0] && estimateReworkExposure(findings[0]) ? (
+                <Text size="small">{estimateReworkExposure(findings[0])}</Text>
+              ) : null}
+              {trace.shipGate.blocked && findings[0] ? (
+                <ButtonGroup>
+                  <Button appearance="primary" spacing="compact" onClick={() => setDetailFinding(findings[0])}>
+                    Inspect diff &amp; re-baseline
+                  </Button>
+                  {canCreateIssues && !findings[0].fixIssueKey ? (
+                    <Button appearance="default" spacing="compact" onClick={() => { setFixTarget(findings[0]); setFixError(null); }}>
+                      Create fix task
+                    </Button>
+                  ) : null}
+                </ButtonGroup>
+              ) : null}
+            </Stack>
+          </SectionMessage>
+        ) : null}
 
         {error ? (
           <SectionMessage appearance="error" title="Error loading drift trace">
@@ -491,13 +618,18 @@ function IssuePanelApp() {
           <SectionMessage appearance={banner.appearance} title={banner.title}>
             <Stack space="space.050">
               <Text>{banner.body}</Text>
-              {banner.issueKey ? (
-                <Box>
+              <Inline space="space.100" alignBlock="center">
+                {banner.canUndo ? (
+                  <Button appearance="subtle" spacing="compact" isDisabled={linking} onClick={handleUndoLink}>
+                    Undo link
+                  </Button>
+                ) : null}
+                {banner.issueKey ? (
                   <Link href={`/browse/${banner.issueKey}`} openNewTab>
                     {`Open ${banner.issueKey} in Jira`}
                   </Link>
-                </Box>
-              ) : null}
+                ) : null}
+              </Inline>
             </Stack>
           </SectionMessage>
         ) : null}
@@ -654,6 +786,13 @@ function IssuePanelApp() {
               }
             : null
         }
+        onRebaseline={
+          canEditIssues
+            ? (f) => {
+                if (f && f.requirementId) executeLink(f.requirementId);
+              }
+            : null
+        }
       />
 
       {/* Acknowledge Finding Modal */}
@@ -698,14 +837,12 @@ function IssuePanelApp() {
                   />
                 </Stack>
                 <Stack space="space.050">
-                  <Label labelFor="issue-ack-expires">Review / expiry date (optional, YYYY-MM-DD)</Label>
-                  <Textfield
+                  <Label labelFor="issue-ack-expires">Review / expiry date (optional)</Label>
+                  <DatePicker
                     id="issue-ack-expires"
                     name="issueAckExpiresAt"
                     value={ackExpiresAt}
-                    maxLength={32}
-                    placeholder="YYYY-MM-DD"
-                    onChange={(e) => setAckExpiresAt(e.target.value)}
+                    onChange={(val) => setAckExpiresAt(val || '')}
                   />
                 </Stack>
               </Stack>

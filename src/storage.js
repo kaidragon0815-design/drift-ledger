@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const { CHUNK_SIZE, chunkEntries } = require('./engine/ledger');
+const { CHUNK_SIZE, chunkEntries, boundEntryForStorage, attachHashChain, lastSeq } = require('./engine/ledger');
 const { mapLimit } = require('./concurrency');
 
 function defaultKvs() {
@@ -57,6 +57,8 @@ function metaKey(projectKey) {
 
 const MAX_CHUNKS = 10000;
 const DELETE_CONCURRENCY = 8;
+const REQCACHE_SHARD_LIMIT = 180 * 1024;
+const AUTOSCAN_BUCKET_SIZE = 200;
 
 /** Rejection of a ledger read cancelled through its signal (e.g. after a failed permission check). */
 class LedgerReadCancelled extends Error {
@@ -105,14 +107,17 @@ function createMemoKvs(getBase, { track } = {}) {
       await base().delete(key);
     },
     // Secrets bypass the memo entirely: a secret value is never cached in the memo map.
-    getSecret(key) {
-      return base().getSecret(key);
+    async getSecret(key) {
+      const b = base();
+      return b && typeof b.getSecret === 'function' ? b.getSecret(key) : undefined;
     },
-    setSecret(key, value) {
-      return base().setSecret(key, value);
+    async setSecret(key, value) {
+      const b = base();
+      if (b && typeof b.setSecret === 'function') return b.setSecret(key, value);
     },
-    deleteSecret(key) {
-      return base().deleteSecret(key);
+    async deleteSecret(key) {
+      const b = base();
+      if (b && typeof b.deleteSecret === 'function') return b.deleteSecret(key);
     },
   };
 }
@@ -165,66 +170,55 @@ function createStore(kvsArg) {
 
   /**
    * Append entries; only the last (partial) chunk and new chunks are rewritten. Prior entries are never
-   * altered. Oversized evidence arrays on new entries are bounded so no chunk exceeds the 240 KiB KVS cap.
-   * Chunks are written before the chunk-count hint, so a failed hint write leaves a stale-low hint, which
-   * readLedger tolerates.
+   * altered. Bounded via engine.boundEntryForStorage so no chunk exceeds 240 KiB, and guarded by optimistic
+   * sequence comparison (`ledgerhead:<pk>`) with automatic rebase retry on concurrent writers.
    */
-  async function appendLedger(projectKey, newEntries, existing) {
+  async function appendLedger(projectKey, newEntries, existing, { hmacKey = null, rebase = null } = {}) {
     if (!newEntries || newEntries.length === 0) return existing || (await readLedger(projectKey));
-    const current = existing || (await readLedger(projectKey));
-    const clipStr = (v, max) => (typeof v === 'string' && v.length > max ? v.slice(0, max) + '…' : v);
-    const shrinkVal = (v, max) => (typeof v === 'string' ? clipStr(v, max) : JSON.stringify(v).length > max ? clipStr(JSON.stringify(v), max) : v);
-    // Keep every entry under 1150 bytes so 200 * 1150 = 230 KB always stays below Forge's 240 KiB KVS cap.
-    const boundedNew = newEntries.map((e) => {
-      if (!e || Buffer.byteLength(JSON.stringify(e), 'utf8') <= 1150) return e;
-      let copy = { ...e, truncated: true, note: clipStr(e.note, 160) };
-      if (!copy.finding) return copy;
-      let ev = Array.isArray(copy.finding.evidence)
-        ? copy.finding.evidence.slice(0, 4).map((item) => ({
-            ...item,
-            expected: shrinkVal(item.expected, 80),
-            actual: shrinkVal(item.actual, 80),
-          }))
-        : [];
-      copy = { ...copy, finding: { ...copy.finding, title: clipStr(copy.finding.title, 160), evidence: ev } };
-      if (Buffer.byteLength(JSON.stringify(copy), 'utf8') > 1150) {
-        ev = ev.map((item) => ({
-          field: item.field,
-          expected: shrinkVal(item.expected, 60),
-          actual: shrinkVal(item.actual, 60),
-          ...(item.source ? { source: item.source } : {}),
-          ...(item.url ? { url: item.url } : {}),
-        }));
-        while (ev.length > 1 && Buffer.byteLength(JSON.stringify({ ...copy, finding: { ...copy.finding, title: clipStr(copy.finding.title, 120), evidence: ev } }), 'utf8') > 1150) {
-          ev = ev.slice(0, ev.length - 1);
+    const headKey = `ledgerhead:${projectKey}`;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let current = existing && attempt === 0 ? existing : await readLedger(projectKey, { fresh: attempt > 0 });
+      const curLastSeq = lastSeq(current);
+      if (attempt === 0) {
+        if (typeof kvs().invalidateKey === 'function') kvs().invalidateKey(headKey);
+        const head = await kvs().get(headKey);
+        if (head && Number.isInteger(head.lastSeq) && head.lastSeq > curLastSeq) {
+          current = await readLedger(projectKey, { fresh: true });
         }
-        copy = { ...copy, finding: { ...copy.finding, title: clipStr(copy.finding.title, 120), evidence: ev } };
       }
-      // Final UTF-8 byte guard (handles dense multi-byte CJK strings so 200 entries strictly stay < 240 KiB).
-      if (Buffer.byteLength(JSON.stringify(copy), 'utf8') > 1150) {
-        ev = ev.slice(0, 1).map((item) => ({
-          field: item.field,
-          expected: shrinkVal(item.expected, 25),
-          actual: shrinkVal(item.actual, 25),
-          ...(item.source ? { source: item.source } : {}),
-          ...(item.url ? { url: item.url } : {}),
-        }));
-        copy = {
-          ...copy,
-          note: clipStr(copy.note, 50),
-          finding: { ...copy.finding, title: clipStr(copy.finding.title, 50), evidence: ev },
-        };
+      const latestSeq = lastSeq(current);
+      const firstNewMinSeq = newEntries[0] && newEntries[0].seq ? newEntries[0].seq : 0;
+      let batch = newEntries;
+      if (attempt > 0 || (firstNewMinSeq > 0 && firstNewMinSeq <= latestSeq)) {
+        if (typeof rebase === 'function') {
+          batch = rebase(current);
+        } else {
+          let seqCursor = latestSeq;
+          const reseqed = newEntries.map((e) => ({ ...e, seq: ++seqCursor }));
+          const hasAnyHash = current.some((e) => Boolean(e && e.hash)) || newEntries.some((e) => Boolean(e && e.hash));
+          batch = hasAnyHash ? attachHashChain(reseqed, current, { hmacKey }) : reseqed;
+        }
       }
-      return copy;
-    });
-    const all = [...current, ...boundedNew];
-    const firstDirty = Math.floor(current.length / CHUNK_SIZE);
-    const chunks = chunkEntries(all, CHUNK_SIZE);
-    for (let n = firstDirty; n < chunks.length; n++) {
-      await kvs().set(chunkKey(projectKey, n), chunks[n]);
+      if (!batch || !batch.length) return current;
+      const boundedNew = batch.map((e) => boundEntryForStorage(e, 1150));
+      // Re-check head immediately before chunk write to narrow CAS race window.
+      if (typeof kvs().invalidateKey === 'function') kvs().invalidateKey(headKey);
+      const headNow = await kvs().get(headKey);
+      if (attempt < 2 && headNow && Number.isInteger(headNow.lastSeq) && headNow.lastSeq > latestSeq) {
+        continue;
+      }
+      const all = [...current, ...boundedNew];
+      const firstDirty = Math.floor(current.length / CHUNK_SIZE);
+      const chunks = chunkEntries(all, CHUNK_SIZE);
+      for (let n = firstDirty; n < chunks.length; n++) {
+        await kvs().set(chunkKey(projectKey, n), chunks[n]);
+      }
+      await kvs().set(metaKey(projectKey), { chunks: chunks.length });
+      const tail = all[all.length - 1];
+      await kvs().set(headKey, { lastSeq: lastSeq(all), lastHash: (tail && tail.hash) || null });
+      return all;
     }
-    await kvs().set(metaKey(projectKey), { chunks: chunks.length });
-    return all;
+    throw new Error(`Concurrent ledger write conflict in ${projectKey}; retry scan`);
   }
 
   return {
@@ -237,10 +231,74 @@ function createStore(kvsArg) {
       await kvs().set(`config:${projectKey}`, config);
     },
     async getReqCache(projectKey) {
-      return (await kvs().get(`reqcache:${projectKey}`)) || null;
+      const base = await kvs().get(`reqcache:${projectKey}`);
+      if (!base) return null;
+      if (!base.sharded || !Number.isInteger(base.shards) || base.shards <= 0) return base;
+      const shardIndices = Array.from({ length: base.shards }, (_, i) => i);
+      const parts = await mapLimit(shardIndices, 6, (i) => kvs().get(`reqcache:${projectKey}:shard:${i}`));
+      const requirements = [];
+      for (const p of parts) {
+        if (Array.isArray(p)) requirements.push(...p);
+      }
+      const header = { ...base };
+      delete header.sharded;
+      delete header.shards;
+      return { ...header, requirements };
     },
     async setReqCache(projectKey, cache) {
-      await kvs().set(`reqcache:${projectKey}`, cache);
+      if (!cache) {
+        await kvs().set(`reqcache:${projectKey}`, cache);
+        return;
+      }
+      const prev = await kvs().get(`reqcache:${projectKey}`).catch(() => null);
+      const prevShards = prev && prev.sharded && Number.isInteger(prev.shards) ? prev.shards : 0;
+      if (Buffer.byteLength(JSON.stringify(cache), 'utf8') <= REQCACHE_SHARD_LIMIT) {
+        await kvs().set(`reqcache:${projectKey}`, cache);
+        if (prevShards > 0) {
+          await mapLimit(Array.from({ length: prevShards }, (_, i) => i), DELETE_CONCURRENCY, (i) => kvs().delete(`reqcache:${projectKey}:shard:${i}`).catch(() => {}));
+        }
+        return;
+      }
+      const reqs = Array.isArray(cache.requirements) ? cache.requirements : [];
+      const shards = [];
+      let cur = [];
+      let curBytes = 2;
+      for (const r of reqs) {
+        const rb = Buffer.byteLength(JSON.stringify(r), 'utf8') + 1;
+        if (cur.length > 0 && curBytes + rb > REQCACHE_SHARD_LIMIT) {
+          shards.push(cur);
+          cur = [r];
+          curBytes = 2 + rb;
+        } else {
+          cur.push(r);
+          curBytes += rb;
+        }
+      }
+      if (cur.length > 0 || shards.length === 0) shards.push(cur);
+      await mapLimit(
+        shards.map((s, i) => [i, s]),
+        5,
+        ([i, s]) => kvs().set(`reqcache:${projectKey}:shard:${i}`, s),
+      );
+      const header = { ...cache };
+      delete header.requirements;
+      await kvs().set(`reqcache:${projectKey}`, { ...header, sharded: true, shards: shards.length });
+      if (prevShards > shards.length) {
+        const stale = Array.from({ length: prevShards - shards.length }, (_, i) => shards.length + i);
+        await mapLimit(stale, DELETE_CONCURRENCY, (i) => kvs().delete(`reqcache:${projectKey}:shard:${i}`).catch(() => {}));
+      }
+    },
+    async getGateCache(projectKey) {
+      return (await kvs().get(`gatecache:${projectKey}`)) || {};
+    },
+    async setGateCache(projectKey, value) {
+      await kvs().set(`gatecache:${projectKey}`, value || {});
+    },
+    async getSourceCache(cacheKey) {
+      return (await kvs().get(`sourcecache:${cacheKey}`)) || null;
+    },
+    async setSourceCache(cacheKey, value) {
+      await kvs().set(`sourcecache:${cacheKey}`, value);
     },
     async getDemo(projectKey) {
       return (await kvs().get(`demo:${projectKey}`)) || null;
@@ -282,23 +340,82 @@ function createStore(kvsArg) {
     async setAdminDefaults(v) {
       await kvs().set('admindefaults', v);
     },
-    /** Registry of project keys monitored by background scheduled scans (capped at 200). */
+    /** Registry of project keys monitored by background scheduled scans (bucketed, unlimited projects). */
     async getAutoScanProjects() {
+      const meta = await kvs().get('projects:autoscan:meta');
+      if (meta && Number.isInteger(meta.buckets) && meta.buckets > 0) {
+        const lists = await mapLimit(Array.from({ length: meta.buckets }, (_, i) => i), 6, (i) => kvs().get(`projects:autoscan:${i}`));
+        const out = [];
+        for (const l of lists) if (Array.isArray(l)) for (const k of l) if (typeof k === 'string' && k && !out.includes(k)) out.push(k);
+        return out;
+      }
       const list = await kvs().get('projects:autoscan');
       return Array.isArray(list) ? list.filter((k) => typeof k === 'string' && k) : [];
     },
     async registerAutoScanProject(projectKey) {
       const cur = await this.getAutoScanProjects();
       if (cur.includes(projectKey)) return cur;
-      const next = [...cur, projectKey].slice(-200);
-      await kvs().set('projects:autoscan', next);
+      const next = [...cur, projectKey];
+      if (next.length <= AUTOSCAN_BUCKET_SIZE) {
+        await kvs().set('projects:autoscan', next);
+        return next;
+      }
+      const buckets = [];
+      for (let i = 0; i < next.length; i += AUTOSCAN_BUCKET_SIZE) buckets.push(next.slice(i, i + AUTOSCAN_BUCKET_SIZE));
+      await mapLimit(
+        buckets.map((b, i) => [i, b]),
+        5,
+        ([i, b]) => kvs().set(`projects:autoscan:${i}`, b),
+      );
+      await kvs().set('projects:autoscan:meta', { buckets: buckets.length, total: next.length });
+      await kvs().set('projects:autoscan', next.slice(-AUTOSCAN_BUCKET_SIZE));
       return next;
     },
     async unregisterAutoScanProject(projectKey) {
       const cur = await this.getAutoScanProjects();
       if (!cur.includes(projectKey)) return cur;
       const next = cur.filter((k) => k !== projectKey);
-      await kvs().set('projects:autoscan', next);
+      const meta = await kvs().get('projects:autoscan:meta');
+      if (next.length <= AUTOSCAN_BUCKET_SIZE && (!meta || !meta.buckets)) {
+        await kvs().set('projects:autoscan', next);
+        return next;
+      }
+      const buckets = [];
+      for (let i = 0; i < next.length; i += AUTOSCAN_BUCKET_SIZE) buckets.push(next.slice(i, i + AUTOSCAN_BUCKET_SIZE));
+      await mapLimit(
+        buckets.map((b, i) => [i, b]),
+        5,
+        ([i, b]) => kvs().set(`projects:autoscan:${i}`, b),
+      );
+      await kvs().set('projects:autoscan:meta', { buckets: buckets.length, total: next.length });
+      await kvs().set('projects:autoscan', next.slice(-AUTOSCAN_BUCKET_SIZE));
+      return next;
+    },
+    async getPortfolioSummary() {
+      return (await kvs().get('portfolio:summary')) || {};
+    },
+    async upsertPortfolioProject(projectKey, summary) {
+      const cur = (await kvs().get('portfolio:summary')) || {};
+      const next = { ...cur, [projectKey]: summary };
+      await kvs().set('portfolio:summary', next);
+      return next;
+    },
+    async removePortfolioProject(projectKey) {
+      const cur = (await kvs().get('portfolio:summary')) || {};
+      if (!Object.prototype.hasOwnProperty.call(cur, projectKey)) return cur;
+      const next = { ...cur };
+      delete next[projectKey];
+      await kvs().set('portfolio:summary', next);
+      return next;
+    },
+    async getSiteDeletions() {
+      const list = await kvs().get('siteaudit:deletions');
+      return Array.isArray(list) ? list : [];
+    },
+    async appendSiteDeletion(entry) {
+      const cur = await this.getSiteDeletions();
+      const next = [...cur, entry].slice(-200);
+      await kvs().set('siteaudit:deletions', next);
       return next;
     },
     async getAutoScanCooldown(projectKey, { fresh = false } = {}) {
@@ -346,12 +463,18 @@ function createStore(kvsArg) {
         if (n >= hinted && (await kvs().get(chunkKey(projectKey, n))) === undefined) break;
         dataKeys.push(chunkKey(projectKey, n));
       }
+      const rc = await kvs().get(`reqcache:${projectKey}`).catch(() => null);
       dataKeys.push(`reqcache:${projectKey}`);
+      if (rc && rc.sharded && Number.isInteger(rc.shards)) {
+        for (let i = 0; i < rc.shards; i++) dataKeys.push(`reqcache:${projectKey}:shard:${i}`);
+      }
+      dataKeys.push(`gatecache:${projectKey}`);
       const ids = Object.keys(normalizeReqHistIndex(await kvs().get(`reqhistindex:${projectKey}`)).seen);
       for (const id of ids) dataKeys.push(reqHistKey(projectKey, id));
       await mapLimit(dataKeys, DELETE_CONCURRENCY, (k) => kvs().delete(k));
-      const tailKeys = [metaKey(projectKey), `reqhistindex:${projectKey}`, `autoscan:cooldown:${projectKey}`, `scanstatus:${projectKey}`];
+      const tailKeys = [metaKey(projectKey), `ledgerhead:${projectKey}`, `reqhistindex:${projectKey}`, `autoscan:cooldown:${projectKey}`, `scanstatus:${projectKey}`];
       await mapLimit(tailKeys, DELETE_CONCURRENCY, (k) => kvs().delete(k));
+      await this.removePortfolioProject(projectKey).catch(() => {});
       return [...dataKeys, ...tailKeys];
     },
     /** Clear all project data INCLUDING config:<pk> and autoscan registration. */

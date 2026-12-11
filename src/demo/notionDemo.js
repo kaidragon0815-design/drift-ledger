@@ -107,7 +107,7 @@ function buildNotionDemoPlan(requirements, { demo, now }) {
  * `reqById` must hold the observed Notion requirements; the snapshot captures their current version.
  * @returns {Promise<{created:string[], repaired:string[], skipped:string[], partial:boolean, progress:{done:number,total:number}}>}
  */
-async function createNotionItemsInJira({ jira, store, projectKey, plan, reqById, now, by = null, deadline = Infinity, nowMs = Date.now, concurrency = DEMO_CONCURRENCY }) {
+async function createNotionItemsInJira({ jira, store, projectKey, plan, reqById, now, by = null, assigneeAccountId = null, deadline = Infinity, nowMs = Date.now, concurrency = DEMO_CONCURRENCY }) {
   const demo = (await store.getDemo(projectKey)) || { items: {}, scenarios: {}, requirements: [] };
   demo.items = demo.items || {};
   if (!demo.linked) demo.linked = Object.fromEntries(Object.keys(demo.items).map((id) => [id, true]));
@@ -127,6 +127,7 @@ async function createNotionItemsInJira({ jira, store, projectKey, plan, reqById,
         summary: `[Demo] ${p.summary}`,
         descriptionText: `Drift Ledger Notion live demo item, built against ${p.requirementId} v${req.version} in Notion${req.url ? ` (${req.url})` : ''}. Fictional data.`,
         labels: p.labels,
+        ...(assigneeAccountId && p.assignToCaller !== false ? { assigneeAccountId } : {}),
       };
       try {
         issueKey = await jira.createIssue({ ...spec, dueDate: p.dueDate || null });

@@ -24,6 +24,7 @@ module.exports = {
   traceIssue: actions.traceIssue,
   linkRequirement: actions.linkRequirement,
   createFixTask: actions.createFixTask,
+  acknowledgeDrift: actions.acknowledgeDrift,
   scheduledScan,
   onIssueUpdated,
 };

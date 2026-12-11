@@ -5,11 +5,11 @@
  */
 'use strict';
 
-const { forgeApi, ensureOk } = require('./forge');
+const { forgeApi, ensureOk, fetchWithRetry } = require('./forge');
 
 const LINK_PROPERTY = 'drift-ledger.link';
 const STATUS_PROPERTY = 'drift-ledger.status';
-const SEARCH_FIELDS = ['summary', 'description', 'status', 'assignee', 'duedate', 'labels', 'statuscategorychangedate', 'created', 'security', 'attachment'];
+const SEARCH_FIELDS = ['summary', 'description', 'status', 'resolution', 'assignee', 'duedate', 'labels', 'statuscategorychangedate', 'created', 'security', 'attachment'];
 const PROJECT_KEY_RE = /^[A-Z][A-Z0-9_]{1,9}$/;
 const ISSUE_KEY_RE = /^[A-Z][A-Z0-9_]+-\d+$/;
 
@@ -64,6 +64,7 @@ function issueToWorkItem(issue) {
     descriptionText: extractDescriptionText(f.description),
     status: f.status ? f.status.name : '',
     statusCategory: ['new', 'indeterminate', 'done'].includes(cat) ? cat : 'new',
+    resolution: f.resolution && f.resolution.name ? f.resolution.name : null,
     statusChangedAt: f.statuscategorychangedate || f.created || null,
     assignee: f.assignee ? f.assignee.displayName || f.assignee.accountId : null,
     assigneeAccountId: (f.assignee && f.assignee.accountId) || null,
@@ -104,20 +105,19 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
   const route = (...args) => forge().route(...args);
 
   async function requestJson(r, init, what) {
-    const res = await asUser().requestJira(r, {
-      ...init,
-      headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...((init && init.headers) || {}) },
-    });
+    const res = await fetchWithRetry(() =>
+      asUser().requestJira(r, {
+        ...init,
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...((init && init.headers) || {}) },
+      }),
+    );
     await ensureOk(res, what);
     if (res.status === 204) return null;
     const text = await res.text();
     return text ? JSON.parse(text) : null;
   }
 
-  /** Search all issues in a project (capped by maxIssues and maxPages) with the link property. */
-  async function searchProjectIssues(projectKey, { maxIssues = 500, maxPages = 20 } = {}) {
-    const key = assertProjectKey(projectKey);
-    const items = [];
+  async function runPagedJql(jql, { maxIssues, maxPages, seenKeys, items }) {
     let nextPageToken;
     const seenTokens = new Set();
     let page = 0;
@@ -130,7 +130,7 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
       }
       page += 1;
       const body = {
-        jql: `project = "${key}" ORDER BY updated DESC`,
+        jql,
         fields: SEARCH_FIELDS,
         properties: [LINK_PROPERTY],
         maxResults: 100,
@@ -143,7 +143,10 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
           skippedSecurity += 1;
           continue;
         }
-        items.push(issueToWorkItem(issue));
+        if (issue && issue.key && !seenKeys.has(issue.key)) {
+          seenKeys.add(issue.key);
+          items.push(issueToWorkItem(issue));
+        }
       }
       const next = json && !json.isLast ? json.nextPageToken : undefined;
       if (next) {
@@ -156,6 +159,41 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
       nextPageToken = next;
       if (nextPageToken && items.length >= maxIssues) truncated = true;
     } while (nextPageToken && items.length < maxIssues);
+    return { truncated, skippedSecurity };
+  }
+
+  /** Search issues in a project; optional `twoPhase` fetches all drift-linked issues first so old Done/linked items never drop off the 500-issue window. */
+  async function searchProjectIssues(projectKey, { maxIssues = 500, maxPages = 20, twoPhase = false } = {}) {
+    const key = assertProjectKey(projectKey);
+    const items = [];
+    const seenKeys = new Set();
+    let truncated = false;
+    let skippedSecurity = 0;
+    if (twoPhase) {
+      try {
+        const s1 = await runPagedJql(`project = "${key}" AND issue.property["${LINK_PROPERTY}"].requirementId IS NOT EMPTY ORDER BY updated DESC`, {
+          maxIssues,
+          maxPages,
+          seenKeys,
+          items,
+        });
+        if (s1.truncated) truncated = true;
+        skippedSecurity += s1.skippedSecurity;
+      } catch (e) {
+        // Gracefully fall back if Jira site hasn't indexed entityProperty yet (HTTP 400).
+        if (!e || e.status !== 400) throw e;
+      }
+    }
+    if (items.length < maxIssues) {
+      const s2 = await runPagedJql(`project = "${key}" ORDER BY updated DESC`, {
+        maxIssues,
+        maxPages,
+        seenKeys,
+        items,
+      });
+      if (s2.truncated) truncated = true;
+      skippedSecurity += s2.skippedSecurity;
+    }
     Object.defineProperty(items, 'hasMore', { value: Boolean(truncated), enumerable: false });
     Object.defineProperty(items, 'securitySkippedCount', { value: skippedSecurity, enumerable: false });
     return items;
@@ -396,8 +434,8 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
     return 'deleted';
   }
 
-  /** Create an issue and return its key. Optional dueDate (YYYY-MM-DD) is sent as fields.duedate. */
-  async function createIssue({ projectKey, summary, descriptionText, labels = [], dueDate = null }) {
+  /** Create an issue and return its key. Optional dueDate (YYYY-MM-DD) & assigneeAccountId are forwarded when provided. */
+  async function createIssue({ projectKey, summary, descriptionText, labels = [], dueDate = null, assigneeAccountId = null }) {
     const key = assertProjectKey(projectKey);
     const type = pickIssueType(await getIssueTypes(key));
     if (!type) throw new Error(`No usable issue type in project ${key}`);
@@ -413,12 +451,34 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
             description: textToAdf(descriptionText),
             labels: labels.map((l) => String(l).replace(/\s+/g, '-')),
             ...(dueDate && /^\d{4}-\d{2}-\d{2}$/.test(String(dueDate)) ? { duedate: String(dueDate) } : {}),
+            ...(assigneeAccountId ? { assignee: { accountId: String(assigneeAccountId) } } : {}),
           },
         }),
       },
       'Jira create issue',
     );
     return json.key;
+  }
+
+  /** Add a plain ADF comment to an issue (used for opt-in Jira Audit Checkpoint anchors). */
+  async function addIssueComment(issueKey, text) {
+    const key = assertIssueKey(issueKey);
+    await requestJson(
+      route`/rest/api/3/issue/${key}/comment`,
+      { method: 'POST', body: JSON.stringify({ body: textToAdf(String(text || '').slice(0, 2000)) }) },
+      `Add comment to ${key}`,
+    );
+    return true;
+  }
+
+  /** Best-effort lookup of the current caller's accountId (`read:jira-work`). */
+  async function getMyself() {
+    try {
+      const json = await requestJson(route`/rest/api/3/myself`, { method: 'GET' }, 'Jira current user');
+      return json && json.accountId ? { accountId: String(json.accountId), displayName: json.displayName || null } : null;
+    } catch {
+      return null;
+    }
   }
 
   /** Best effort: move an issue into the given status category via an available transition. */
@@ -464,6 +524,8 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
     deleteDriftStatus,
     syncDriftLabels,
     createIssue,
+    addIssueComment,
+    getMyself,
     linkIssues,
     transitionToCategory,
     getIssueTypes,

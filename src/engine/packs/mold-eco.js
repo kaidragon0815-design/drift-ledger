@@ -54,7 +54,7 @@ function supersededRevision(ctx) {
 module.exports = {
   key: 'mold-eco',
   label: 'Mold drawing revision / ECO',
-  keyFields: ['drawingRev', 'ecoNumber', 'material', 'tolerance'],
+  keyFields: ['drawingRev', 'drawingFile', 'ecoNumber', 'material', 'tolerance'],
   ownerField: null,
   severityOverrides: {
     REQ_CHANGED_AFTER_START: 'high',

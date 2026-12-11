@@ -156,10 +156,22 @@ export function formatEvidenceLines(evidence) {
   return lines.length ? lines : ['No evidence recorded'];
 }
 
+export const REQ_PREFIX_RE = /^[A-Z0-9][A-Z0-9_-]{0,15}$/;
+
+export function parseReqIdPrefixes(raw) {
+  const out = [];
+  for (const part of String(raw || '').split(/[\s,;]+/)) {
+    const clean = part.trim().toUpperCase().replace(/-+$/, '');
+    if (clean && REQ_PREFIX_RE.test(clean) && !out.includes(clean)) out.push(clean);
+    if (out.length >= 10) break;
+  }
+  return out.length ? out : ['REQ'];
+}
+
 export function parseConfluenceIds(raw) {
   const out = [];
   for (const part of String(raw || '').split(/[\s,]+/).map((s) => s.trim()).filter(Boolean)) {
-    const m = /\/pages\/(\d{1,20})(?:[/?#]|$)/.exec(part);
+    const m = /(?:\/pages\/(?:edit-v2\/)?|[?&]pageId=)(\d{1,20})(?:[/?&#]|$)/.exec(part);
     out.push(m ? m[1] : part);
   }
   return [...new Set(out)];
@@ -167,12 +179,12 @@ export function parseConfluenceIds(raw) {
 
 /**
  * Parse Notion database IDs from comma/newline-separated UUIDs, 32-hex IDs, or full Notion URLs
- * (automatically stripping `?v=...` view queries and page-title slugs).
+ * (automatically stripping `?v=...` view queries, `/overview` suffixes and page-title slugs).
  */
 export function parseNotionDatabaseIds(raw) {
   const out = [];
   for (const part of String(raw || '').split(/[\s,]+/).map((s) => s.trim()).filter(Boolean)) {
-    const noQuery = part.split('?')[0].split('#')[0];
+    const noQuery = part.split('?')[0].split('#')[0].replace(/\/(?:overview|view|edit)\/?$/i, '');
     const hexMatch = /([0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\/?$/.exec(noQuery);
     out.push(hexMatch ? hexMatch[1] : part);
   }
@@ -559,14 +571,15 @@ export function reworkRiskHint(packKey, severity) {
   }
 }
 
-/** Client-side filter for the Drift findings table (query, severity, status, pack, requirementId, assigneeAccountId). */
-export function filterFindings(findings, { query = '', severity = 'all', status = 'all', pack = 'all', requirementId = '', assigneeAccountId = '' } = {}) {
+/** Client-side filter for the Drift findings table (query, severity, status, pack, requirementId, assigneeAccountId, hideToDo). */
+export function filterFindings(findings, { query = '', severity = 'all', status = 'all', pack = 'all', requirementId = '', assigneeAccountId = '', hideToDo = false } = {}) {
   const list = Array.isArray(findings) ? findings : [];
   const q = String(query || '').trim().toLowerCase();
   const reqFilter = String(requirementId || '').trim().toUpperCase();
   const meFilter = String(assigneeAccountId || '').trim();
   return list.filter((f) => {
     if (!f) return false;
+    if (hideToDo && f.workItemStatusCategory === 'new') return false;
     if (severity && severity !== 'all' && f.severity !== severity) return false;
     const st = f.status || 'open';
     if (status && status !== 'all' && st !== status) return false;
@@ -593,6 +606,66 @@ export function filterFindings(findings, { query = '', severity = 'all', status 
     }
     return true;
   });
+}
+
+export function summarizeFindingsForFilter(findings) {
+  const summary = { total: 0, bySeverity: { high: 0, medium: 0, low: 0 }, byPack: {} };
+  for (const f of Array.isArray(findings) ? findings : []) {
+    if (!f || typeof f !== 'object') continue;
+    const sev = f.severity === 'high' || f.severity === 'medium' ? f.severity : 'low';
+    const p = f.pack || 'core';
+    summary.total += 1;
+    summary.bySeverity[sev] += 1;
+    summary.byPack[p] = (summary.byPack[p] || 0) + 1;
+  }
+  return summary;
+}
+
+/** Group filtered findings into one card per Jira work item (eliminates alert multiplication fatigue). */
+export function groupFindingsByWorkItem(findings) {
+  const map = new Map();
+  for (const f of Array.isArray(findings) ? findings : []) {
+    if (!f || typeof f !== 'object') continue;
+    const key = f.workItemKey ? String(f.workItemKey) : `UNASSIGNED:${f.requirementId || f.id}`;
+    if (!map.has(key)) {
+      map.set(key, {
+        groupKey: key,
+        workItemKey: f.workItemKey || null,
+        workItemSummary: f.workItemSummary || '',
+        workItemStatus: f.workItemStatus || '',
+        workItemStatusCategory: f.workItemStatusCategory || 'new',
+        workItemAssignee: f.workItemAssignee || null,
+        requirementId: f.requirementId || null,
+        requirementTitle: f.requirementTitle || '',
+        topSeverity: 'low',
+        openCount: 0,
+        ackCount: 0,
+        blocksShipGate: false,
+        findings: [],
+      });
+    }
+    const g = map.get(key);
+    const sev = f.severity === 'high' || f.severity === 'medium' ? f.severity : 'low';
+    if (severityRank(sev) < severityRank(g.topSeverity)) g.topSeverity = sev;
+    if ((f.status || 'open') === 'acknowledged') g.ackCount += 1;
+    else {
+      g.openCount += 1;
+      if (sev === 'high') g.blocksShipGate = true;
+    }
+    g.findings.push(f);
+  }
+  return [...map.values()]
+    .map((g) => ({
+      ...g,
+      findings: [...g.findings].sort((a, b) => severityRank(a.severity) - severityRank(b.severity)),
+    }))
+    .sort(
+      (a, b) =>
+        Number(b.blocksShipGate) - Number(a.blocksShipGate) ||
+        severityRank(a.topSeverity) - severityRank(b.topSeverity) ||
+        b.findings.length - a.findings.length ||
+        String(a.groupKey).localeCompare(String(b.groupKey)),
+    );
 }
 
 /**
@@ -685,48 +758,116 @@ export function structuredEvidenceRows(evidence) {
   }));
 }
 
-/** Deterministic token diff highlighting for longer copy or comma-separated requirement strings. */
+const NEGATION_RE = /^(?:not|never|no|without|exclude|excluding|must not|prohibited|不|無|非|免|禁|禁止|嚴禁|不准|勿|切勿|無法|不得|不可|不含|排除|取消)$/i;
+
+function tokenizeDiff(s) {
+  const clean = String(s || '').normalize('NFC').trim();
+  if (!clean) return [];
+  if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+    const segs = Array.from(new Intl.Segmenter(undefined, { granularity: 'word' }).segment(clean))
+      .map((x) => x.segment.trim())
+      .filter((w) => w && !/^[,.;:!?、，。；：]+$/.test(w));
+    if (segs.length) return segs.slice(0, 120);
+  }
+  return clean.split(/\s+|(?=[,.;:])|(?<=[,.;:])/).map((w) => w.trim()).filter(Boolean).slice(0, 120);
+}
+
+/** Deterministic sequence-aware LCS word diff with CJK Intl.Segmenter and negation polarity flip alerts. */
 export function extractWordDiff(oldVal, newVal) {
   const a = String(oldVal == null ? '' : oldVal).trim();
   const b = String(newVal == null ? '' : newVal).trim();
-  if (!a || !b || a === b || (a.length < 18 && b.length < 18)) return null;
-  const tok = (s) => s.split(/\s+|(?=[,.;:])|(?<=[,.;:])/).map((w) => w.trim()).filter(Boolean);
-  const aTokens = tok(a);
-  const bTokens = tok(b);
-  const bSet = new Set(bTokens);
-  const aSet = new Set(aTokens);
-  const removed = [...new Set(aTokens.filter((t) => !bSet.has(t)))].slice(0, 6);
-  const added = [...new Set(bTokens.filter((t) => !aSet.has(t)))].slice(0, 6);
+  if (!a || !b || a === b) return null;
+  const aTok = tokenizeDiff(a);
+  const bTok = tokenizeDiff(b);
+  if (aTok.length < 2 && bTok.length < 2) return null;
+  const m = aTok.length;
+  const n = bTok.length;
+  const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      dp[i][j] = aTok[i - 1] === bTok[j - 1] ? dp[i - 1][j - 1] + 1 : Math.max(dp[i - 1][j], dp[i][j - 1]);
+    }
+  }
+  const removed = [];
+  const added = [];
+  let i = m;
+  let j = n;
+  while (i > 0 || j > 0) {
+    if (i > 0 && j > 0 && aTok[i - 1] === bTok[j - 1]) {
+      i -= 1;
+      j -= 1;
+    } else if (j > 0 && (i === 0 || dp[i][j - 1] >= dp[i - 1][j])) {
+      added.push(bTok[j - 1]);
+      j -= 1;
+    } else {
+      removed.push(aTok[i - 1]);
+      i -= 1;
+    }
+  }
+  removed.reverse();
+  added.reverse();
   if (!removed.length && !added.length) return null;
-  return { removed, added };
+  const aNeg = aTok.filter((t) => NEGATION_RE.test(t)).length;
+  const bNeg = bTok.filter((t) => NEGATION_RE.test(t)).length;
+  const polarityFlip = aNeg % 2 !== bNeg % 2 || [...removed, ...added].some((t) => NEGATION_RE.test(t));
+  return {
+    removed: [...new Set(removed)].slice(0, 8),
+    added: [...new Set(added)].slice(0, 8),
+    polarityFlip,
+  };
+}
+
+/** Parse currency, percentages, plain numbers, and mm/μm engineering tolerances into comparable floats. */
+export function parseQuantitativeValue(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? { value: raw, unit: '' } : null;
+  const s = String(raw == null ? '' : raw).normalize('NFC').trim();
+  if (!s) return null;
+  const tol = /^(±|\+\/-)?\s*(\d+(?:\.\d+)?)\s*(mm|μm|um|cm)$/i.exec(s);
+  if (tol) {
+    const val = Number(tol[2]);
+    if (!Number.isFinite(val)) return null;
+    const unit = tol[3].toLowerCase();
+    const mm = unit === 'cm' ? val * 10 : unit === 'um' || unit === 'μm' ? val / 1000 : val;
+    return { value: Number(mm.toFixed(6)), unit: 'mm', isTolerance: Boolean(tol[1]) };
+  }
+  const cleaned = s
+    .replace(/(?:NT\$|US\$|HK\$|TWD|USD|EUR|JPY|[$€¥£,])/gi, '')
+    .replace(/%$/, '')
+    .trim();
+  if (!/^-?\d+(?:\.\d+)?$/.test(cleaned)) return null;
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? { value: num, unit: /%$/.test(s) ? '%' : '' } : null;
 }
 
 /**
- * Deterministic quantitative variance readout for numeric business fields (price, discount, limit, quantity).
+ * Deterministic quantitative variance readout across all comparable numeric/currency/tolerance fields.
  * Returns null when no comparable numeric delta exists.
  */
 export function estimateReworkExposure(finding) {
   const evList = Array.isArray(finding && finding.evidence) ? finding.evidence : [];
+  const notes = [];
   for (const ev of evList) {
     if (!ev || typeof ev.field !== 'string') continue;
-    const oldN = Number(ev.actual);
-    const newN = Number(ev.expected);
-    if (!Number.isFinite(oldN) || !Number.isFinite(newN) || oldN === newN) continue;
-    const diff = Number((newN - oldN).toFixed(2));
+    const pOld = parseQuantitativeValue(ev.actual);
+    const pNew = parseQuantitativeValue(ev.expected);
+    if (!pOld || !pNew || pOld.value === pNew.value) continue;
+    const oldN = pOld.value;
+    const newN = pNew.value;
+    const diff = Number((newN - oldN).toFixed(4));
     const sign = diff > 0 ? '+' : '';
     const pct = oldN !== 0 ? ` (${sign}${(((newN - oldN) / Math.abs(oldN)) * 100).toFixed(1)}%)` : '';
     const label = formatFieldName(ev.field);
     if (/discount|pct/i.test(ev.field)) {
-      return `${label} shifted by ${sign}${diff} percentage points (${oldN}% → ${newN}%) — check pricing & margin before ship.`;
-    }
-    if (/price|limit|deductible|budget|cost/i.test(ev.field)) {
-      return `${label} variance: ${sign}${diff}${pct} (${oldN} → ${newN}) — verify downstream financial / legal exposure.`;
-    }
-    if (/quantity|qty/i.test(ev.field)) {
-      return `${label} variance: ${sign}${diff}${pct} (${oldN} → ${newN} units) — confirm inventory & tooling capacity.`;
+      notes.push(`${label} shifted by ${sign}${diff} percentage points (${oldN}% → ${newN}%) — check pricing & margin before ship.`);
+    } else if (/tolerance/i.test(ev.field) || pOld.unit === 'mm' || pNew.unit === 'mm') {
+      notes.push(`${label} tolerance shifted${pct}: ${oldN}mm → ${newN}mm — verify CNC/tooling scrap & QA risk.`);
+    } else if (/price|limit|deductible|budget|cost/i.test(ev.field)) {
+      notes.push(`${label} variance: ${sign}${diff}${pct} (${displayValue(ev.actual)} → ${displayValue(ev.expected)}) — verify financial exposure.`);
+    } else if (/quantity|qty/i.test(ev.field)) {
+      notes.push(`${label} variance: ${sign}${diff}${pct} (${oldN} → ${newN} units) — confirm inventory & tooling capacity.`);
     }
   }
-  return null;
+  return notes.length ? notes.join(' | ') : null;
 }
 
 function csvCell(v) {
@@ -770,8 +911,26 @@ function suggestAuditAction(f) {
   }
 }
 
+/** Generate a plain-language 3-line Slack / LINE digest for non-technical team updates. */
+export function formatSlackDigest({ projectKey, findings, score } = {}) {
+  const active = (Array.isArray(findings) ? findings : []).filter((f) => f && f.status !== 'resolved');
+  const high = active.filter((f) => f.severity === 'high' && f.status !== 'acknowledged');
+  const scoreText = score && typeof score.value === 'number' ? `${score.value}/100` : 'N/A';
+  const topLines = high.slice(0, 3).map((f) => {
+    const exp = estimateReworkExposure(f);
+    return `• ${f.workItemKey || f.requirementId || 'Item'}: ${f.title}${exp ? ` (${exp.split(' — ')[0]})` : ''}`;
+  });
+  return [
+    `[Drift Ledger · ${projectKey || 'Project'}] Health ${scoreText} — ${high.length} high-risk item(s) need attention (${active.length} total open).`,
+    ...(topLines.length ? topLines : ['• All deliverables are currently aligned with their requirements.']),
+    high.length ? 'Action: Inspect diffs & confirm Re-baseline or Acknowledge in Jira before release.' : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 /** Generate a clean Markdown audit report ready to paste into Confluence, Notion, or email. */
-export function formatAuditMarkdown({ projectKey, score, lastScanAt, findings, ledgerIntegrity }) {
+export function formatAuditMarkdown({ projectKey, score, lastScanAt, findings, ledgerIntegrity, filtered = false }) {
   const list = Array.isArray(findings) ? findings : [];
   const scoreLine = score && typeof score.value === 'number' ? `${score.value}/100 (${score.label || ''})` : 'N/A';
   const scanLine = formatTimestamp(lastScanAt) || 'Not scanned yet';
@@ -785,6 +944,7 @@ export function formatAuditMarkdown({ projectKey, score, lastScanAt, findings, l
   const lines = [
     `# Drift Ledger Audit Report — ${mdCell(projectKey || 'Project')}`,
     '',
+    ...(filtered ? ['> **[Partial / Filtered View — Not Full Audit Snapshot]** Active filters narrowed the rows below.', ''] : []),
     `- **Drift Score:** ${scoreLine}`,
     `- **Last scan:** ${scanLine}`,
     `- **Total findings:** ${list.length}`,

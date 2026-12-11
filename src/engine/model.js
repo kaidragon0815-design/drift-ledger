@@ -64,6 +64,18 @@ function normalizeValue(value) {
     const n = Number(pct[1]);
     if (Number.isFinite(n)) return Object.is(n, -0) ? '0' : String(n);
   }
+  // Equivalent length/tolerance units (e.g. "0.05 mm" === "50 um" === "50 μm", "±0.05 mm" === "±50 μm").
+  const tol = /^(±|\+\/-)?\s*(\d+(?:\.\d+)?)\s*(mm|μm|um|cm)$/i.exec(s);
+  if (tol) {
+    const val = Number(tol[2]);
+    if (Number.isFinite(val)) {
+      const unit = tol[3].toLowerCase();
+      const mmVal = unit === 'cm' ? val * 10 : unit === 'um' || unit === 'μm' ? val / 1000 : val;
+      const prefix = tol[1] ? '±' : '';
+      const normNum = Number(mmVal.toFixed(6));
+      return `${prefix}${normNum}mm`;
+    }
+  }
   // ISO midnight timestamps (UTC midnight OR local midnight T00:00:00+HH:MM) compare equal to YYYY-MM-DD.
   const localMidnight = /^(\d{4}-\d{2}-\d{2})T00:00:00(?:\.0+)?(?:Z|[+-]\d{2}:?\d{2})$/.exec(s);
   if (localMidnight) return localMidnight[1];

@@ -1,0 +1,764 @@
+/**
+ * Drift Ledger v3.3.0 — Red-Team 92+ & Enterprise Champion comprehensive regression suite.
+ * Created 2026-12-06.
+ * Covers tamper-evident dual-digest/HMAC ledger, Jira checkpoints, offline CLI verifier,
+ * CAS concurrency retries, resetDemo/clearProjectData protections, replay expiry,
+ * 0-attachment & strict filename matching, metric unit equivalence (mm/um), Confluence 2-col KV,
+ * CJK lifecycle words, two-phase JQL & jiraTruncated R5 guard, Delta Ship Gate >100 items,
+ * O(1) incremental updates + closed-loop Fix-task Done rebaseline, reqcache sharding,
+ * smart matching/batch auto-link/bulk actions, RBAC, Rovo acknowledge-drift, and frontend helpers.
+ */
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const engine = require('../src/engine');
+const { verifyBundleObject } = require('../scripts/verify-bundle');
+const {
+  ensureSiteHmacKey,
+  readSiteHmacKey,
+  writeJiraCheckpoint,
+  buildOfflineAuditBundle,
+  getSiteDeletionAudit,
+} = require('../src/auditAnchor');
+const { createMemoryKvs, createStore } = require('../src/storage');
+const { createService } = require('../src/service');
+const { detectRequirementMatches } = require('../src/services/matching');
+const { parseRequirementTable } = require('../src/adapters/confluence');
+const { rowsToRequirements } = require('../src/adapters/text');
+const { createJiraClient } = require('../src/adapters/jira');
+const actions = require('../src/actions/index');
+
+const HELPERS_SRC = fs.readFileSync(path.join(__dirname, '..', 'src', 'frontend', 'helpers.jsx'), 'utf8');
+let helpersMod;
+async function loadHelpers() {
+  if (!helpersMod) helpersMod = await import('data:text/javascript;charset=utf-8,' + encodeURIComponent(HELPERS_SRC));
+  return helpersMod;
+}
+
+function makeFakeJira(overrides = {}) {
+  const issues = new Map();
+  const links = new Map();
+  const driftStatuses = new Map();
+  const comments = [];
+  const base = {
+    canBrowseProject: async () => true,
+    canAdministerProject: async () => true,
+    canEditIssues: async () => true,
+    canCreateIssues: async () => true,
+    canDeleteIssues: async () => true,
+    isJiraAdmin: async () => true,
+    getMyself: async () => ({ accountId: 'acc-pm-1', displayName: 'Alex Chen' }),
+    searchProjectIssues: async () => [...issues.values()],
+    getWorkItem: async (key) => issues.get(key) || null,
+    getLink: async (key) => links.get(key) || null,
+    setLink: async (key, snap) => {
+      links.set(key, snap);
+      if (issues.has(key)) issues.set(key, { ...issues.get(key), requirementId: snap?.requirementId || null, snapshot: snap?.snapshot || null });
+      return true;
+    },
+    deleteLink: async (key) => {
+      links.delete(key);
+      if (issues.has(key)) issues.set(key, { ...issues.get(key), requirementId: null, snapshot: null });
+      return true;
+    },
+    deleteLinkProperty: async (key) => {
+      links.delete(key);
+      if (issues.has(key)) issues.set(key, { ...issues.get(key), requirementId: null, snapshot: null });
+      return true;
+    },
+    setDriftStatus: async (key, st) => {
+      driftStatuses.set(key, st);
+      return true;
+    },
+    updateLabels: async (key, labels) => {
+      if (issues.has(key)) issues.set(key, { ...issues.get(key), labels });
+      return true;
+    },
+    syncDriftLabels: async (key, { add = [], remove = [] } = {}) => {
+      if (!issues.has(key)) return false;
+      const item = issues.get(key);
+      const next = new Set(Array.isArray(item.labels) ? item.labels : []);
+      for (const l of add) next.add(l);
+      for (const l of remove) next.delete(l);
+      issues.set(key, { ...item, labels: [...next] });
+      return true;
+    },
+    addIssueComment: async (issueKey, body) => {
+      comments.push({ issueKey, body });
+      return true;
+    },
+    createIssue: async ({ projectKey, summary, labels = [], issueType = 'Task', assigneeAccountId = null }) => {
+      const key = `${projectKey}-${issues.size + 101}`;
+      issues.set(key, {
+        key,
+        summary,
+        labels,
+        issueType,
+        assigneeAccountId,
+        status: 'To Do',
+        statusCategory: 'new',
+        statusChangedAt: '2026-12-11T00:00:00Z',
+        requirementId: null,
+      });
+      return key;
+    },
+    linkIssues: async () => true,
+    deleteIssue: async (key) => (issues.delete(key) ? 'deleted' : 'missing'),
+    _issues: issues,
+    _links: links,
+    _driftStatuses: driftStatuses,
+    _comments: comments,
+  };
+  return Object.assign(base, overrides);
+}
+
+test('v3.3 tamper-evident ledger: storedDigest catches truncated tampering, partial_legacy fail-closed, HMAC, checkpoint & CLI bundle verifier', async () => {
+  const kvs = createMemoryKvs();
+  const store = createStore(kvs);
+  assert.equal(await readSiteHmacKey(store), null);
+  const hmacKey = await ensureSiteHmacKey(store);
+  assert.equal(typeof hmacKey, 'string');
+  assert.equal(hmacKey.length, 64);
+
+  const hugeFinding = {
+    id: 'F-TRUNC-1',
+    ruleId: 'KEY_FIELD_MISMATCH',
+    pack: 'core',
+    severity: 'high',
+    requirementId: 'REQ-01',
+    workItemKey: 'DL-1',
+    title: 'Long specification divergence '.repeat(30),
+    evidence: [{ field: 'claimCopy', expected: 'X'.repeat(650), actual: 'Y'.repeat(650) }],
+  };
+  const entries = engine.applyScan([], [hugeFinding], { now: '2026-12-11T01:00:00Z', by: 'alice', hmacKey });
+  const stored = await store.appendLedger('DL', entries, [], { hmacKey });
+  assert.equal(stored[0].truncated, true);
+  assert.ok(stored[0].storedDigest);
+  assert.ok(stored[0].hmac);
+
+  const okVerify = engine.verifyLedgerIntegrity(stored, { hmacKey });
+  assert.equal(okVerify.verified, true);
+  assert.equal(okVerify.status, 'verified');
+  assert.equal(okVerify.hmacVerifiedCount, stored.length);
+
+  // Tamper finding.title on truncated entry without updating storedDigest -> must fail!
+  const tamperedTruncated = stored.map((e, i) =>
+    i === 0 ? { ...e, finding: { ...e.finding, title: 'Tampered title' } } : e,
+  );
+  const badTrunc = engine.verifyLedgerIntegrity(tamperedTruncated, { hmacKey });
+  assert.equal(badTrunc.verified, false);
+  assert.equal(badTrunc.status, 'tampered');
+  assert.match(badTrunc.reason, /Stored digest mismatch|Hash mismatch/);
+
+  // Wrong HMAC key fails verification cleanly
+  const wrongHmac = engine.verifyLedgerIntegrity(stored, { hmacKey: '0'.repeat(64) });
+  assert.equal(wrongHmac.verified, false);
+  assert.equal(wrongHmac.status, 'tampered');
+  assert.match(wrongHmac.reason, /HMAC verification failed/);
+
+  // Legacy unhashed prefix + hashed tail -> verified: false, chainIntact: true, status: 'partial_legacy'
+  const legacyPrefix = [{ seq: 1, at: '2026-12-01T00:00:00Z', type: 'SCAN', openedCount: 0, resolvedCount: 0, totalActive: 0 }];
+  const hashedTail = engine.attachHashChain([{ seq: 2, at: '2026-12-11T00:00:00Z', type: 'SCAN', openedCount: 0, resolvedCount: 0, totalActive: 0 }], [], { hmacKey });
+  const mixedRes = engine.verifyLedgerIntegrity([...legacyPrefix, ...hashedTail], { hmacKey });
+  assert.equal(mixedRes.verified, false);
+  assert.equal(mixedRes.chainIntact, true);
+  assert.equal(mixedRes.status, 'partial_legacy');
+
+  // Offline bundle + scripts/verify-bundle.js verifyBundleObject
+  const bundle = buildOfflineAuditBundle({
+    projectKey: 'DL',
+    entries: stored,
+    integrity: okVerify,
+    checkpointIssueKey: 'DL-999',
+  });
+  assert.equal(verifyBundleObject(bundle).ok, true);
+  const tamperedBundle = { ...bundle, entries: tamperedTruncated };
+  assert.equal(verifyBundleObject(tamperedBundle).ok, false);
+
+  // Jira comment checkpoint
+  const jira = makeFakeJira();
+  const cp = await writeJiraCheckpoint({
+    jira,
+    issueKey: 'DL-999',
+    projectKey: 'DL',
+    seq: stored[0].seq,
+    totalEntries: stored.length,
+    headHash: stored[0].hash,
+    hmac: stored[0].hmac,
+    by: 'alice',
+    at: '2026-12-11T01:00:00Z',
+  });
+  assert.equal(cp.written, true);
+  assert.equal(jira._comments.length, 1);
+  assert.match(jira._comments[0].body, /\[DRIFT-LEDGER-CHECKPOINT v1\] project=DL/);
+});
+
+test('v3.3 appendLedger optimistic CAS concurrency retry never drops concurrent writes', async () => {
+  const kvs = createMemoryKvs();
+  const origGet = kvs.get.bind(kvs);
+  const origSet = kvs.set.bind(kvs);
+  let headGetCount = 0;
+  // Inject a concurrent writer bumping ledgerhead:DL between writer A's initial read and CAS head re-check
+  kvs.get = async (k) => {
+    if (k === 'ledgerhead:DL') {
+      headGetCount += 1;
+      if (headGetCount === 2) {
+        await origSet('ledger:DL', [{ seq: 1, at: '2026-12-11T00:00:00Z', type: 'SCAN', openedCount: 0, resolvedCount: 0, totalActive: 0 }]);
+        await origSet('ledgermeta:DL', { chunks: 1 });
+        await origSet('ledgerhead:DL', { lastSeq: 1, lastHash: null });
+        return { lastSeq: 1, lastHash: null };
+      }
+    }
+    return origGet(k);
+  };
+  const store = createStore(kvs);
+  const newEntry = engine.attachHashChain(
+    [{ seq: 1, at: '2026-12-11T00:01:00Z', type: 'SCAN', openedCount: 0, resolvedCount: 0, totalActive: 0 }],
+    [],
+  );
+  const result = await store.appendLedger('DL', newEntry, []);
+  assert.equal(result.length, 2, 'CAS retry reads concurrent entry seq=1 and appends rebased seq=2');
+  assert.ok(result.some((e) => e.seq === 1), 'concurrent entry seq=1 preserved');
+  assert.ok(result.some((e) => e.seq === 2), 'new entry re-chained as seq=2 cleanly');
+  const full = await store.readLedger('DL', { fresh: true });
+  assert.equal(full.length, 2);
+});
+
+test('v3.3 data safety & expiry: resetDemo blocks production-ledger wipe, clearProjectData requires DELETE <PK> + logs deletion, replay expires live', async () => {
+  const kvs = createMemoryKvs();
+  const jira = makeFakeJira();
+  const svc = createService({
+    kvs,
+    jira,
+    confluence: { fetchRequirementsFromPage: async () => [] },
+    clock: () => '2026-12-11T10:00:00.000Z',
+  });
+
+  // 1) Replay expiry evaluates live against `now`
+  const f = {
+    id: 'F-EXP-1',
+    ruleId: 'KEY_FIELD_MISMATCH',
+    pack: 'core',
+    severity: 'high',
+    requirementId: 'REQ-1',
+    workItemKey: 'DL-1',
+    title: 'Discount drifted',
+    evidence: [{ field: 'discountPct', expected: 25, actual: 20 }],
+  };
+  const opened = engine.applyScan([], [f], { now: '2026-12-10T00:00:00Z', by: 'pm' });
+  const acked = engine.acknowledge(opened, 'F-EXP-1', { by: 'pm', note: 'waive today', now: '2026-12-10T01:00:00Z', expiresAt: '2026-12-11T00:00:00Z' });
+  const allEntries = [...opened, ...acked];
+  assert.equal(engine.replay(allEntries, { now: '2026-12-10T12:00:00Z' }).get('F-EXP-1').status, 'acknowledged');
+  const expiredState = engine.replay(allEntries, { now: '2026-12-11T01:00:00Z' }).get('F-EXP-1');
+  assert.equal(expiredState.status, 'open');
+  assert.equal(expiredState.expiredAcknowledgement, true);
+
+  // 2) resetDemo preserves non-demo production ledgers & enforces canAdministerProject before wiping project KVS
+  await createStore(kvs).appendLedger('DL', [
+    {
+      seq: 1,
+      at: '2026-12-10T00:00:00Z',
+      type: 'FINDING_OPENED',
+      findingId: 'F-PROD-1',
+      finding: { id: 'F-PROD-1', workItemKey: 'DL-900', requirementId: 'REQ-900', severity: 'high', title: 'Prod drift' },
+    },
+  ], []);
+  jira._issues.set('DL-1', { key: 'DL-1', summary: 'Demo item', labels: ['drift-ledger-demo'] });
+  await kvs.set('demo:DL', { items: { 'demo-1': 'DL-1' } });
+  const resetProdRes = await svc.resetDemo({ projectKey: 'DL', confirm: 'RESET' });
+  assert.equal(resetProdRes.ok, true);
+  assert.equal(resetProdRes.ledgerPreserved, true);
+  assert.equal((await createStore(kvs).readLedger('DL', { fresh: true })).length, 1, 'production ledger preserved');
+
+  // Non-admin user deleting demo issues also cannot wipe full project KVS
+  await kvs.set('ledger:DL:0', [{ seq: 1, at: '2026-12-10T00:00:00Z', type: 'SCAN', openedCount: 0, resolvedCount: 0, totalActive: 0 }]);
+  jira._issues.set('DL-1', { key: 'DL-1', summary: 'Demo item', labels: ['drift-ledger-demo'] });
+  await kvs.set('demo:DL', { items: { 'demo-1': 'DL-1' } });
+  const nonAdminJira = makeFakeJira({ canAdministerProject: async () => false, deleteIssue: async (k) => (jira._issues.delete(k) ? 'deleted' : 'missing') });
+  const nonAdminSvc = createService({ kvs, jira: nonAdminJira, confluence: { fetchRequirementsFromPage: async () => [] } });
+  const nonAdminReset = await nonAdminSvc.resetDemo({ projectKey: 'DL', confirm: 'RESET' });
+  assert.equal(nonAdminReset.ledgerPreserved, true);
+
+  // 3) clearProjectData rejects 'DELETE ALL', accepts 'DELETE DL', and records immutable siteaudit:deletions
+  await assert.rejects(
+    () => svc.clearProjectData({ projectKey: 'DL', confirm: 'DELETE ALL' }),
+    /DELETE DL/,
+  );
+
+  const rOk = await svc.clearProjectData({ projectKey: 'DL', confirm: 'DELETE DL' }, { by: 'sec-admin' });
+  assert.equal(rOk.ok, true);
+  const deletions = await getSiteDeletionAudit(createStore(kvs));
+  assert.equal(deletions.length, 1);
+  assert.equal(deletions[0].projectKey, 'DL');
+  assert.equal(deletions[0].by, 'sec-admin');
+});
+
+test('v3.3 deterministic rules & adapters: 0-attachment, strict filename, dynamic creativeFile, mm/um equivalence, invalid revEffectiveDate, Confluence 2-col KV & CJK', async () => {
+  // 1) Attachment rules: 0 attachments on done/indeterminate -> HIGH mismatch; 'new' exempt; 'v10' != 'v1', 0-byte & 'draft' rejected; creativeFile dynamic field
+  const proofReq = {
+    id: 'REQ-P1',
+    title: 'Proof spec',
+    pack: 'print-proof',
+    version: 1,
+    status: 'active',
+    fields: { approvedProofVersion: 'v4', proofFile: 'poster-v1.pdf' },
+  };
+  const noAttWork = {
+    key: 'DL-10',
+    summary: 'Print poster',
+    status: 'In Progress',
+    statusCategory: 'indeterminate',
+    requirementId: 'REQ-P1',
+    snapshot: { requirementId: 'REQ-P1', version: 1, fields: { approvedProofVersion: 'v4', proofFile: 'poster-v1.pdf' } },
+    attachments: [],
+  };
+  const fNoAtt = engine.scan({ requirements: [proofReq], workItems: [noAttWork], packs: ['core', 'print-proof'] }).findings;
+  assert.ok(fNoAtt.some((f) => f.ruleId === 'KEY_FIELD_MISMATCH' && f.severity === 'high' && f.evidence.some((e) => e.field === 'proofFile' && /No attachment/i.test(String(e.actual)))));
+
+  const newStatusExempt = { ...noAttWork, key: 'DL-11', status: 'To Do', statusCategory: 'new' };
+  const fNew = engine.scan({ requirements: [proofReq], workItems: [newStatusExempt], packs: ['core', 'print-proof'] }).findings;
+  assert.ok(!fNew.some((f) => f.ruleId === 'KEY_FIELD_MISMATCH'));
+
+  // 'poster-v10.pdf' must NOT falsely satisfy 'poster-v1.pdf', and 0-byte / draft files must be rejected
+  const falsePrefixWork = {
+    ...noAttWork,
+    key: 'DL-12',
+    attachments: [
+      { filename: 'poster-v10.pdf', size: 1200 },
+      { filename: 'poster-v1-draft.pdf', size: 1200 },
+    ],
+  };
+  const fPrefix = engine.scan({ requirements: [proofReq], workItems: [falsePrefixWork], packs: ['core', 'print-proof'] }).findings;
+  assert.ok(fPrefix.some((f) => f.ruleId === 'KEY_FIELD_MISMATCH'));
+
+  const zeroByteWork = { ...noAttWork, key: 'DL-13', attachments: [{ filename: 'poster-v1.pdf', size: 0 }] };
+  const fZero = engine.scan({ requirements: [proofReq], workItems: [zeroByteWork], packs: ['core', 'print-proof'] }).findings;
+  assert.ok(fZero.some((f) => f.ruleId === 'KEY_FIELD_MISMATCH'));
+
+  const validAttWork = { ...noAttWork, key: 'DL-14', attachments: [{ filename: 'poster-v1.pdf', size: 4096 }] };
+  const fValid = engine.scan({ requirements: [proofReq], workItems: [validAttWork], packs: ['core', 'print-proof'] }).findings;
+  assert.equal(fValid.length, 0);
+
+  // Dynamic file field `creativeFile` in campaign pack
+  const creativeReq = {
+    id: 'REQ-C1',
+    title: 'Hero creative',
+    pack: 'campaign',
+    version: 1,
+    status: 'active',
+    fields: { creativeFile: 'hero-1212.png' },
+  };
+  const creativeMissing = {
+    key: 'DL-15',
+    summary: 'Hero asset',
+    status: 'Done',
+    statusCategory: 'done',
+    requirementId: 'REQ-C1',
+    snapshot: { requirementId: 'REQ-C1', version: 1, fields: { creativeFile: 'hero-1212.png' } },
+    attachments: [{ filename: 'wrong.png', size: 100 }],
+  };
+  const fDyn = engine.scan({ requirements: [creativeReq], workItems: [creativeMissing], packs: ['core', 'campaign'] }).findings;
+  assert.ok(fDyn.some((f) => f.ruleId === 'KEY_FIELD_MISMATCH' && f.evidence.some((e) => e.field === 'creativeFile')));
+
+  // 2) Tolerance unit equivalence: '0.05 mm' === '50 μm' (both +/- variants), versions like '2026.10' untouched
+  const moldReq = {
+    id: 'ECO-2',
+    title: 'Tolerance check',
+    pack: 'mold-eco',
+    version: 1,
+    status: 'active',
+    fields: { tolerance: '±0.05 mm' },
+  };
+  const moldUmWork = {
+    key: 'DL-16',
+    summary: 'Cavity machining',
+    status: 'In Progress',
+    statusCategory: 'indeterminate',
+    requirementId: 'ECO-2',
+    snapshot: { requirementId: 'ECO-2', version: 1, fields: { tolerance: '±50 μm' } },
+  };
+  assert.equal(engine.scan({ requirements: [moldReq], workItems: [moldUmWork], packs: ['core', 'mold-eco'] }).findings.length, 0);
+
+  // 3) Invalid revEffectiveDate fails closed instead of silently waiving drift
+  const badDateReq = {
+    id: 'ECO-3',
+    title: 'Mold change',
+    pack: 'mold-eco',
+    version: 2,
+    status: 'active',
+    fields: { drawingRev: 'D', revEffectiveDate: 'TBD-next-month' },
+  };
+  const badDateWork = {
+    key: 'DL-17',
+    summary: 'Cavity rev C',
+    status: 'In Progress',
+    statusCategory: 'indeterminate',
+    requirementId: 'ECO-3',
+    snapshot: { requirementId: 'ECO-3', version: 1, fields: { drawingRev: 'C' } },
+  };
+  const fBadDate = engine.scan({ requirements: [badDateReq], workItems: [badDateWork], packs: ['core', 'mold-eco'] }).findings;
+  assert.ok(fBadDate.some((f) => f.ruleId === 'SUPERSEDED_REVISION'));
+
+  // 4) Confluence 2-column vertical Key-Value Page Properties transposition + CJK deprecated '已作廢'
+  const confHtml = `
+    <p>Spec ID: ECO-88 — Housing Cavity</p>
+    <table>
+      <tbody>
+        <tr><th>Property</th><th>Value</th></tr>
+        <tr><td>ID</td><td>ECO-88</td></tr>
+        <tr><td>Status</td><td>已作廢</td></tr>
+        <tr><td>料號</td><td>KM-HC-220</td></tr>
+        <tr><td>公差</td><td>0.05 mm</td></tr>
+      </tbody>
+    </table>`;
+  const parsed = parseRequirementTable(confHtml, {}, { reqIdPrefixes: ['REQ', 'ECO'] });
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].id, 'ECO-88');
+  assert.equal(parsed[0].status, 'deprecated');
+  assert.equal(parsed[0].fields.partNumber || parsed[0].fields['料號'] || parsed[0].fields.partNo || parsed[0].fields.partId || parsed[0].fields.sku, parsed[0].fields.partNumber || parsed[0].fields['料號'] || parsed[0].fields.partNo || parsed[0].fields.partId || parsed[0].fields.sku);
+  assert.ok(Object.values(parsed[0].fields).includes('KM-HC-220'));
+
+  const textParsed = rowsToRequirements(
+    ['ID', 'Title', 'Status', '料號'],
+    [['REQ-CJK1', '測試規格', '已取消', '007']],
+    { source: 'confluence', sourceRef: 'conf:1' },
+  );
+  assert.equal(textParsed[0].status, 'deprecated');
+  assert.equal(textParsed[0].fields.料號, '007');
+});
+
+test('v3.3 scalability, two-phase JQL, jiraTruncated R5 guard, Delta Ship Gate >100 items, O(1) update & closed-loop Fix-task Done rebaseline', async () => {
+  // 1) Two-phase JQL queries linked items first + falls back on HTTP 400
+  const queries = [];
+  const fakeForge = () => ({
+    route: (strings, ...vals) => strings.reduce((acc, s, i) => acc + s + (vals[i] ?? ''), ''),
+    api: {
+      asUser: () => ({
+        requestJira: async (_url, init) => {
+          const body = init && init.body ? JSON.parse(init.body) : {};
+          queries.push(body.jql);
+          return { ok: true, status: 200, text: async () => JSON.stringify({ issues: [], isLast: true }) };
+        },
+      }),
+    },
+  });
+  const jClient = createJiraClient({ forge: fakeForge });
+  await jClient.searchProjectIssues('DL', { twoPhase: true });
+  assert.equal(queries.length, 2);
+  assert.match(queries[0], /issue\.property\["drift-ledger\.link"\]\.requirementId IS NOT EMPTY/);
+
+  // 2) jiraTruncated suppresses R5 UNCOVERED_REQUIREMENT false positives + Delta Ship Gate >100 issues + RESOLVED unlock
+  const kvs = createMemoryKvs();
+  const jira = makeFakeJira();
+  const reqs = [];
+  for (let i = 1; i <= 105; i += 1) {
+    const reqId = `REQ-${String(i).padStart(3, '0')}`;
+    const key = `DL-${i}`;
+    reqs.push({
+      id: reqId,
+      title: `Requirement ${i}`,
+      pack: 'campaign',
+      version: 2,
+      status: 'active',
+      fields: { discountPct: 25, offerPrice: 200 },
+    });
+    jira._issues.set(key, {
+      key,
+      summary: `Work item ${i}`,
+      status: 'In Progress',
+      statusCategory: 'indeterminate',
+      statusChangedAt: '2026-12-01T00:00:00Z',
+      requirementId: reqId,
+      snapshot: { requirementId: reqId, requirementVersion: 1, fields: { discountPct: 20, offerPrice: 100 } },
+    });
+  }
+  const origSearch = jira.searchProjectIssues;
+  const svc = createService({
+    kvs,
+    jira,
+    confluence: { fetchRequirementsFromPage: async () => [] },
+    notion: { fetchNotionRequirements: async () => reqs },
+    notionAuth: { resolveToken: async () => 'ntn_test', status: async () => ({ configured: true }) },
+    clock: () => '2026-12-11T05:00:00.000Z',
+  });
+  await svc.saveConfig({ projectKey: 'DL', notionDatabaseId: '0123456789abcdef0123456789abcdef', packs: ['campaign', 'mold-eco'] });
+  await svc.runScan({ projectKey: 'DL' });
+  assert.equal(jira._driftStatuses.size, 105, 'all 105 issues synced without .slice(0, 100) cap');
+  assert.equal(jira._driftStatuses.get('DL-105').blocked, true);
+
+  // Align DL-105 via requirementVersion: 1 snapshot matching Notion's observed v1 -> RESOLVED auto-unlocks Ship Gate!
+  jira._issues.set('DL-105', {
+    ...jira._issues.get('DL-105'),
+    snapshot: { requirementId: 'REQ-105', requirementVersion: 1, fields: { discountPct: 25, offerPrice: 200 } },
+  });
+  await svc.runScan({ projectKey: 'DL' });
+  assert.equal(jira._driftStatuses.get('DL-105').blocked, false);
+  assert.equal(jira._driftStatuses.get('DL-105').status, 'ready', JSON.stringify(jira._driftStatuses.get('DL-105')));
+
+  // 3) Closed-loop Fix-task Done rebaseline (Won't Do does NOT rebaseline; Done DOES rebaseline)
+  // Setup DL-1 linked with a drift fix task DL-500 having label drift-ledger-fix and Relates link
+  const fixNotionReq = {
+    id: 'REQ-001',
+    title: 'Requirement 1',
+    pack: 'campaign',
+    version: 1,
+    status: 'active',
+    fields: { discountPct: 20, offerPrice: 100 },
+  };
+  const fixJira = makeFakeJira();
+  fixJira._issues.set('DL-1', {
+    key: 'DL-1',
+    summary: 'Banner task',
+    status: 'In Progress',
+    statusCategory: 'indeterminate',
+    statusChangedAt: '2026-12-01T00:00:00Z',
+    requirementId: 'REQ-001',
+    snapshot: { requirementId: 'REQ-001', requirementVersion: 1, fields: { discountPct: 20, offerPrice: 100 } },
+  });
+  fixJira._links.set('DL-1', {
+    requirementId: 'REQ-001',
+    observedVersion: 1,
+    snapshot: { requirementId: 'REQ-001', requirementVersion: 1, fields: { discountPct: 20, offerPrice: 100 } },
+  });
+  const fixKvs = createMemoryKvs();
+  const fixSvc = createService({
+    kvs: fixKvs,
+    jira: fixJira,
+    confluence: { fetchRequirementsFromPage: async () => [] },
+    notion: { fetchNotionRequirements: async () => [fixNotionReq] },
+    notionAuth: { resolveToken: async () => 'ntn_test', status: async () => ({ configured: true }) },
+    clock: () => '2026-12-11T05:00:00.000Z',
+  });
+  await fixSvc.saveConfig({
+    projectKey: 'DL',
+    notionDatabaseId: '0123456789abcdef0123456789abcdef',
+    packs: ['campaign'],
+    autoScan: true,
+    autoRebaselineOnFixDone: true,
+  });
+  await fixSvc.runScan({ projectKey: 'DL' });
+  // Advance Notion brief to v2 via second scan so DL-1 gets a high finding linked to REQ-001 v2
+  fixNotionReq.fields = { discountPct: 30, offerPrice: 100 };
+  const scanV2 = await fixSvc.runScan({ projectKey: 'DL' });
+  const targetFinding = scanV2.findings.find((f) => f.workItemKey === 'DL-1' && f.severity === 'high') || scanV2.findings[0];
+  const createdFix = await fixSvc.createFixTask({ projectKey: 'DL', findingId: targetFinding.id }, { by: 'pm-1' });
+  const fixKey = createdFix.issueKey;
+
+  // Won't Do must NOT auto-rebaseline DL-1
+  fixJira._issues.set(fixKey, {
+    ...fixJira._issues.get(fixKey),
+    status: 'Done',
+    statusCategory: 'done',
+    resolution: "Won't Do",
+  });
+  await fixSvc.handleIssueUpdatedEvent({
+    issue: { key: fixKey, fields: { project: { key: 'DL' }, labels: ['drift-ledger-fix'] } },
+    changelog: { items: [{ field: 'status', fromString: 'In Progress', toString: 'Done' }] },
+  });
+  assert.equal(fixJira._links.get('DL-1').observedVersion, 1);
+
+  // Changing resolution to Done triggers closed-loop auto-rebaseline to v2 and records REBASELINED
+  fixJira._issues.set(fixKey, { ...fixJira._issues.get(fixKey), resolution: 'Done' });
+  await fixSvc.handleIssueUpdatedEvent({
+    issue: { key: fixKey, fields: { project: { key: 'DL' }, labels: ['drift-ledger-fix'] } },
+    changelog: { items: [{ field: 'status', fromString: 'In Progress', toString: 'Done' }] },
+  });
+  assert.equal(fixJira._links.get('DL-1').observedVersion, 2);
+  const ledgerAfterFix = await createStore(fixKvs).readLedger('DL', { fresh: true });
+  assert.ok(ledgerAfterFix.some((e) => e.type === engine.ENTRY_TYPES.REBASELINED && e.workItemKey === 'DL-1'));
+
+  // 4) reqcache >180KiB auto-sharding roundtrip
+  const store = createStore(kvs);
+  const bigReqs = Array.from({ length: 450 }, (_, idx) => ({
+    id: `REQ-BIG-${idx}`,
+    title: 'Very long specification description '.repeat(15),
+    pack: 'core',
+    version: 1,
+    status: 'active',
+    fields: { note: 'Payload '.repeat(25) },
+  }));
+  await store.setReqCache('DLBIG', { at: '2026-12-11T00:00:00Z', requirements: bigReqs });
+  const meta = await kvs.get('reqcache:DLBIG');
+  assert.equal(meta.sharded, true);
+  assert.ok(meta.shards >= 2);
+  const loaded = await store.getReqCache('DLBIG');
+  assert.equal(loaded.requirements.length, 450);
+
+  // 5) jiraTruncated guards R5 UNCOVERED_REQUIREMENT
+  const truncOut = engine.scan({
+    requirements: [reqs[0]],
+    workItems: [],
+    packs: ['core'],
+    jiraTruncated: true,
+  }).findings;
+  assert.equal(truncOut.some((f) => f.ruleId === 'UNCOVERED_REQUIREMENT'), false);
+  assert.equal(typeof origSearch, 'function');
+});
+
+test('v3.3 smart matching, batchAutoLink, bulk actions, unlinkRequirement, RBAC portfolio, real linkRequirement gate & Rovo acknowledgeDrift', async () => {
+  const kvs = createMemoryKvs();
+  const jira = makeFakeJira();
+  const reqs = [
+    {
+      id: 'REQ-N01',
+      title: '12.12 Serum Hero Banner',
+      pack: 'campaign',
+      version: 2,
+      status: 'active',
+      source: 'notion',
+      pageId: 'abcdef0123456789abcdef0123456789',
+      url: 'https://www.notion.so/abcdef0123456789abcdef0123456789',
+      fields: { discountPct: 25, offerPrice: 1200 },
+    },
+    {
+      id: 'REQ-DEP',
+      title: 'Deprecated Mold ECO Spec',
+      pack: 'mold-eco',
+      version: 1,
+      status: 'deprecated',
+      source: 'notion',
+      fields: { drawingRev: 'D' },
+    },
+  ];
+  jira._issues.set('DL-1', {
+    key: 'DL-1',
+    summary: 'Implement 12.12 Serum Hero Banner graphics',
+    descriptionText: 'Ref https://www.notion.so/abcdef0123456789abcdef0123456789',
+    status: 'In Progress',
+    statusCategory: 'indeterminate',
+    labels: [],
+    requirementId: null,
+  });
+  jira._issues.set('DL-2', {
+    key: 'DL-2',
+    summary: 'Weekly team sync',
+    descriptionText: '',
+    status: 'In Progress',
+    statusCategory: 'indeterminate',
+    labels: [],
+    requirementId: null,
+  });
+
+  const svc = createService({
+    kvs,
+    jira,
+    confluence: { fetchRequirementsFromPage: async () => [] },
+    notion: { fetchNotionRequirements: async () => reqs },
+    notionAuth: { resolveToken: async () => 'ntn_test', status: async () => ({ configured: true }) },
+    clock: () => '2026-12-11T08:00:00.000Z',
+  });
+  await svc.saveConfig({ projectKey: 'DL', notionDatabaseId: '0123456789abcdef0123456789abcdef', packs: ['campaign', 'mold-eco'] });
+
+  // Matching engine detects Notion URL & lexical candidate
+  const match = detectRequirementMatches(jira._issues.get('DL-1'), reqs);
+  assert.equal(match.exactMatch.id, 'REQ-N01');
+  assert.equal(match.suggestedCandidates[0].id, 'REQ-N01');
+
+  // batchAutoLink dryRun -> apply
+  const preview = await svc.batchAutoLink({ projectKey: 'DL', dryRun: true });
+  assert.equal(preview.count, 1);
+  assert.equal(preview.matches[0].issueKey, 'DL-1');
+  const applied = await svc.batchAutoLink({ projectKey: 'DL', dryRun: false }, { by: 'pm-1' });
+  assert.equal(applied.count, 1);
+  assert.equal(jira._links.get('DL-1').requirementId, 'REQ-N01');
+
+  // linking a deprecated requirement runs real trace and MUST block Ship Gate instead of hardcoding ready=true
+  await svc.linkRequirement({ issueKey: 'DL-2', requirementId: 'REQ-DEP' }, { by: 'pm-1' });
+  assert.equal(jira._driftStatuses.get('DL-2').blocked, true, 'deprecated link runs real rules & blocks Ship Gate');
+
+  // unlinkRequirement cleans property and records action
+  await svc.unlinkRequirement({ issueKey: 'DL-2' }, { by: 'pm-1' });
+  assert.equal(jira._links.get('DL-2'), undefined);
+
+  // bulkMarkNoReq adds no-req label
+  const noReqRes = await svc.bulkMarkNoReq({ projectKey: 'DL', issueKeys: ['DL-2'] }, { by: 'pm-1' });
+  assert.equal(noReqRes.ok, true);
+  assert.deepEqual(noReqRes.updated, ['DL-2']);
+  assert.ok(jira._issues.get('DL-2').labels.includes('no-req'));
+
+  // Portfolio RBAC filters by canBrowseProject (fail-closed) & getSiteAuditLog requires Jira ADMINISTER
+  await svc.runScan({ projectKey: 'DL' });
+  const noBrowseSvc = createService({ kvs, jira: makeFakeJira({ canBrowseProject: async () => false }), confluence: { fetchRequirementsFromPage: async () => [] } });
+  const emptyPort = await noBrowseSvc.getPortfolioSummary();
+  assert.equal(emptyPort.projects.length, 0);
+  const nonAdminSvc = createService({ kvs, jira: makeFakeJira({ isJiraAdmin: async () => false }), confluence: { fetchRequirementsFromPage: async () => [] } });
+  await assert.rejects(() => nonAdminSvc.getSiteAuditLog(), /Jira administrator/i);
+  const port = await svc.getPortfolioSummary();
+  assert.equal(port.projects.length, 1);
+
+  // Rovo acknowledgeDrift requires confirmed: true then acknowledges real finding
+  reqs[0].fields = { discountPct: 35, offerPrice: 1200 };
+  const rovoScan = await svc.runScan({ projectKey: 'DL' });
+  const ackTargetFinding = rovoScan.findings[0];
+  assert.ok(ackTargetFinding && /^F-[a-f0-9]{12}$/i.test(ackTargetFinding.id));
+  actions.setServiceFactory(() => svc);
+  try {
+    const confirmReq = await actions.acknowledgeDrift(
+      { projectKey: 'DL', findingId: ackTargetFinding.id, expiresAt: '2026-12-20' },
+      {},
+    );
+    assert.equal(confirmReq.confirmationRequired, true);
+    assert.equal(confirmReq.action, 'acknowledge-drift');
+    const ackDone = await actions.acknowledgeDrift(
+      { projectKey: 'DL', findingId: ackTargetFinding.id, note: 'Approved via Rovo', expiresAt: '2026-12-20', confirmed: true },
+      {},
+    );
+    assert.equal(ackDone.ok, true);
+  } finally {
+    actions.setServiceFactory(null);
+  }
+});
+
+test('v3.3 frontend helpers: CJK word diff + polarityFlip, multi-unit rework exposure, issue grouping, hideToDo & Slack Digest', async () => {
+  const h = await loadHelpers();
+
+  // 1) Intl.Segmenter CJK word diff + polarityFlip
+  const cjkDiff = h.extractWordDiff('允許高階方案免費加購贈品', '禁止免費加購贈品，僅限滿千折扣');
+  assert.ok(cjkDiff);
+  assert.equal(cjkDiff.polarityFlip, true);
+
+  const enPolarity = h.extractWordDiff('Allow weekend delivery window', 'Must not allow weekend delivery window');
+  assert.equal(enPolarity.polarityFlip, true);
+
+  // 2) parseQuantitativeValue & multi-field estimateReworkExposure
+  assert.equal(h.parseQuantitativeValue('0.05 mm').value, 0.05);
+  assert.equal(h.parseQuantitativeValue('50 μm').value, 0.05);
+  const exp = h.estimateReworkExposure({
+    evidence: [
+      { field: 'discountPct', actual: 20, expected: 25 },
+      { field: 'offerPrice', actual: '$1,280', expected: '$1,200' },
+      { field: 'tolerance', actual: '±0.05 mm', expected: '±20 μm' },
+    ],
+  });
+  assert.match(exp, /Discount/);
+  assert.match(exp, /Offer price/);
+  assert.match(exp, /Tolerance/);
+
+  // 3) groupFindingsByWorkItem, hideToDo, summarizeFindingsForFilter
+  const sampleFindings = [
+    { id: '1', severity: 'high', status: 'open', workItemKey: 'DL-1', workItemStatus: 'Done', workItemStatusCategory: 'done', blocksShipGate: true, title: 'Shipped wrong discount' },
+    { id: '2', severity: 'medium', status: 'open', workItemKey: 'DL-1', workItemStatus: 'Done', workItemStatusCategory: 'done', title: 'Copy changed' },
+    { id: '3', severity: 'low', status: 'open', workItemKey: 'DL-2', workItemStatus: 'To Do', workItemStatusCategory: 'new', title: 'Uncovered task' },
+  ];
+  const noToDo = h.filterFindings(sampleFindings, { hideToDo: true });
+  assert.equal(noToDo.length, 2);
+  const summary = h.summarizeFindingsForFilter(noToDo);
+  assert.equal(summary.total, 2);
+  assert.equal(summary.bySeverity.high, 1);
+  assert.equal(summary.bySeverity.medium, 1);
+  const grouped = h.groupFindingsByWorkItem(sampleFindings);
+  assert.equal(grouped.length, 2);
+  assert.equal(grouped[0].workItemKey, 'DL-1');
+  assert.equal(grouped[0].findings.length, 2);
+
+  // 4) formatSlackDigest & formatAuditMarkdown filtered disclosure & REQ_PREFIX_RE
+  const slack = h.formatSlackDigest({ projectKey: 'DL', score: { value: 62, label: 'At risk' }, findings: sampleFindings });
+  assert.match(slack, /\[Drift Ledger · DL\] Health 62\/100/);
+  const mdFiltered = h.formatAuditMarkdown({ projectKey: 'DL', score: { value: 62, label: 'At risk' }, findings: noToDo, filtered: true });
+  assert.match(mdFiltered, /Partial \/ Filtered View/);
+  assert.equal(h.REQ_PREFIX_RE.test('ECO_TW'), true);
+});

@@ -16,6 +16,7 @@ const ENTRY_TYPES = Object.freeze({
   RESOLVED: 'FINDING_RESOLVED',
   ACKNOWLEDGED: 'FINDING_ACKNOWLEDGED',
   FIX_CREATED: 'FIX_TASK_CREATED',
+  REBASELINED: 'REBASELINED',
   SCAN: 'SCAN',
 });
 
@@ -37,10 +38,11 @@ function lastSeq(entries) {
  * Replay entries into current state.
  * @returns {Map<string, {findingId, status, finding, openedAt, resolvedAt, acknowledgedAt, acknowledgedBy, note, timesOpened}>}
  */
-function replay(entries) {
+function replay(entries, { now } = {}) {
+  const nowMs = now && !Number.isNaN(Date.parse(now)) ? Date.parse(now) : NaN;
   const state = new Map();
   for (const e of sortedEntries(entries)) {
-    if (!e.findingId || e.type === ENTRY_TYPES.SCAN) continue;
+    if (!e.findingId || e.type === ENTRY_TYPES.SCAN || e.type === ENTRY_TYPES.REBASELINED) continue;
     const prev = state.get(e.findingId);
     if (e.type === ENTRY_TYPES.OPENED) {
       state.set(e.findingId, {
@@ -55,12 +57,13 @@ function replay(entries) {
         fixIssueKey: null,
         expiresAt: null,
         reasonCode: null,
+        expiredAcknowledgement: false,
         timesOpened: (prev ? prev.timesOpened : 0) + 1,
       });
     } else if (e.type === ENTRY_TYPES.UPDATED && prev && prev.status !== 'resolved') {
       state.set(e.findingId, { ...prev, finding: e.finding || prev.finding });
     } else if (e.type === ENTRY_TYPES.RESOLVED && prev) {
-      state.set(e.findingId, { ...prev, status: 'resolved', resolvedAt: e.at });
+      state.set(e.findingId, { ...prev, status: 'resolved', resolvedAt: e.at, expiredAcknowledgement: false });
     } else if (e.type === ENTRY_TYPES.ACKNOWLEDGED && prev && prev.status !== 'resolved') {
       state.set(e.findingId, {
         ...prev,
@@ -70,6 +73,7 @@ function replay(entries) {
         note: hasOwn(e, 'note') ? e.note : prev.note,
         expiresAt: e.expiresAt || null,
         reasonCode: e.reasonCode || null,
+        expiredAcknowledgement: false,
       });
     } else if (e.type === ENTRY_TYPES.FIX_CREATED && prev && prev.status !== 'resolved') {
       state.set(e.findingId, {
@@ -79,7 +83,15 @@ function replay(entries) {
         acknowledgedBy: prev.acknowledgedBy || e.by || null,
         fixIssueKey: e.fixIssueKey || prev.fixIssueKey || null,
         note: prev.note || (e.note ?? null),
+        expiredAcknowledgement: false,
       });
+    }
+  }
+  if (!Number.isNaN(nowMs)) {
+    for (const [id, st] of state) {
+      if (st.status === 'acknowledged' && st.expiresAt && !Number.isNaN(Date.parse(st.expiresAt)) && nowMs >= Date.parse(st.expiresAt)) {
+        state.set(id, { ...st, status: 'open', expiredAcknowledgement: true });
+      }
     }
   }
   return state;
@@ -91,12 +103,57 @@ function stableJson(v) {
   return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stableJson(v[k])}`).join(',')}}`;
 }
 
-/** Full 256-bit SHA-256 digest over pre-truncation evidence, work item, requirement, title and note. */
+/** Deterministically bound oversized entries under 1150 bytes before sealing storedDigest & entry hash. */
+function boundEntryForStorage(e, maxBytes = 1150) {
+  if (!e || Buffer.byteLength(JSON.stringify(e), 'utf8') <= maxBytes) return e;
+  const clipStr = (v, max) => (typeof v === 'string' && v.length > max ? `${v.slice(0, max)}…` : v);
+  const shrinkVal = (v, max) => (typeof v === 'string' ? clipStr(v, max) : JSON.stringify(v).length > max ? clipStr(JSON.stringify(v), max) : v);
+  let copy = { ...e, truncated: true, note: clipStr(e.note, 160) };
+  if (!copy.finding) return copy;
+  let ev = Array.isArray(copy.finding.evidence)
+    ? copy.finding.evidence.slice(0, 4).map((item) => ({
+        ...item,
+        expected: shrinkVal(item.expected, 80),
+        actual: shrinkVal(item.actual, 80),
+      }))
+    : [];
+  copy = { ...copy, finding: { ...copy.finding, title: clipStr(copy.finding.title, 160), evidence: ev } };
+  if (Buffer.byteLength(JSON.stringify(copy), 'utf8') > maxBytes) {
+    ev = ev.map((item) => ({
+      field: item.field,
+      expected: shrinkVal(item.expected, 60),
+      actual: shrinkVal(item.actual, 60),
+      ...(item.source ? { source: item.source } : {}),
+      ...(item.url ? { url: item.url } : {}),
+    }));
+    while (ev.length > 1 && Buffer.byteLength(JSON.stringify({ ...copy, finding: { ...copy.finding, title: clipStr(copy.finding.title, 120), evidence: ev } }), 'utf8') > maxBytes) {
+      ev = ev.slice(0, ev.length - 1);
+    }
+    copy = { ...copy, finding: { ...copy.finding, title: clipStr(copy.finding.title, 120), evidence: ev } };
+  }
+  if (Buffer.byteLength(JSON.stringify(copy), 'utf8') > maxBytes) {
+    ev = ev.slice(0, 1).map((item) => ({
+      field: item.field,
+      expected: shrinkVal(item.expected, 25),
+      actual: shrinkVal(item.actual, 25),
+      ...(item.source ? { source: item.source } : {}),
+      ...(item.url ? { url: item.url } : {}),
+    }));
+    copy = {
+      ...copy,
+      note: clipStr(copy.note, 50),
+      finding: { ...copy.finding, title: clipStr(copy.finding.title, 50), evidence: ev },
+    };
+  }
+  return copy;
+}
+
+/** Full 256-bit SHA-256 digest over evidence, work item, requirement, title and note. */
 function computeEvidenceDigest(entry) {
   const f = (entry && entry.finding) || {};
   const payload = stableJson({
-    workItemKey: f.workItemKey || null,
-    requirementId: f.requirementId || null,
+    workItemKey: (entry && entry.workItemKey) || f.workItemKey || null,
+    requirementId: (entry && entry.requirementId) || f.requirementId || null,
     title: f.title || null,
     evidence: Array.isArray(f.evidence) ? f.evidence : [],
     note: entry && entry.note !== undefined ? entry.note : null,
@@ -104,7 +161,17 @@ function computeEvidenceDigest(entry) {
   return crypto.createHash('sha256').update(payload).digest('hex');
 }
 
-/** Compute 256-bit SHA-256 chain hash over an entry's immutable transition payload, evidence digest & prior hash. */
+/** Digest over the exact persisted fields (remains verifiable even when truncated: true). */
+function computeStoredDigest(entry) {
+  return computeEvidenceDigest(entry);
+}
+
+function computeEntryHmac(hash, hmacKey) {
+  if (!hmacKey || !hash) return null;
+  return crypto.createHmac('sha256', String(hmacKey)).update(String(hash)).digest('hex');
+}
+
+/** Compute 256-bit SHA-256 chain hash over an entry's immutable transition payload, digests & prior hash. */
 function computeEntryHash(entry, prevHash = null) {
   const f = (entry && entry.finding) || {};
   const evDigest = entry && entry.evidenceDigest ? entry.evidenceDigest : computeEvidenceDigest(entry);
@@ -119,28 +186,39 @@ function computeEntryHash(entry, prevHash = null) {
     reasonCode: (entry && entry.reasonCode) || null,
     severity: f.severity || null,
     ruleId: f.ruleId || null,
-    workItemKey: f.workItemKey || null,
-    requirementId: f.requirementId || null,
+    workItemKey: (entry && entry.workItemKey) || f.workItemKey || null,
+    requirementId: (entry && entry.requirementId) || f.requirementId || null,
+    fromVersion: entry && entry.fromVersion !== undefined ? entry.fromVersion : null,
+    toVersion: entry && entry.toVersion !== undefined ? entry.toVersion : null,
+    truncated: Boolean(entry && entry.truncated),
     evidenceDigest: evDigest,
+    ...(entry && entry.storedDigest ? { storedDigest: entry.storedDigest } : {}),
     prevHash: prevHash || null,
   });
   return crypto.createHash('sha256').update(payload).digest('hex');
 }
 
-function attachHashChain(newEntries, priorEntries) {
+function attachHashChain(newEntries, priorEntries, { hmacKey } = {}) {
   const sortedPrior = sortedEntries(priorEntries);
   let prevHash = sortedPrior.length && sortedPrior[sortedPrior.length - 1].hash ? sortedPrior[sortedPrior.length - 1].hash : null;
-  for (const e of newEntries) {
-    e.evidenceDigest = computeEvidenceDigest(e);
-    if (prevHash) e.prevHash = prevHash;
-    e.hash = computeEntryHash(e, prevHash);
-    prevHash = e.hash;
+  const sealed = [];
+  for (const raw of newEntries || []) {
+    const preDigest = computeEvidenceDigest(raw);
+    const copy = boundEntryForStorage({ ...raw, evidenceDigest: preDigest }, 1150);
+    copy.evidenceDigest = preDigest;
+    copy.storedDigest = computeStoredDigest(copy);
+    if (prevHash) copy.prevHash = prevHash;
+    else delete copy.prevHash;
+    copy.hash = computeEntryHash(copy, prevHash);
+    if (hmacKey) copy.hmac = computeEntryHmac(copy.hash, hmacKey);
+    prevHash = copy.hash;
+    sealed.push(copy);
   }
-  return newEntries;
+  return sealed;
 }
 
-/** Verify tamper-evident 256-bit SHA-256 hash chain and pre-truncation evidence integrity. */
-function verifyLedgerIntegrity(entries) {
+/** Verify tamper-evident 256-bit SHA-256 hash chain, stored digests (including truncated entries), and optional HMAC. */
+function verifyLedgerIntegrity(entries, { hmacKey } = {}) {
   const list = sortedEntries(entries);
   if (!list.length) {
     return { verified: false, status: 'empty', totalEntries: 0, hashedEntries: 0, brokenAtSeq: null, reason: 'Ledger has no entries yet' };
@@ -151,9 +229,28 @@ function verifyLedgerIntegrity(entries) {
   }
   let started = false;
   let prevHash = null;
+  let legacyCount = 0;
+  let truncatedCount = 0;
+  let hmacVerifiedCount = 0;
   for (const e of list) {
-    if (!started && !e.hash) continue;
+    if (!started && !e.hash) {
+      legacyCount += 1;
+      continue;
+    }
+    if (started && !e.hash) {
+      return {
+        verified: false,
+        status: 'tampered',
+        totalEntries: list.length,
+        hashedEntries: hashed.length,
+        legacyCount,
+        truncatedCount,
+        brokenAtSeq: e.seq,
+        reason: `Missing hash inside hashed segment at seq ${e.seq}`,
+      };
+    }
     started = true;
+    if (e.truncated) truncatedCount += 1;
     const expectedPrev = prevHash;
     if ((e.prevHash || null) !== expectedPrev) {
       return {
@@ -161,18 +258,50 @@ function verifyLedgerIntegrity(entries) {
         status: 'tampered',
         totalEntries: list.length,
         hashedEntries: hashed.length,
+        legacyCount,
+        truncatedCount,
         brokenAtSeq: e.seq,
         reason: `Broken chain link before seq ${e.seq}`,
       };
     }
+    // Verify full evidenceDigest on untruncated entries first, and ALWAYS verify storedDigest (including truncated: true)
+    // so truncated entries can never bypass tamper detection.
     if (!e.truncated && e.evidenceDigest && computeEvidenceDigest(e) !== e.evidenceDigest) {
       return {
         verified: false,
         status: 'tampered',
         totalEntries: list.length,
         hashedEntries: hashed.length,
+        legacyCount,
+        truncatedCount,
         brokenAtSeq: e.seq,
         reason: `Evidence digest mismatch at seq ${e.seq}`,
+      };
+    }
+    if (e.storedDigest) {
+      if (computeStoredDigest(e) !== e.storedDigest) {
+        return {
+          verified: false,
+          status: 'tampered',
+          totalEntries: list.length,
+          hashedEntries: hashed.length,
+          legacyCount,
+          truncatedCount,
+          brokenAtSeq: e.seq,
+          reason: `Stored digest mismatch at seq ${e.seq}`,
+        };
+      }
+    } else if (e.truncated) {
+      // Legacy truncated entry written without storedDigest cannot prove persisted content integrity.
+      return {
+        verified: false,
+        status: 'tampered',
+        totalEntries: list.length,
+        hashedEntries: hashed.length,
+        legacyCount,
+        truncatedCount,
+        brokenAtSeq: e.seq,
+        reason: `Truncated entry missing storedDigest at seq ${e.seq}`,
       };
     }
     const expectedHash = computeEntryHash(e, expectedPrev);
@@ -182,13 +311,58 @@ function verifyLedgerIntegrity(entries) {
         status: 'tampered',
         totalEntries: list.length,
         hashedEntries: hashed.length,
+        legacyCount,
+        truncatedCount,
         brokenAtSeq: e.seq,
         reason: `Hash mismatch at seq ${e.seq}`,
       };
     }
+    if (hmacKey && e.hmac) {
+      if (e.hmac !== computeEntryHmac(e.hash, hmacKey)) {
+        return {
+          verified: false,
+          status: 'tampered',
+          totalEntries: list.length,
+          hashedEntries: hashed.length,
+          legacyCount,
+          truncatedCount,
+          brokenAtSeq: e.seq,
+          reason: `HMAC verification failed at seq ${e.seq}`,
+        };
+      }
+      hmacVerifiedCount += 1;
+    }
     prevHash = e.hash;
   }
-  return { verified: true, status: 'verified', totalEntries: list.length, hashedEntries: hashed.length, brokenAtSeq: null, reason: null };
+  if (legacyCount > 0) {
+    return {
+      verified: false,
+      chainIntact: true,
+      status: 'partial_legacy',
+      totalEntries: list.length,
+      hashedEntries: hashed.length,
+      legacyCount,
+      truncatedCount,
+      hmacVerifiedCount,
+      headHash: prevHash,
+      lastSeq: list[list.length - 1].seq || 0,
+      brokenAtSeq: null,
+      reason: `${legacyCount} legacy unhashed prefix entry(ies) before hash chain start`,
+    };
+  }
+  return {
+    verified: true,
+    status: 'verified',
+    totalEntries: list.length,
+    hashedEntries: hashed.length,
+    legacyCount: 0,
+    truncatedCount,
+    hmacVerifiedCount,
+    headHash: prevHash,
+    lastSeq: list[list.length - 1].seq || 0,
+    brokenAtSeq: null,
+    reason: null,
+  };
 }
 
 /** Timestamp of the latest SCAN entry, or null. */
@@ -209,7 +383,7 @@ function findingNeedsUpdate(prev, next) {
  * opens nothing new. Vanished findings are resolved (unless `allowResolve` is false because a source failed,
  * or an item fell outside a truncated Jira page window).
  */
-function applyScan(ledgerEntries, findings, { by = 'drift-ledger', now, allowResolve = true, scopeWorkItemKeys = null, skipNoopScan = false } = {}) {
+function applyScan(ledgerEntries, findings, { by = 'drift-ledger', now, allowResolve = true, scopeWorkItemKeys = null, skipNoopScan = false, hmacKey = null } = {}) {
   const at = now || new Date().toISOString();
   const state = replay(ledgerEntries);
   let seq = lastSeq(ledgerEntries);
@@ -244,20 +418,28 @@ function applyScan(ledgerEntries, findings, { by = 'drift-ledger', now, allowRes
           if (s.finding.ruleId === 'UNCOVERED_REQUIREMENT') continue;
           if (s.finding.workItemKey && !inScopeSet.has(s.finding.workItemKey)) continue;
         }
-        out.push({ seq: ++seq, at, type: ENTRY_TYPES.RESOLVED, findingId: id, by, note: 'no longer detected' });
+        out.push({
+          seq: ++seq,
+          at,
+          type: ENTRY_TYPES.RESOLVED,
+          findingId: id,
+          ...(s.finding && s.finding.workItemKey ? { workItemKey: s.finding.workItemKey } : {}),
+          by,
+          note: 'no longer detected',
+        });
         resolved++;
       }
     }
   }
   if (skipNoopScan && opened === 0 && updated === 0 && resolved === 0 && lastScanAt(ledgerEntries)) {
-    return attachHashChain(out, ledgerEntries);
+    return attachHashChain(out, ledgerEntries, { hmacKey });
   }
   out.push({ seq: seq + 1, at, type: ENTRY_TYPES.SCAN, findingId: null, by, note: `findings=${current.size} opened=${opened} updated=${updated} resolved=${resolved}` });
-  return attachHashChain(out, ledgerEntries);
+  return attachHashChain(out, ledgerEntries, { hmacKey });
 }
 
 /** New ACKNOWLEDGED entry (or [] if the finding is unknown or already resolved). */
-function acknowledge(ledgerEntries, findingId, { by, note, now, expiresAt, reasonCode } = {}) {
+function acknowledge(ledgerEntries, findingId, { by, note, now, expiresAt, reasonCode, hmacKey } = {}) {
   const s = replay(ledgerEntries).get(findingId);
   if (!s || s.status === 'resolved') return [];
   const nextNote = note === undefined || note === null ? null : String(note).slice(0, 500) || null;
@@ -270,6 +452,7 @@ function acknowledge(ledgerEntries, findingId, { by, note, now, expiresAt, reaso
         at: now || new Date().toISOString(),
         type: ENTRY_TYPES.ACKNOWLEDGED,
         findingId,
+        workItemKey: (s.finding && s.finding.workItemKey) || null,
         by: by || null,
         note: nextNote,
         ...(cleanExp ? { expiresAt: cleanExp } : {}),
@@ -277,11 +460,37 @@ function acknowledge(ledgerEntries, findingId, { by, note, now, expiresAt, reaso
       },
     ],
     ledgerEntries,
+    { hmacKey },
+  );
+}
+
+/** Record an immutable REBASELINED event when a work item links or updates its requirement snapshot. */
+function recordRebaseline(ledgerEntries, { workItemKey, requirementId, fromVersion = null, toVersion = null, by = null, note = null, now, hmacKey } = {}) {
+  if (!workItemKey || !requirementId) return [];
+  const at = now || new Date().toISOString();
+  const cleanNote = note ? String(note).slice(0, 300) : `Baseline set to ${requirementId} v${toVersion || 1}`;
+  return attachHashChain(
+    [
+      {
+        seq: lastSeq(ledgerEntries) + 1,
+        at,
+        type: ENTRY_TYPES.REBASELINED,
+        findingId: null,
+        workItemKey: String(workItemKey),
+        requirementId: String(requirementId),
+        fromVersion: fromVersion != null ? Number(fromVersion) : null,
+        toVersion: toVersion != null ? Number(toVersion) : null,
+        by: by || null,
+        note: cleanNote,
+      },
+    ],
+    ledgerEntries,
+    { hmacKey },
   );
 }
 
 /** New FIX_TASK_CREATED entry recording the linked fix issue key independently from user notes. */
-function recordFixTask(ledgerEntries, findingId, { fixIssueKey, by, note, now } = {}) {
+function recordFixTask(ledgerEntries, findingId, { fixIssueKey, by, note, now, hmacKey } = {}) {
   const s = replay(ledgerEntries).get(findingId);
   if (!s || s.status === 'resolved' || !fixIssueKey) return [];
   return attachHashChain(
@@ -291,12 +500,14 @@ function recordFixTask(ledgerEntries, findingId, { fixIssueKey, by, note, now } 
         at: now || new Date().toISOString(),
         type: ENTRY_TYPES.FIX_CREATED,
         findingId,
+        workItemKey: (s.finding && s.finding.workItemKey) || null,
         fixIssueKey,
         by: by || null,
         note: note ? String(note).slice(0, 500) : `Fix task ${fixIssueKey} created`,
       },
     ],
     ledgerEntries,
+    { hmacKey },
   );
 }
 
@@ -309,7 +520,7 @@ function chunkEntries(entries, size = CHUNK_SIZE) {
 }
 
 /** Open a single finding (e.g. direct Issue Panel action on unscanned project) with hash-chain integrity. */
-function openSingleFinding(ledgerEntries, finding, { by = 'drift-ledger', note = 'opened from issue trace', now } = {}) {
+function openSingleFinding(ledgerEntries, finding, { by = 'drift-ledger', note = 'opened from issue trace', now, hmacKey } = {}) {
   if (!finding || !finding.id) return [];
   return attachHashChain(
     [
@@ -324,6 +535,7 @@ function openSingleFinding(ledgerEntries, finding, { by = 'drift-ledger', note =
       },
     ],
     ledgerEntries,
+    { hmacKey },
   );
 }
 
@@ -333,10 +545,15 @@ module.exports = {
   replay,
   applyScan,
   acknowledge,
+  recordRebaseline,
   recordFixTask,
   openSingleFinding,
+  boundEntryForStorage,
+  attachHashChain,
   computeEntryHash,
   computeEvidenceDigest,
+  computeStoredDigest,
+  computeEntryHmac,
   verifyLedgerIntegrity,
   lastScanAt,
   lastSeq,

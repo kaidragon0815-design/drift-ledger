@@ -50,9 +50,9 @@ function summarize(findings) {
  *   sourcesComplete=false (some requirement source failed to load) suppresses DANGLING_LINK.
  * @returns {{findings:object[], summary:object}}
  */
-function scan({ requirements = [], workItems = [], packs, now, sourcesComplete = true, watchedFields = [], ignoreOrphans = false } = {}) {
+function scan({ requirements = [], workItems = [], packs, now, sourcesComplete = true, watchedFields = [], ignoreOrphans = false, jiraTruncated = false } = {}) {
   const registry = resolvePacks(packs);
-  const ctx = buildContext({ requirements, workItems, packs: registry, now, sourcesComplete, watchedFields, ignoreOrphans });
+  const ctx = buildContext({ requirements, workItems, packs: registry, now, sourcesComplete, watchedFields, ignoreOrphans, jiraTruncated });
   const rules = [...CORE_RULES];
   for (const pack of registry.values()) for (const r of pack.extraRules || []) rules.push(r);
   const byId = new Map();
@@ -72,8 +72,13 @@ module.exports = {
   summarize,
   applyScan: ledger.applyScan,
   acknowledge: ledger.acknowledge,
+  recordRebaseline: ledger.recordRebaseline,
   recordFixTask: ledger.recordFixTask,
   openSingleFinding: ledger.openSingleFinding,
+  boundEntryForStorage: ledger.boundEntryForStorage,
+  attachHashChain: ledger.attachHashChain,
+  computeEntryHmac: ledger.computeEntryHmac,
+  ENTRY_TYPES: ledger.ENTRY_TYPES,
   replay: ledger.replay,
   verifyLedgerIntegrity: ledger.verifyLedgerIntegrity,
   lastScanAt: ledger.lastScanAt,

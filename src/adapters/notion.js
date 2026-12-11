@@ -12,7 +12,7 @@
 'use strict';
 
 const { rowsToRequirements } = require('./text');
-const { forgeApi, ensureOk } = require('./forge');
+const { forgeApi, ensureOk, fetchWithRetry } = require('./forge');
 const { compactId } = require('../notionId');
 const { mapLimit } = require('../concurrency');
 const { PACK_KEYS, stableHash } = require('../engine/model');
@@ -175,7 +175,8 @@ function isEnabled(env = process.env) {
 
 function createNotionClient({ token, fetchImpl } = {}) {
   if (!token) throw new Error('Notion is not configured (no integration token)');
-  const doFetch = fetchImpl || ((...a) => forgeApi().fetch(...a));
+  const rawFetch = fetchImpl || ((...a) => forgeApi().fetch(...a));
+  const doFetch = (...a) => fetchWithRetry(() => rawFetch(...a));
   const headers = { Authorization: `Bearer ${token}`, 'Notion-Version': NOTION_VERSION, 'Content-Type': 'application/json', Accept: 'application/json' };
 
   /** GET /v1/databases/{id} → {title, dataSourceIds} or null when the id is not a database (404). */
@@ -286,7 +287,15 @@ function createNotionClient({ token, fetchImpl } = {}) {
     return { ok: true, botName: (json && json.name) || null };
   }
 
-  return { retrieveDatabase, queryDataSource, fetchRows, resolveUserNames, verifyMe };
+  async function retrievePage(pageId) {
+    const id = assertNotionId(pageId, 'Notion page id');
+    const res = await doFetch(`${NOTION_API}/pages/${id}`, { method: 'GET', headers });
+    if (res && res.status === 404) return null;
+    await ensureOk(res, 'Notion page lookup');
+    return res.json();
+  }
+
+  return { retrieveDatabase, queryDataSource, fetchRows, retrievePage, resolveUserNames, verifyMe };
 }
 
 /**
@@ -332,6 +341,16 @@ async function verifyToken(token, { fetchImpl } = {}) {
   return client.verifyMe();
 }
 
+async function fetchNotionPageRequirement(pageId, { token, env = process.env, fetchImpl, reqIdPrefixes } = {}) {
+  const t = token || (env && env.NOTION_TOKEN) || null;
+  if (!t || !pageId) return null;
+  const client = createNotionClient({ token: t, fetchImpl });
+  const page = await client.retrievePage(pageId);
+  if (!page) return null;
+  const userNames = await client.resolveUserNames([page]);
+  return parseNotionRows([page], { userNames, reqIdPrefixes })[0] || null;
+}
+
 module.exports = {
   NOTION_VERSION,
   parseNotionRows,
@@ -343,6 +362,7 @@ module.exports = {
   createNotionClient,
   fetchNotionRequirements,
   fetchNotionRequirementsWithMeta,
+  fetchNotionPageRequirement,
   testNotionConnection,
   verifyToken,
 };

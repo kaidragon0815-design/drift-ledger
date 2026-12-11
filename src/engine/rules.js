@@ -11,6 +11,30 @@ const { linkedPairs, packFor, severityFor, fieldChange, isSet, toCamelKey, isFut
 
 const hasOwn = (obj, k) => Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, k);
 
+function isFileField(fieldKey, val) {
+  if (!fieldKey || typeof fieldKey !== 'string') return false;
+  if (!/(file|attachment|dieline|cad|圖檔|附件)$/i.test(fieldKey)) return false;
+  const raw = Array.isArray(val) ? val[0] : val;
+  if (!raw || typeof raw !== 'string') return false;
+  return /\.[a-z0-9]{1,8}(?:$|\?)/i.test(raw) || /\//.test(raw);
+}
+
+const REJECTED_FILE_TOKEN_RE = /(?:^|[-_.\s])(draft|wip|temp|old|rejected|unapproved)(?:$|[-_.\s])/i;
+
+function normFileBase(val) {
+  return String(val || '')
+    .split('?')[0]
+    .split('/')
+    .pop()
+    .trim()
+    .toLowerCase();
+}
+
+function fileStem(base) {
+  const dot = base.lastIndexOf('.');
+  return dot > 0 ? base.slice(0, dot) : base;
+}
+
 /** R1 REQ_CHANGED_AFTER_START: requirement re-versioned after work started/finished. */
 function reqChangedAfterStart(ctx) {
   const ruleId = RULE_IDS.R1;
@@ -117,15 +141,15 @@ function keyFieldMismatch(ctx) {
     const ecoDate = isFutureMoldEco(req, ctx.now);
     if (ecoDate.isFuture) {
       skipFields.add('drawingRev');
+      skipFields.add('drawingFile');
       skipFields.add('ecoNumber');
       skipFields.add('material');
       skipFields.add('tolerance');
       skipFields.add('revEffectiveDate');
+      for (const f of Object.keys(req.fields || {})) {
+        if (isFileField(f, req.fields[f])) skipFields.add(f);
+      }
       for (const wk of matchedWatchedKeys) skipFields.add(wk);
-    } else if (ecoDate.isInvalidDate) {
-      // Align with mold-eco pack: unparseable effective date suppresses revision/ECO mismatch rather than firing inconsistently.
-      skipFields.add('drawingRev');
-      skipFields.add('ecoNumber');
     }
     if (isHistoricalValidInsurance(req, item, ctx.now)) {
       skipFields.add('termsVersion');
@@ -152,36 +176,47 @@ function keyFieldMismatch(ctx) {
     if (pack.ownerField && !skipFields.has(pack.ownerField) && isSet(req.fields[pack.ownerField]) && !valuesEqual(req.fields[pack.ownerField], item.assignee)) {
       checks.push({ field: 'assignee', expected: req.fields[pack.ownerField], actual: item.assignee || null, source: 'jira', watched: isWatched(pack.ownerField), ...fieldChange(req, pack.ownerField) });
     }
-    // Cross-check Jira work-item attachments against required file references (`proofFile`, `drawingFile`).
+    // Cross-check Jira work-item attachments against required file references (including missing attachments on started/done work).
     const itemAttachments = Array.isArray(item.attachments) ? item.attachments.filter((a) => a && a.filename) : [];
-    if (itemAttachments.length > 0) {
-      const normFileBase = (val) =>
-        String(val || '')
-          .split('?')[0]
-          .split('/')
-          .pop()
-          .trim()
-          .toLowerCase();
-      for (const fileField of ['proofFile', 'drawingFile']) {
-        if (skipFields.has(fileField) || !isSet(req.fields[fileField])) continue;
-        if (checks.some((c) => c.field === fileField)) continue;
-        const expectedRaw = Array.isArray(req.fields[fileField]) ? req.fields[fileField][0] : req.fields[fileField];
-        const expectedBase = normFileBase(expectedRaw);
-        if (!expectedBase) continue;
-        const matched = itemAttachments.some((a) => {
-          const attBase = normFileBase(a.filename);
-          return attBase === expectedBase || attBase.includes(expectedBase) || expectedBase.includes(attBase);
-        });
-        if (!matched) {
+    const dynamicFileFields = Object.keys(req.fields || {}).filter((k) => isSet(req.fields[k]) && isFileField(k, req.fields[k]));
+    const requiredFileFields = [...new Set([...['proofFile', 'drawingFile'].filter((f) => isSet(req.fields[f])), ...dynamicFileFields])];
+    for (const fileField of requiredFileFields) {
+      if (skipFields.has(fileField) || !isSet(req.fields[fileField])) continue;
+      if (checks.some((c) => c.field === fileField)) continue;
+      const expectedRaw = Array.isArray(req.fields[fileField]) ? req.fields[fileField][0] : req.fields[fileField];
+      const expectedBase = normFileBase(expectedRaw);
+      if (!expectedBase) continue;
+      if (itemAttachments.length === 0) {
+        if (item.statusCategory !== 'new') {
           checks.push({
             field: fileField,
             expected: expectedRaw,
-            actual: itemAttachments.map((a) => a.filename).slice(0, 5).join(', '),
+            actual: '(no attachments)',
             source: 'jira',
             watched: true,
             ...fieldChange(req, fileField),
           });
         }
+        continue;
+      }
+      const expectedStem = fileStem(expectedBase);
+      const expectedHasRejectWord = REJECTED_FILE_TOKEN_RE.test(expectedBase);
+      const matched = itemAttachments.some((a) => {
+        if (a.size !== undefined && a.size !== null && Number(a.size) === 0) return false;
+        const attBase = normFileBase(a.filename);
+        if (!attBase) return false;
+        if (!expectedHasRejectWord && REJECTED_FILE_TOKEN_RE.test(attBase)) return false;
+        return attBase === expectedBase || fileStem(attBase) === expectedStem;
+      });
+      if (!matched) {
+        checks.push({
+          field: fileField,
+          expected: expectedRaw,
+          actual: itemAttachments.map((a) => (Number(a.size) === 0 ? `${a.filename} (0 bytes)` : a.filename)).slice(0, 5).join(', '),
+          source: 'jira',
+          watched: true,
+          ...fieldChange(req, fileField),
+        });
       }
     }
     for (const c of checks) {
@@ -266,8 +301,9 @@ function orphanWorkItem(ctx) {
   return out;
 }
 
-/** R5 UNCOVERED_REQUIREMENT: active requirement with zero linked work items. */
+/** R5 UNCOVERED_REQUIREMENT: active requirement with zero linked work items (guarded when Jira list truncated). */
 function uncoveredRequirement(ctx) {
+  if (ctx && ctx.jiraTruncated) return [];
   const ruleId = RULE_IDS.R5;
   const out = [];
   for (const req of ctx.requirements) {

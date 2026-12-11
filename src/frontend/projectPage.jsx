@@ -9,6 +9,7 @@ import ForgeReconciler, {
   ButtonGroup,
   Checkbox,
   CodeBlock,
+  DatePicker,
   DynamicTable,
   Form,
   Grid,
@@ -52,6 +53,7 @@ import {
   computeFallbackScore,
   displayValue,
   errorMessage,
+  estimateReworkExposure,
   evidenceView,
   filterFindings,
   findingStatusAppearance,
@@ -61,22 +63,28 @@ import {
   formatAuthor,
   formatFieldName,
   formatRuleLabel,
+  formatSlackDigest,
   formatTimestamp,
   groupFindingsByRequirement,
+  groupFindingsByWorkItem,
   packShortLabel,
   parseConfluenceIds,
   parseNotionDatabaseIds,
+  parseReqIdPrefixes,
   parseWatchedFields,
   resetResultView,
   scoreView,
   severityAppearance,
   severityLabel,
   severityRank,
+  summarizeFindingsForFilter,
   toggleExpanded,
   trendText,
 } from './helpers.jsx';
 import { DiffDetailModal } from './DiffDetailModal.jsx';
 import { EvidenceCell } from './issueTrace.jsx';
+import { SpotlightBanner } from './SpotlightBanner.jsx';
+import { BulkActionBar } from './BulkActionBar.jsx';
 
 /** Max loadDemo calls per click while the backend reports partial progress. */
 const DEMO_MAX_ROUNDS = 5;
@@ -176,6 +184,7 @@ const checklistBoxStyle = xcss({
 
 const FINDINGS_HEAD = {
   cells: [
+    { key: 'select', content: 'Select' },
     { key: 'severity', content: 'Severity', isSortable: true },
     { key: 'rule', content: 'What drifted', isSortable: true },
     { key: 'linked', content: 'Req → Work', isSortable: true },
@@ -205,7 +214,20 @@ function ProjectPageApp() {
   const [banner, setBanner] = useState(null);
   const [warnings, setWarnings] = useState([]);
 
-  const CLEAR_DATA_CONFIRM_PHRASE = `DELETE ${projectKey || 'ALL'}`;
+  const CLEAR_DATA_CONFIRM_PHRASE = `DELETE ${projectKey || 'PROJECT'}`;
+
+  // View modes & bulk selection
+  const [focusMode, setFocusMode] = useState(false);
+  const [groupedView, setGroupedView] = useState(true);
+  const [hideToDo, setHideToDo] = useState(false);
+  const [expandedWorkItems, setExpandedWorkItems] = useState({});
+  const [selectedFindingIds, setSelectedFindingIds] = useState([]);
+  const [bulkAckMode, setBulkAckMode] = useState(false);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [batchAutoPreview, setBatchAutoPreview] = useState(null);
+  const [batchAutoLoading, setBatchAutoLoading] = useState(false);
+  const [auditBundleText, setAuditBundleText] = useState('');
+  const [auditBundleLoading, setAuditBundleLoading] = useState(false);
 
   // Evidence "Show more" state, keyed by finding id
   const [expandedEvidence, setExpandedEvidence] = useState({});
@@ -233,6 +255,8 @@ function ProjectPageApp() {
   const [syncLabelsEnabled, setSyncLabelsEnabled] = useState(false);
   const [ignoreOrphansEnabled, setIgnoreOrphansEnabled] = useState(false);
   const [autoScanEnabled, setAutoScanEnabled] = useState(false);
+  const [autoRebaselineEnabled, setAutoRebaselineEnabled] = useState(false);
+  const [checkpointIssueInput, setCheckpointIssueInput] = useState('');
   const [selectedPacks, setSelectedPacks] = useState(PACK_OPTIONS.map((p) => p.key));
   const [savingConfig, setSavingConfig] = useState(false);
   const [configMessage, setConfigMessage] = useState(null);
@@ -240,11 +264,12 @@ function ProjectPageApp() {
 
   // Requirement version timeline, tabs & filter toolbar state
   const [historyItems, setHistoryItems] = useState([]);
+  const [historyLoaded, setHistoryLoaded] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [selectedTab, setSelectedTab] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
   const [severityFilter, setSeverityFilter] = useState(SEVERITY_FILTER_OPTIONS[0]);
-  const [statusFilter, setStatusFilter] = useState(STATUS_FILTER_OPTIONS[0]);
+  const [statusFilter, setStatusFilter] = useState(STATUS_FILTER_OPTIONS[1]);
   const [packFilter, setPackFilter] = useState(PACK_FILTER_OPTIONS[0]);
   const [reqIdFilter, setReqIdFilter] = useState('');
   const [myItemsOnly, setMyItemsOnly] = useState(false);
@@ -311,6 +336,8 @@ function ProjectPageApp() {
     setSyncLabelsEnabled(cfg.syncLabels === true);
     setIgnoreOrphansEnabled(cfg.ignoreOrphans === true);
     setAutoScanEnabled(cfg.autoScan === true);
+    setAutoRebaselineEnabled(cfg.autoRebaselineOnFixDone === true);
+    setCheckpointIssueInput(cfg.auditCheckpointIssueKey || '');
     setSelectedPacks(Array.isArray(cfg.packs) ? cfg.packs : PACK_OPTIONS.map((p) => p.key));
   }, []);
 
@@ -320,6 +347,7 @@ function ProjectPageApp() {
     try {
       const res = await invoke('getRequirementHistory', { projectKey });
       setHistoryItems(Array.isArray(res?.items) ? res.items : []);
+      setHistoryLoaded(true);
     } catch {
       // Non-blocking: timeline falls back to empty state
     } finally {
@@ -337,14 +365,13 @@ function ProjectPageApp() {
         setOverview(res);
         setWarnings(Array.isArray(res?.warnings) ? res.warnings : []);
         syncConfigFields(res?.config);
-        loadRequirementHistory();
       } catch (err) {
         setError(errorMessage(err, 'Failed to load Drift Ledger overview.'));
       } finally {
         if (!silent) setLoading(false);
       }
     },
-    [projectKey, syncConfigFields, loadRequirementHistory],
+    [projectKey, syncConfigFields],
   );
 
   useEffect(() => {
@@ -352,6 +379,12 @@ function ProjectPageApp() {
       loadOverview();
     }
   }, [projectKey, loadOverview]);
+
+  useEffect(() => {
+    if (selectedTab === 2 && projectKey && !historyLoaded && !historyLoading) {
+      loadRequirementHistory();
+    }
+  }, [selectedTab, projectKey, historyLoaded, historyLoading, loadRequirementHistory]);
 
   const handleRunScan = async () => {
     if (!projectKey || scanning) return;
@@ -362,9 +395,11 @@ function ProjectPageApp() {
       const res = await invoke('runScan', { projectKey });
       setOverview(res);
       setPreviewData(null);
+      setHistoryLoaded(false);
+      setSelectedFindingIds([]);
       setWarnings(Array.isArray(res?.warnings) ? res.warnings : []);
       syncConfigFields(res?.config);
-      loadRequirementHistory();
+      if (selectedTab === 2) loadRequirementHistory();
       setBanner({
         appearance: 'success',
         title: 'Scan completed',
@@ -686,6 +721,84 @@ function ProjectPageApp() {
     setPackFilter(PACK_FILTER_OPTIONS[0]);
     setReqIdFilter('');
     setMyItemsOnly(false);
+    setHideToDo(false);
+  };
+
+  const toggleFindingSelection = (ids) => {
+    const arr = Array.isArray(ids) ? ids : [ids];
+    setSelectedFindingIds((prev) => {
+      const set = new Set(prev);
+      const allSelected = arr.every((id) => set.has(id));
+      for (const id of arr) {
+        if (allSelected) set.delete(id);
+        else set.add(id);
+      }
+      return [...set];
+    });
+  };
+
+  const openBulkAckModal = () => {
+    if (!selectedFindingIds.length) return;
+    setBulkAckMode(true);
+    setAckTarget({ id: 'BULK', severity: 'high', pack: 'core', title: `Bulk acknowledge ${selectedFindingIds.length} selected finding(s)` });
+    setAckNote('');
+    setAckExpiresAt('');
+    setAckError(null);
+  };
+
+  const handleRebaselineFromModal = async (finding) => {
+    if (!projectKey || !finding?.workItemKey || !finding?.requirementId || bulkBusy) return;
+    setBulkBusy(true);
+    try {
+      await invoke('linkRequirement', {
+        issueKey: finding.workItemKey,
+        requirementId: finding.requirementId,
+        note: `Re-baselined from Diff Modal (${finding.ruleId || 'drift'})`,
+      });
+      setBanner({
+        appearance: 'success',
+        title: `Re-baselined ${finding.workItemKey} to ${finding.requirementId}`,
+        body: `Updated baseline snapshot and re-evaluated ship gate & findings.`,
+        issueKey: finding.workItemKey,
+      });
+      await loadOverview({ silent: true });
+    } catch (err) {
+      setError(errorMessage(err, 'Failed to re-baseline snapshot.'));
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handlePreviewBatchAutoLink = async () => {
+    if (!projectKey || batchAutoLoading) return;
+    setBatchAutoLoading(true);
+    try {
+      const res = await invoke('batchAutoLink', { projectKey, dryRun: true });
+      setBatchAutoPreview(res || { count: 0, matches: [] });
+    } catch (err) {
+      setError(errorMessage(err, 'Failed to scan for auto-link candidates.'));
+    } finally {
+      setBatchAutoLoading(false);
+    }
+  };
+
+  const handleApplyBatchAutoLink = async () => {
+    if (!projectKey || batchAutoLoading) return;
+    setBatchAutoLoading(true);
+    try {
+      const res = await invoke('batchAutoLink', { projectKey, dryRun: false });
+      setBatchAutoPreview(null);
+      setBanner({
+        appearance: 'success',
+        title: `Auto-linked ${res?.count || 0} work item(s)`,
+        body: `Matched exact requirement IDs / Notion & Confluence URLs and recorded baseline snapshots.`,
+      });
+      await loadOverview({ silent: true });
+    } catch (err) {
+      setError(errorMessage(err, 'Failed to batch auto-link items.'));
+    } finally {
+      setBatchAutoLoading(false);
+    }
   };
 
   const toggleKpiSeverity = (sev) => {
@@ -700,6 +813,7 @@ function ProjectPageApp() {
   };
 
   const openAckModal = (finding) => {
+    setBulkAckMode(false);
     setAckTarget(finding);
     setAckNote(finding.note || '');
     setAckExpiresAt(finding.expiresAt ? String(finding.expiresAt).slice(0, 10) : '');
@@ -708,6 +822,7 @@ function ProjectPageApp() {
 
   const closeAckModal = () => {
     if (ackSubmitting) return;
+    setBulkAckMode(false);
     setAckTarget(null);
     setAckNote('');
     setAckExpiresAt('');
@@ -719,6 +834,30 @@ function ProjectPageApp() {
     setAckSubmitting(true);
     setAckError(null);
     try {
+      if (bulkAckMode) {
+        const res = await invoke('bulkAcknowledgeFindings', {
+          projectKey,
+          findingIds: selectedFindingIds,
+          note: ackNote.trim(),
+          ...(ackExpiresAt.trim() ? { expiresAt: ackExpiresAt.trim() } : {}),
+        });
+        if (!res?.ok) {
+          setAckError(res?.error || 'Could not bulk acknowledge findings.');
+          return;
+        }
+        setSelectedFindingIds([]);
+        setBulkAckMode(false);
+        setAckTarget(null);
+        setAckNote('');
+        setAckExpiresAt('');
+        setBanner({
+          appearance: 'success',
+          title: `Bulk acknowledged ${res.count || 0} finding(s)`,
+          body: 'Updated ledger state and synchronized Ship Gate status.',
+        });
+        await loadOverview({ silent: true });
+        return;
+      }
       const res = await invoke('acknowledgeFinding', {
         projectKey,
         findingId: ackTarget.id,
@@ -800,13 +939,9 @@ function ProjectPageApp() {
       const confluencePageIds = parseConfluenceIds(confluenceIdsInput);
       const notionDatabaseIds = parseNotionDatabaseIds(notionDbInput);
       const notionDatabaseId = notionDatabaseIds[0] || null;
-      const parsedPrefixes = reqPrefixesInput
-        .split(/[\s,;]+/)
-        .map((s) => s.trim().toUpperCase().replace(/-+$/, ''))
-        .filter((s) => /^[A-Z][A-Z0-9]{1,7}$/.test(s))
-        .slice(0, 10);
-      const reqIdPrefixes = parsedPrefixes.length ? parsedPrefixes : ['REQ'];
+      const reqIdPrefixes = parseReqIdPrefixes(reqPrefixesInput);
       const watchedFields = parseWatchedFields(watchedFieldsInput);
+      const cleanCheckpoint = checkpointIssueInput.trim().toUpperCase();
       const res = await invoke('saveConfig', {
         projectKey,
         confluencePageIds,
@@ -818,6 +953,8 @@ function ProjectPageApp() {
         syncLabels: syncLabelsEnabled,
         ignoreOrphans: ignoreOrphansEnabled,
         autoScan: autoScanEnabled,
+        autoRebaselineOnFixDone: autoRebaselineEnabled,
+        auditCheckpointIssueKey: cleanCheckpoint || null,
       });
       if (res?.config) {
         syncConfigFields(res.config);
@@ -873,9 +1010,6 @@ function ProjectPageApp() {
     onboarding.hasScan ||
     onboarding.sourcesConfigured ||
     (Array.isArray(overview?.findings) && overview.findings.length > 0);
-  const activeSummary = isPreviewMode
-    ? previewData.summary
-    : overview?.summary || { total: 0, bySeverity: { high: 0, medium: 0, low: 0 }, byPack: {} };
   const activeFindings = isPreviewMode
     ? previewData.findings
     : Array.isArray(overview?.findings)
@@ -885,23 +1019,16 @@ function ProjectPageApp() {
   // The onboarding hero is only shown for a successfully loaded, never-scanned project (not after a load error).
   const isEmptyState = !loading && Boolean(overview) && !isPreviewMode && activeFindings.length === 0 && !onboarding.hasScan;
 
-  const rawScore = isPreviewMode
-    ? previewData.score || computeFallbackScore(activeFindings)
-    : overview?.score || (onboarding.hasScan || activeFindings.length > 0 ? computeFallbackScore(activeFindings) : null);
-  const scoreInfo = scoreView(rawScore);
-  const trendLine = isPreviewMode ? null : trendText(overview?.trend);
-
-  const chartData = buildPackSeverityChartData(activeFindings);
-  const chartPackCount = new Set(chartData.map((d) => d.pack)).size;
-  const requirementGroups = groupFindingsByRequirement(activeFindings);
   const currentAccountId = context?.accountId || '';
-  const hasActiveFilters =
+  const hasNarrowingFilters =
     Boolean(searchQuery.trim()) ||
     (severityFilter?.value || 'all') !== 'all' ||
-    (statusFilter?.value || 'all') !== 'all' ||
     (packFilter?.value || 'all') !== 'all' ||
     Boolean(reqIdFilter) ||
-    myItemsOnly;
+    myItemsOnly ||
+    hideToDo;
+  const hasActiveFilters = hasNarrowingFilters || (statusFilter?.value || 'all') !== 'all';
+
   const filteredFindings = filterFindings(activeFindings, {
     query: searchQuery,
     severity: severityFilter?.value || 'all',
@@ -909,9 +1036,76 @@ function ProjectPageApp() {
     pack: packFilter?.value || 'all',
     requirementId: reqIdFilter,
     assigneeAccountId: myItemsOnly && currentAccountId ? currentAccountId : '',
+    hideToDo,
   });
 
-  const severityCountsByStatus = activeFindings.reduce(
+  // Synchronize KPIs, Drift Score, chart & Impact Radar to active filter scope (including My items / Hide To Do).
+  const scopedBaseFindings = hasActiveFilters ? filteredFindings : activeFindings;
+  const activeSummary = !hasActiveFilters
+    ? isPreviewMode
+      ? previewData.summary
+      : overview?.summary || summarizeFindingsForFilter(activeFindings)
+    : summarizeFindingsForFilter(scopedBaseFindings);
+
+  const rawScore = !hasActiveFilters && !isPreviewMode && overview?.score
+    ? overview.score
+    : onboarding.hasScan || isPreviewMode || scopedBaseFindings.length > 0
+      ? computeFallbackScore(scopedBaseFindings)
+      : null;
+  const scoreInfo = scoreView(rawScore);
+  const trendLine = isPreviewMode ? null : trendText(overview?.trend);
+
+  const chartData = buildPackSeverityChartData(scopedBaseFindings);
+  const chartPackCount = new Set(chartData.map((d) => d.pack)).size;
+  const requirementGroups = groupFindingsByRequirement(scopedBaseFindings);
+  const workItemGroups = groupFindingsByWorkItem(filteredFindings);
+  const selectedOrphanCount = activeFindings.filter(
+    (f) => selectedFindingIds.includes(f.id) && f.ruleId === 'ORPHAN_WORK_ITEM' && f.workItemKey,
+  ).length;
+
+  const handleBulkNoReq = async (explicitKeys = null) => {
+    if (!projectKey || bulkBusy) return;
+    const keysToMark = explicitKeys || [
+      ...new Set(
+        activeFindings
+          .filter((f) => selectedFindingIds.includes(f.id) && f.ruleId === 'ORPHAN_WORK_ITEM' && f.workItemKey)
+          .map((f) => f.workItemKey),
+      ),
+    ];
+    if (!keysToMark.length) return;
+    setBulkBusy(true);
+    try {
+      await invoke('bulkMarkNoReq', { projectKey, issueKeys: keysToMark });
+      setSelectedFindingIds([]);
+      setBanner({
+        appearance: 'success',
+        title: `Marked ${keysToMark.length} work item(s) as no-req`,
+        body: `Added "no-req" to ${keysToMark.join(', ')} and updated drift tracking.`,
+      });
+      await loadOverview({ silent: true });
+    } catch (err) {
+      setError(errorMessage(err, 'Failed to mark items as no-req.'));
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleSelectAuditFormat = async (fmt) => {
+    setAuditFormat(fmt);
+    if (fmt === 'json' && projectKey) {
+      setAuditBundleLoading(true);
+      try {
+        const res = await invoke('getOfflineAuditBundle', { projectKey, filtered: hasActiveFilters });
+        setAuditBundleText(JSON.stringify(res, null, 2));
+      } catch (err) {
+        setAuditBundleText(JSON.stringify({ error: errorMessage(err, 'Could not load audit bundle.') }, null, 2));
+      } finally {
+        setAuditBundleLoading(false);
+      }
+    }
+  };
+
+  const severityCountsByStatus = scopedBaseFindings.reduce(
     (acc, f) => {
       const sev = f?.severity === 'high' || f?.severity === 'medium' ? f.severity : 'low';
       const isAck = f?.status === 'acknowledged';
@@ -921,11 +1115,23 @@ function ProjectPageApp() {
     { high: { open: 0, ack: 0 }, medium: { open: 0, ack: 0 }, low: { open: 0, ack: 0 } },
   );
 
-  const rows = filteredFindings.map((finding) => {
+  const buildFlatRow = (finding) => {
     const statusValue = finding.status || 'open';
+    const isChecked = selectedFindingIds.includes(finding.id);
     return {
       key: finding.id,
       cells: [
+        {
+          key: `sel-${finding.id}`,
+          content: (
+            <Checkbox
+              name={`sel-${finding.id}`}
+              label=""
+              isChecked={isChecked}
+              onChange={() => toggleFindingSelection(finding.id)}
+            />
+          ),
+        },
         {
           // DynamicTable sorts by cell `key`, so sortable cells carry their sort value as key.
           key: `${severityRank(finding.severity)}-${finding.id}`,
@@ -947,9 +1153,11 @@ function ProjectPageApp() {
               <Text weight="medium">{finding.title || formatRuleLabel(finding.ruleId)}</Text>
               <Inline space="space.075" alignBlock="center" shouldWrap>
                 <Lozenge appearance="default">{packShortLabel(finding.pack)}</Lozenge>
-                <Text size="small" color="color.text.subtle">
-                  {formatRuleLabel(finding.ruleId)}
-                </Text>
+                {!focusMode ? (
+                  <Text size="small" color="color.text.subtle">
+                    {formatRuleLabel(finding.ruleId)}
+                  </Text>
+                ) : null}
               </Inline>
               {finding.fixIssueKey ? (
                 <Link href={`/browse/${finding.fixIssueKey}`} openNewTab>
@@ -958,7 +1166,7 @@ function ProjectPageApp() {
               ) : null}
               {finding.note ? (
                 <Text size="small" color="color.text.subtle">
-                  Note: {finding.note}
+                  {`Note: ${finding.note}${finding.expiresAt ? ` (expires ${String(finding.expiresAt).slice(0, 10)})` : ''}`}
                 </Text>
               ) : null}
             </Stack>
@@ -1025,7 +1233,16 @@ function ProjectPageApp() {
                 Inspect diff
               </Button>
               <ButtonGroup>
-                {!finding.fixIssueKey ? (
+                {finding.ruleId === 'ORPHAN_WORK_ITEM' && finding.workItemKey ? (
+                  <Button
+                    appearance="default"
+                    spacing="compact"
+                    isDisabled={isPreviewMode || !canEditIssues || bulkBusy}
+                    onClick={() => handleBulkNoReq([finding.workItemKey])}
+                  >
+                    Mark no-req
+                  </Button>
+                ) : !finding.fixIssueKey ? (
                   <Button
                     appearance="default"
                     spacing="compact"
@@ -1049,7 +1266,165 @@ function ProjectPageApp() {
         },
       ],
     };
-  });
+  };
+
+  const rows = groupedView
+    ? workItemGroups.map((group) => {
+        const primary = group.findings[0];
+        const groupIds = group.findings.map((f) => f.id);
+        const allChecked = groupIds.length > 0 && groupIds.every((id) => selectedFindingIds.includes(id));
+        const isExpanded = Boolean(expandedWorkItems[group.groupKey]);
+        const exposure = estimateReworkExposure(primary);
+        return {
+          key: `grp-${group.groupKey}`,
+          cells: [
+            {
+              key: `sel-grp-${group.groupKey}`,
+              content: (
+                <Checkbox
+                  name={`sel-grp-${group.groupKey}`}
+                  label=""
+                  isChecked={allChecked}
+                  onChange={() => toggleFindingSelection(groupIds)}
+                />
+              ),
+            },
+            {
+              key: `${severityRank(group.topSeverity)}-${group.groupKey}`,
+              content: (
+                <Stack space="space.050">
+                  <Lozenge appearance={severityAppearance(group.topSeverity)}>{severityLabel(group.topSeverity)}</Lozenge>
+                  {group.blocksShipGate ? <Lozenge appearance="removed">Blocks release</Lozenge> : null}
+                </Stack>
+              ),
+            },
+            {
+              key: `title-${group.groupKey}`,
+              content: (
+                <Stack space="space.075">
+                  <Inline space="space.075" alignBlock="center" shouldWrap>
+                    <Text weight="semibold">{primary.title || formatRuleLabel(primary.ruleId)}</Text>
+                    {group.findings.length > 1 ? (
+                      <Lozenge appearance="moved">{`+${group.findings.length - 1} more check(s)`}</Lozenge>
+                    ) : null}
+                  </Inline>
+                  {exposure ? (
+                    <Text size="small" color="color.text.subtle">
+                      {exposure}
+                    </Text>
+                  ) : null}
+                  {group.findings.length > 1 ? (
+                    <Box>
+                      <Button
+                        appearance="subtle"
+                        spacing="compact"
+                        onClick={() => setExpandedWorkItems((prev) => toggleExpanded(prev, group.groupKey))}
+                      >
+                        {isExpanded ? 'Hide checks' : `Show all ${group.findings.length} checks`}
+                      </Button>
+                    </Box>
+                  ) : null}
+                  {isExpanded && group.findings.length > 1 ? (
+                    <Stack space="space.050">
+                      {group.findings.map((sub) => (
+                        <Inline key={`sub-${sub.id}`} space="space.075" alignBlock="center" shouldWrap>
+                          <Lozenge appearance={severityAppearance(sub.severity)}>{severityLabel(sub.severity)}</Lozenge>
+                          <Text size="small">{sub.title}</Text>
+                          <Button appearance="subtle" spacing="compact" onClick={() => setDetailFinding(sub)}>
+                            Diff
+                          </Button>
+                        </Inline>
+                      ))}
+                    </Stack>
+                  ) : null}
+                </Stack>
+              ),
+            },
+            {
+              key: `link-${group.groupKey}`,
+              content: (
+                <Stack space="space.050">
+                  <Text weight="medium">
+                    {group.requirementId
+                      ? group.requirementTitle
+                        ? `${group.requirementId} — ${group.requirementTitle}`
+                        : group.requirementId
+                      : '—'}
+                  </Text>
+                  {group.workItemKey ? (
+                    <Inline space="space.075" alignBlock="center" shouldWrap>
+                      <Link href={`/browse/${group.workItemKey}`} openNewTab>
+                        {group.workItemKey}
+                      </Link>
+                      {group.workItemStatus ? (
+                        <Lozenge appearance={group.workItemStatusCategory === 'done' ? 'success' : 'inprogress'}>
+                          {group.workItemStatus}
+                        </Lozenge>
+                      ) : null}
+                    </Inline>
+                  ) : null}
+                  {group.workItemAssignee ? (
+                    <Text size="small" color="color.text.subtle">
+                      {`Owner: ${group.workItemAssignee}`}
+                    </Text>
+                  ) : null}
+                </Stack>
+              ),
+            },
+            {
+              key: `ev-${group.groupKey}`,
+              content: (
+                <EvidenceCell
+                  findingId={primary.id}
+                  evidence={primary.evidence}
+                  expanded={Boolean(expandedEvidence[primary.id])}
+                  onToggle={toggleEvidence}
+                />
+              ),
+            },
+            {
+              key: `act-${group.groupKey}`,
+              content: (
+                <Stack space="space.050">
+                  <Button appearance="primary" spacing="compact" onClick={() => setDetailFinding(primary)}>
+                    Inspect diff
+                  </Button>
+                  <ButtonGroup>
+                    {primary.ruleId === 'ORPHAN_WORK_ITEM' && group.workItemKey ? (
+                      <Button
+                        appearance="default"
+                        spacing="compact"
+                        isDisabled={isPreviewMode || !canEditIssues || bulkBusy}
+                        onClick={() => handleBulkNoReq([group.workItemKey])}
+                      >
+                        No req
+                      </Button>
+                    ) : !primary.fixIssueKey ? (
+                      <Button
+                        appearance="default"
+                        spacing="compact"
+                        isDisabled={isPreviewMode || !canCreateIssues}
+                        onClick={() => openFixModal(primary)}
+                      >
+                        Create fix
+                      </Button>
+                    ) : null}
+                    <Button
+                      appearance="subtle"
+                      spacing="compact"
+                      isDisabled={isPreviewMode || !canEditIssues}
+                      onClick={() => openAckModal(primary)}
+                    >
+                      {primary.note ? 'Edit note' : 'Ack'}
+                    </Button>
+                  </ButtonGroup>
+                </Stack>
+              ),
+            },
+          ],
+        };
+      })
+    : filteredFindings.map(buildFlatRow);
 
   const impactRadarRows = requirementGroups.map((group) => {
     const reqTitle = reqTitles[group.requirementId] || '';
@@ -1397,7 +1772,60 @@ function ProjectPageApp() {
                   isDisabled={!canAdminister || savingConfig}
                   onChange={(e) => setIgnoreOrphansEnabled(Boolean(e.target.checked))}
                 />
+                <Checkbox
+                  name="autoRebaselineOnFixDone"
+                  label="Automatically re-baseline linked snapshot when its Drift Ledger fix task is completed (Done)"
+                  isChecked={autoRebaselineEnabled}
+                  isDisabled={!canAdminister || savingConfig}
+                  onChange={(e) => setAutoRebaselineEnabled(Boolean(e.target.checked))}
+                />
               </Stack>
+
+              <Stack space="space.050">
+                <Label labelFor="settings-checkpoint-issue">Audit checkpoint Jira issue key (optional external anchor)</Label>
+                <Textfield
+                  id="settings-checkpoint-issue"
+                  name="auditCheckpointIssueKey"
+                  value={checkpointIssueInput}
+                  isDisabled={!canAdminister || savingConfig}
+                  placeholder="e.g. COMP-1"
+                  onChange={(e) => setCheckpointIssueInput(e.target.value)}
+                />
+                <Text size="small" color="color.text.subtle">
+                  When set, Drift Ledger posts immutable hash-chain checkpoints as Jira comments on this issue after ledger changes.
+                </Text>
+              </Stack>
+
+              <Box xcss={checklistBoxStyle}>
+                <Stack space="space.075">
+                  <Inline spread="space-between" alignBlock="center" shouldWrap>
+                    <Text weight="semibold">Batch auto-link existing Jira items</Text>
+                    <Button
+                      appearance="default"
+                      spacing="compact"
+                      isDisabled={!canEditIssues || batchAutoLoading}
+                      onClick={handlePreviewBatchAutoLink}
+                    >
+                      {batchAutoLoading ? 'Checking...' : 'Preview auto-link matches'}
+                    </Button>
+                  </Inline>
+                  <Text size="small" color="color.text.subtle">
+                    Finds unlinked Jira issues mentioning exact REQ IDs, Notion links, or Confluence page URLs and links them in one batch.
+                  </Text>
+                  {batchAutoPreview ? (
+                    <Inline space="space.100" alignBlock="center" shouldWrap>
+                      <Lozenge appearance={batchAutoPreview.count > 0 ? 'inprogress' : 'default'}>
+                        {`${batchAutoPreview.count || 0} exact match(es) ready`}
+                      </Lozenge>
+                      {batchAutoPreview.count > 0 ? (
+                        <Button appearance="primary" spacing="compact" isDisabled={batchAutoLoading || !canEditIssues} onClick={handleApplyBatchAutoLink}>
+                          {`Link all ${batchAutoPreview.count}`}
+                        </Button>
+                      ) : null}
+                    </Inline>
+                  ) : null}
+                </Stack>
+              </Box>
 
               <Box xcss={checklistBoxStyle}>
                 <Stack space="space.050">
@@ -1457,8 +1885,11 @@ function ProjectPageApp() {
             <Inline space="space.100" alignBlock="center" shouldWrap>
               <Heading size="large">Drift Overview</Heading>
               <Lozenge appearance="inprogress">{projectKey}</Lozenge>
-              {overview?.ledgerIntegrity?.verified ? (
+              {!focusMode && overview?.ledgerIntegrity?.verified ? (
                 <Lozenge appearance="success">Hash chain verified</Lozenge>
+              ) : null}
+              {!focusMode && overview?.ledgerIntegrity?.status === 'partial_legacy' ? (
+                <Lozenge appearance="moved">Partial legacy chain</Lozenge>
               ) : null}
               {onboarding.demoLoaded ? <Lozenge appearance="new">Demo loaded</Lozenge> : null}
               {isPreviewMode ? <Lozenge appearance="moved">Preview mode</Lozenge> : null}
@@ -1470,6 +1901,12 @@ function ProjectPageApp() {
             </Text>
           </Stack>
           <ButtonGroup>
+            <Button
+              appearance={focusMode ? 'primary' : 'default'}
+              onClick={() => setFocusMode((v) => !v)}
+            >
+              {focusMode ? 'Focus mode' : 'Audit view'}
+            </Button>
             <Button
               appearance="primary"
               isDisabled={scanning || loading || !canEditIssues}
@@ -1680,8 +2117,15 @@ function ProjectPageApp() {
               </Stack>
             ) : (
               <>
-                {/* Header Drift Score card + clickable summary counts + semantic chart */}
+                {/* Top Release Risk Spotlight + Drift Score + clickable summary counts */}
                 <Stack space="space.150">
+                  <SpotlightBanner
+                    findings={scopedBaseFindings}
+                    onInspectTop={(top) => setDetailFinding(top)}
+                    onFilterHigh={() => {
+                      toggleKpiSeverity('high');
+                    }}
+                  />
                   <Box xcss={cardStyle}>
                     <Stack space="space.150">
                       <Inline spread="space-between" alignBlock="center" shouldWrap space="space.150">
@@ -1806,7 +2250,7 @@ function ProjectPageApp() {
                     </Pressable>
                   </Grid>
 
-                  {chartData.length > 0 ? (
+                  {!focusMode && chartData.length > 0 ? (
                     <Box xcss={cardStyle}>
                       <HorizontalStackBarChart
                         data={chartData}
@@ -1894,27 +2338,40 @@ function ProjectPageApp() {
                                   onChange={(opt) => setPackFilter(opt || PACK_FILTER_OPTIONS[0])}
                                 />
                               </Stack>
-                              <Inline space="space.075" alignBlock="center">
-                                {currentAccountId ? (
+                                <Inline space="space.075" alignBlock="center" shouldWrap>
+                                  {currentAccountId ? (
+                                    <Button
+                                      appearance={myItemsOnly ? 'primary' : 'default'}
+                                      onClick={() => setMyItemsOnly((v) => !v)}
+                                    >
+                                      {myItemsOnly ? 'Showing: My items' : 'My items'}
+                                    </Button>
+                                  ) : null}
                                   <Button
-                                    appearance={myItemsOnly ? 'primary' : 'default'}
-                                    onClick={() => setMyItemsOnly((v) => !v)}
+                                    appearance={hideToDo ? 'primary' : 'default'}
+                                    onClick={() => setHideToDo((v) => !v)}
                                   >
-                                    {myItemsOnly ? 'Showing: My items' : 'My items'}
+                                    {hideToDo ? 'Hiding To Do' : 'Hide To Do'}
                                   </Button>
-                                ) : null}
-                                {hasActiveFilters ? (
-                                  <Button appearance="subtle" onClick={resetAllFilters}>
-                                    Reset filters
+                                  <Button
+                                    appearance="subtle"
+                                    onClick={() => setGroupedView((v) => !v)}
+                                  >
+                                    {groupedView ? 'Grouped by issue' : 'Flat list'}
                                   </Button>
-                                ) : null}
-                              </Inline>
+                                  {hasActiveFilters ? (
+                                    <Button appearance="subtle" onClick={resetAllFilters}>
+                                      Show all
+                                    </Button>
+                                  ) : null}
+                                </Inline>
                             </Grid>
 
                             {reqIdFilter || hasActiveFilters ? (
                               <Inline space="space.100" alignBlock="center" shouldWrap>
+                                <Lozenge appearance="inprogress">{`Filtered scope: ${filteredFindings.length} of ${activeFindings.length}`}</Lozenge>
                                 <Text size="small" color="color.text.subtle">
-                                  {`Showing ${filteredFindings.length} of ${activeFindings.length} finding(s)`}
+                                  {`KPIs, Drift Score & Impact Radar reflect this active scope`}
                                 </Text>
                                 {reqIdFilter ? (
                                   <Inline space="space.050" alignBlock="center">
@@ -1926,6 +2383,16 @@ function ProjectPageApp() {
                                 ) : null}
                               </Inline>
                             ) : null}
+
+                            <BulkActionBar
+                              selectedCount={selectedFindingIds.length}
+                              orphanCount={selectedOrphanCount}
+                              canEditIssues={!isPreviewMode && canEditIssues}
+                              submitting={bulkBusy}
+                              onBulkAck={openBulkAckModal}
+                              onBulkNoReq={() => handleBulkNoReq()}
+                              onClear={() => setSelectedFindingIds([])}
+                            />
 
                             <DynamicTable
                               head={FINDINGS_HEAD}
@@ -2299,14 +2766,12 @@ function ProjectPageApp() {
                   />
                 </Stack>
                 <Stack space="space.050">
-                  <Label labelFor="project-ack-expires">Review / expiry date (optional, YYYY-MM-DD)</Label>
-                  <Textfield
+                  <Label labelFor="project-ack-expires">Review / expiry date (optional)</Label>
+                  <DatePicker
                     id="project-ack-expires"
                     name="ackExpiresAt"
                     value={ackExpiresAt}
-                    maxLength={32}
-                    placeholder="YYYY-MM-DD"
-                    onChange={(e) => setAckExpiresAt(e.target.value)}
+                    onChange={(val) => setAckExpiresAt(val || '')}
                   />
                 </Stack>
               </Stack>
@@ -2396,9 +2861,10 @@ function ProjectPageApp() {
         onClose={() => setDetailFinding(null)}
         onAcknowledge={openAckModal}
         onCreateFix={openFixModal}
+        onRebaseline={canEditIssues ? handleRebaselineFromModal : null}
       />
 
-      {/* Audit Report Export Modal (Markdown / CSV) */}
+      {/* Audit Report Export Modal (Markdown / Slack / CSV / SOC 2 JSON Bundle) */}
       <ModalTransition>
         {auditModalOpen ? (
           <Modal onClose={() => setAuditModalOpen(false)} width="x-large">
@@ -2408,51 +2874,64 @@ function ProjectPageApp() {
             <ModalBody>
               <Stack space="space.150">
                 <Inline spread="space-between" alignBlock="center" shouldWrap>
-                  <Inline space="space.100" alignBlock="center">
+                  <Inline space="space.075" alignBlock="center" shouldWrap>
                     <Button
                       appearance={auditFormat === 'markdown' ? 'primary' : 'default'}
-                      onClick={() => setAuditFormat('markdown')}
+                      onClick={() => handleSelectAuditFormat('markdown')}
                     >
-                      Meeting / Slack summary (Markdown)
+                      Executive Markdown
+                    </Button>
+                    <Button
+                      appearance={auditFormat === 'slack' ? 'primary' : 'default'}
+                      onClick={() => handleSelectAuditFormat('slack')}
+                    >
+                      Slack / Team Digest
                     </Button>
                     <Button
                       appearance={auditFormat === 'csv' ? 'primary' : 'default'}
-                      onClick={() => setAuditFormat('csv')}
+                      onClick={() => handleSelectAuditFormat('csv')}
                     >
                       Spreadsheet (CSV)
+                    </Button>
+                    <Button
+                      appearance={auditFormat === 'json' ? 'primary' : 'default'}
+                      onClick={() => handleSelectAuditFormat('json')}
+                    >
+                      SOC 2 JSON Bundle
                     </Button>
                   </Inline>
                   <Text size="small" color="color.text.subtle">
                     {hasActiveFilters
-                      ? `Exporting ${filteredFindings.length} filtered finding(s) of ${activeFindings.length}`
+                      ? `Partial filtered export: ${filteredFindings.length} of ${activeFindings.length} finding(s)`
                       : `Exporting all ${activeFindings.length} finding(s)`}
                   </Text>
                 </Inline>
-                {filteredFindings.length === 0 ? (
-                  <SectionMessage appearance="information" title="No findings in this export">
-                    <Text>
-                      Adjust filters or run a scan to include drift findings. The summary below still records your current Drift Score.
-                    </Text>
-                  </SectionMessage>
+                {auditBundleLoading && auditFormat === 'json' ? (
+                  <Inline space="space.100" alignBlock="center">
+                    <Spinner size="small" />
+                    <Text size="small">Building verifiable audit bundle...</Text>
+                  </Inline>
                 ) : (
-                  <Text size="small" color="color.text.subtle">
-                    Copy the generated output below using the code block copy icon to share in Slack, Confluence, or Excel.
-                  </Text>
+                  <CodeBlock
+                    language={auditFormat === 'json' ? 'json' : auditFormat === 'markdown' ? 'markdown' : 'text'}
+                    text={
+                      auditFormat === 'json'
+                        ? auditBundleText || '{}'
+                        : auditFormat === 'slack'
+                          ? formatSlackDigest({ projectKey, findings: filteredFindings, score: rawScore })
+                          : auditFormat === 'csv'
+                            ? formatAuditCsv(filteredFindings)
+                            : formatAuditMarkdown({
+                                projectKey,
+                                score: rawScore,
+                                lastScanAt: overview?.lastScanAt,
+                                findings: filteredFindings,
+                                ledgerIntegrity: overview?.ledgerIntegrity,
+                                filtered: hasActiveFilters,
+                              })
+                    }
+                  />
                 )}
-                <CodeBlock
-                  language={auditFormat === 'csv' ? 'text' : 'markdown'}
-                  text={
-                    auditFormat === 'csv'
-                      ? formatAuditCsv(filteredFindings)
-                      : formatAuditMarkdown({
-                          projectKey,
-                          score: rawScore,
-                          lastScanAt: overview?.lastScanAt,
-                          findings: filteredFindings,
-                          ledgerIntegrity: overview?.ledgerIntegrity,
-                        })
-                  }
-                />
               </Stack>
             </ModalBody>
             <ModalFooter>

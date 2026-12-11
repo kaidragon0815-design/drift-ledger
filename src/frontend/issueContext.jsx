@@ -3,15 +3,18 @@
  * "versions behind" for this issue. One getIssueTrace call; same skeleton as the issue panel.
  * Created 2026-12-06.
  */
-import React from 'react';
-import ForgeReconciler, { Box, Inline, Link, Lozenge, SectionMessage, Stack, Text, useProductContext } from '@forge/react';
+import React, { useState } from 'react';
+import ForgeReconciler, { Box, Button, Inline, Link, Lozenge, SectionMessage, Stack, Text, useProductContext } from '@forge/react';
+import { invoke } from '@forge/bridge';
 import { TraceSkeleton, useIssueTrace } from './issueTrace.jsx';
-import { notionPageUrl, severityCounts, truncateText, versionsBehindView } from './helpers.jsx';
+import { errorMessage, notionPageUrl, severityCounts, truncateText, versionsBehindView } from './helpers.jsx';
 
 function IssueContextApp() {
   const context = useProductContext();
   const issueKey = context?.extension?.issue?.key || null;
-  const { trace, loading, error } = useIssueTrace(issueKey);
+  const { trace, loading, error, reload } = useIssueTrace(issueKey);
+  const [linkingQuick, setLinkingQuick] = useState(false);
+  const [quickErr, setQuickErr] = useState(null);
 
   if (!context || (issueKey && loading)) return <TraceSkeleton issueKey={issueKey} compact />;
 
@@ -42,6 +45,22 @@ function IssueContextApp() {
   const openFindingsCount = findings.filter((f) => (f?.status || 'open') === 'open').length;
   const acknowledgedCount = findings.filter((f) => f?.status === 'acknowledged').length;
   const isFullySynced = Boolean(requirement?.id) && versionsBehind === 0 && openFindingsCount === 0 && acknowledgedCount === 0;
+  const suggested = trace?.suggestedRequirement || null;
+  const canEditIssues = Boolean(trace?.permissions?.editIssues);
+
+  const handleQuickLink = async () => {
+    if (!issueKey || !suggested?.id || linkingQuick) return;
+    setLinkingQuick(true);
+    setQuickErr(null);
+    try {
+      await invoke('linkRequirement', { issueKey, requirementId: suggested.id });
+      await reload({ force: true, silent: true });
+    } catch (e) {
+      setQuickErr(errorMessage(e, 'Could not link requirement.'));
+    } finally {
+      setLinkingQuick(false);
+    }
+  };
 
   return (
     <Stack space="space.100">
@@ -96,6 +115,25 @@ function IssueContextApp() {
             <Text size="small" color="color.text.subtle">
               Source: Confluence
             </Text>
+          ) : null}
+        </Stack>
+      ) : null}
+      {linkStatus === 'unlinked' && suggested ? (
+        <Stack space="space.075">
+          <Text size="small" weight="medium">
+            {`Suggested match: ${suggested.id} — ${truncateText(suggested.title || '', 36)}`}
+          </Text>
+          {quickErr ? (
+            <Text size="small" color="color.text.danger">
+              {quickErr}
+            </Text>
+          ) : null}
+          {canEditIssues ? (
+            <Box>
+              <Button appearance="primary" spacing="compact" isDisabled={linkingQuick} onClick={handleQuickLink}>
+                {linkingQuick ? 'Linking...' : `Link ${suggested.id}`}
+              </Button>
+            </Box>
           ) : null}
         </Stack>
       ) : null}

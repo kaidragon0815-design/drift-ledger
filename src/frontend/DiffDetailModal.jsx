@@ -72,11 +72,12 @@ function renderDiffValue(val) {
   );
 }
 
-export function DiffDetailModal({ finding, isPreviewMode = false, onClose, onAcknowledge, onCreateFix }) {
+export function DiffDetailModal({ finding, isPreviewMode = false, onClose, onAcknowledge, onCreateFix, onRebaseline }) {
   const risk = finding ? reworkRiskHint(finding.pack, finding.severity) : null;
   const exposure = finding ? estimateReworkExposure(finding) : null;
   const rows = finding ? structuredEvidenceRows(finding.evidence) : [];
   const ackButtonLabel = finding?.status === 'acknowledged' || finding?.note ? 'Edit note' : 'Acknowledge';
+  const hasPolarityFlip = rows.some((r) => r.wordDiff && r.wordDiff.polarityFlip);
 
   return (
     <ModalTransition>
@@ -138,7 +139,22 @@ export function DiffDetailModal({ finding, isPreviewMode = false, onClose, onAck
 
               {finding.note ? (
                 <SectionMessage appearance="information" title="Acknowledgement note">
-                  <Text>{finding.note}</Text>
+                  <Stack space="space.025">
+                    <Text>{finding.note}</Text>
+                    {finding.expiresAt ? (
+                      <Text size="small" color="color.text.subtle">
+                        {`Expires: ${String(finding.expiresAt).slice(0, 10)}`}
+                      </Text>
+                    ) : null}
+                  </Stack>
+                </SectionMessage>
+              ) : null}
+
+              {hasPolarityFlip ? (
+                <SectionMessage appearance="warning" title="Requirement negation / polarity flip detected">
+                  <Text size="small">
+                    Wording between the prior baseline and current requirement flipped negation keywords (e.g. excluded/included, supported/not supported). Inspect carefully before shipping.
+                  </Text>
                 </SectionMessage>
               ) : null}
 
@@ -235,7 +251,7 @@ export function DiffDetailModal({ finding, isPreviewMode = false, onClose, onAck
             ) : null}
             {!isPreviewMode && onCreateFix && !finding.fixIssueKey ? (
               <Button
-                appearance="primary"
+                appearance="default"
                 onClick={() => {
                   const f = finding;
                   onClose();
@@ -243,6 +259,18 @@ export function DiffDetailModal({ finding, isPreviewMode = false, onClose, onAck
                 }}
               >
                 Create fix task
+              </Button>
+            ) : null}
+            {!isPreviewMode && onRebaseline && finding.workItemKey && finding.requirementId ? (
+              <Button
+                appearance="primary"
+                onClick={() => {
+                  const f = finding;
+                  onClose();
+                  onRebaseline(f);
+                }}
+              >
+                Accept &amp; re-baseline
               </Button>
             ) : null}
           </ModalFooter>

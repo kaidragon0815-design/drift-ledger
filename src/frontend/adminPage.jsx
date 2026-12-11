@@ -72,6 +72,8 @@ function AdminPageApp() {
   const [savingPolicy, setSavingPolicy] = useState(false);
   const [policyError, setPolicyError] = useState(null);
   const [autoscanHealth, setAutoscanHealth] = useState(null);
+  const [portfolio, setPortfolio] = useState(null);
+  const [deletionAudit, setDeletionAudit] = useState([]);
 
   // Token input — intentionally never prefilled and always cleared after save.
   const [tokenInput, setTokenInput] = useState('');
@@ -107,6 +109,12 @@ function AdminPageApp() {
       }
       setAllowedProjectsInput(Array.isArray(res?.defaults?.allowedProjects) ? res.defaults.allowedProjects.join(', ') : '');
       setAutoscanHealth(res?.autoscanHealth || null);
+      const [pRes, logRes] = await Promise.all([
+        invoke('getPortfolioSummary', {}).catch(() => null),
+        invoke('getSiteAuditLog', {}).catch(() => null),
+      ]);
+      if (pRes) setPortfolio(pRes);
+      if (logRes && Array.isArray(logRes.deletions)) setDeletionAudit(logRes.deletions);
     } catch (err) {
       setLoadError(errorMessage(err, 'Failed to load Drift Ledger admin settings.'));
     } finally {
@@ -541,6 +549,66 @@ function AdminPageApp() {
               ) : (
                 <Text size="small" color="color.text.subtle">
                   No background scan failures recorded.
+                </Text>
+              )}
+            </Stack>
+          </Box>
+          <Box xcss={cardStyle}>
+            <Stack space="space.150">
+              <Inline spread="space-between" alignBlock="center" shouldWrap>
+                <Heading size="medium">Cross-project portfolio risk &amp; MTTR</Heading>
+                {portfolio ? (
+                  <Inline space="space.075">
+                    <Lozenge appearance={portfolio.totalOpenHigh > 0 ? 'removed' : 'success'}>
+                      {`${portfolio.totalOpenHigh || 0} High risks across ${portfolio.totalProjects || 0} project(s)`}
+                    </Lozenge>
+                    {portfolio.totalExpiringSoon > 0 ? (
+                      <Lozenge appearance="moved">{`${portfolio.totalExpiringSoon} Ack expiring ≤7d`}</Lozenge>
+                    ) : null}
+                  </Inline>
+                ) : null}
+              </Inline>
+              {portfolio && Array.isArray(portfolio.projects) && portfolio.projects.length > 0 ? (
+                <Stack space="space.100">
+                  {portfolio.projects.map((p) => (
+                    <Box key={`port-${p.projectKey}`} xcss={subSectionStyle}>
+                      <Inline spread="space-between" alignBlock="center" shouldWrap>
+                        <Inline space="space.100" alignBlock="center" shouldWrap>
+                          <Lozenge appearance="inprogress">{p.projectKey}</Lozenge>
+                          <Lozenge appearance={p.scoreValue >= 80 ? 'success' : p.scoreValue >= 50 ? 'moved' : 'removed'}>
+                            {`${p.scoreValue}/100`}
+                          </Lozenge>
+                          <Text size="small">{`High: ${p.openHigh || 0} · Open: ${p.openTotal || 0} · Avg age: ${p.avgOpenDays || 0}d`}</Text>
+                        </Inline>
+                        <Text size="small" color="color.text.subtle">
+                          {p.lastScanAt ? `Scanned ${formatTimestamp(p.lastScanAt)}` : '—'}
+                        </Text>
+                      </Inline>
+                    </Box>
+                  ))}
+                </Stack>
+              ) : (
+                <Text size="small" color="color.text.subtle">
+                  Run scans across projects to populate executive risk &amp; drift MTTR metrics.
+                </Text>
+              )}
+            </Stack>
+          </Box>
+
+          <Box xcss={cardStyle}>
+            <Stack space="space.150">
+              <Heading size="medium">Immutable deletion audit log</Heading>
+              {deletionAudit.length > 0 ? (
+                <Stack space="space.075">
+                  {deletionAudit.slice(0, 10).map((d, idx) => (
+                    <Text key={`del-audit-${idx}`} size="small">
+                      {`${formatTimestamp(d.at) || d.at} — ${d.projectKey} cleared (${d.deletedEntries || 0} entries, headHash: ${d.deletedHeadHash ? `${d.deletedHeadHash.slice(0, 12)}…` : 'none'}) by ${d.by || 'admin'}`}
+                    </Text>
+                  ))}
+                </Stack>
+              ) : (
+                <Text size="small" color="color.text.subtle">
+                  No project ledger deletions recorded on this site.
                 </Text>
               )}
             </Stack>

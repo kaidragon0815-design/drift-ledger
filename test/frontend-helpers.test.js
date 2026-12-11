@@ -134,11 +134,17 @@ test('issue panel and issue context: one getIssueTrace call on load, no other re
   assert.equal([...shared.matchAll(/invoke\(/g)].length, 1);
   assert.match(shared, /inflight/);
   const ctx = fs.readFileSync(path.join(dir, 'issueContext.jsx'), 'utf8');
-  assert.ok(!/invoke\(/.test(ctx), 'issue context only uses the shared hook');
+  assert.match(ctx, /useIssueTrace\(issueKey\)/);
+  assert.ok(!/useEffect\(/.test(ctx), 'issue context must not trigger extra effects on load');
+  assert.deepEqual(
+    [...ctx.matchAll(/invoke\('([A-Za-z]+)'/g)].map((m) => m[1]).sort(),
+    ['linkRequirement'],
+    'issue context only invokes user-triggered quick link (getIssueTrace comes from useIssueTrace)',
+  );
   const panel = fs.readFileSync(path.join(dir, 'issuePanel.jsx'), 'utf8');
   assert.deepEqual(
     [...panel.matchAll(/invoke\('([A-Za-z]+)'/g)].map((m) => m[1]).sort(),
-    ['acknowledgeFinding', 'createFixTask', 'linkRequirement'],
+    ['acknowledgeFinding', 'createFixTask', 'linkRequirement', 'markNoReq', 'refreshSingleRequirement', 'unlinkRequirement'],
     'panel only invokes user-action resolvers (getIssueTrace comes from useIssueTrace)',
   );
   assert.match(panel, /useIssueTrace\(issueKey\)/);
