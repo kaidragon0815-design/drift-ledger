@@ -3,7 +3,7 @@
 
 > **An append-only, evidence-backed ledger of where Jira work items have drifted from the requirement they were built against — 100% deterministic, zero AI guesswork.**
 
-Built on **Atlassian Forge** (`v3.7.0`, MIT License) for **Codegeist 2026** (Category: *Apps for Business Teams*).
+Built on **Atlassian Forge** (`v3.7.1`, MIT License) for **Codegeist 2026** (Category: *Apps for Business Teams*).
 
 ---
 

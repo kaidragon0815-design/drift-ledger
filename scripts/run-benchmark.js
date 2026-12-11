@@ -40,10 +40,12 @@ function runBenchmark() {
       acceptance: ['Must match latest brief terms'],
     });
   }
+  const cleanItems = [];
+  const driftedItems = [];
   for (let j = 0; j < 200; j += 1) {
     const reqId = `REQ-${String((j % 100) + 1).padStart(3, '0')}`;
-    const drifted = j % 2 === 0;
-    items.push({
+    const drifted = (Math.floor(j / 4) + j) % 2 === 0;
+    const item = {
       key: `DL-${j + 1}`,
       summary: `Work item ${j + 1}`,
       status: 'In Progress',
@@ -54,15 +56,24 @@ function runBenchmark() {
         capturedAt: '2026-12-01T00:00:00Z',
         acceptance: ['Must match latest brief terms'],
         fields: drifted
-          ? { discountPct: '20%', offerPrice: '1280', tolerance: '0.1 mm', approvedProofVersion: 'v3', termsVersion: '2026-Q3' }
-          : { discountPct: '25%', offerPrice: 'TWD 1,200', tolerance: '50 um', approvedProofVersion: 'v4', termsVersion: '2026-Q4' },
+          ? { discountPct: '20%', offerPrice: '1280', tolerance: '±0.10 mm', approvedProofVersion: 'v3', termsVersion: '2026-Q3' }
+          : { discountPct: '25%', offerPrice: 'TWD 1,200', tolerance: '±50 um', approvedProofVersion: 'v4', termsVersion: '2026-Q4' },
       },
-    });
+    };
+    items.push(item);
+    if (drifted) driftedItems.push(item);
+    else cleanItems.push(item);
   }
 
   const t0 = performance.now();
   const scanRes = engine.scan({ requirements, workItems: items, packs, now: '2026-12-12T00:00:00Z' });
   const engineMs = Math.round((performance.now() - t0) * 100) / 100;
+
+  // Verify 0 cosmetic false positives on equivalent items and detection across all 4 packs
+  const equivRes = engine.scan({ requirements, workItems: cleanItems, packs, now: '2026-12-12T00:00:00Z' });
+  const zeroFalsePositives = equivRes.findings.length === 0;
+  const detectedPacks = new Set(scanRes.findings.map((f) => f && f.pack).filter(Boolean));
+  const allFourPacksDetected = packs.every((p) => detectedPacks.has(p));
 
   // 2. Cryptographic dual-digest + HMAC ledger applyScan + offline tamper test (200 findings)
   const hmacKey = '0123456789abcdef'.repeat(4);
@@ -94,6 +105,8 @@ function runBenchmark() {
     const ok =
       engineMs < 500 &&
       scanRes.findings.length > 0 &&
+      zeroFalsePositives &&
+      allFourPacksDetected &&
       cleanVerify.ok === true &&
       tamperVerify.ok === false &&
       rovo.ok === true &&
@@ -110,6 +123,8 @@ function runBenchmark() {
         workItems: items.length,
         packs: packs.length,
         findingsGenerated: scanRes.findings.length,
+        zeroFalsePositives,
+        allFourPacksDetected,
         engineMs,
       },
       ledgerSecurity: {

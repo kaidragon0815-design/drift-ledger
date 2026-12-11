@@ -1,7 +1,7 @@
 <!-- Drift Ledger — 10-minute judge path. Created 2026-12-06. -->
 # Drift Ledger: the 10-minute judge path
 
-**Drift Ledger** (`v3.7.0`, MIT License) spots Jira work that drifts from the requirement it was built against. Each finding records exact evidence: field, built-against value, now-required value, when, who, and the source. The checks are 100% deterministic rules, with zero AI guessing, kept in a tamper-evident dual-digest + secret-HMAC hash-chained ledger (verifiable offline via `node scripts/verify-bundle.js` and `npm run benchmark`) and enforced right inside Jira Workflow Ship Gates.
+**Drift Ledger** (`v3.7.1`, MIT License) spots Jira work that drifts from the requirement it was built against. Each finding records exact evidence: field, built-against value, now-required value, when, who, and the source. The checks are 100% deterministic rules, with zero AI guessing, kept in a tamper-evident dual-digest + secret-HMAC hash-chained ledger (verifiable offline via `node scripts/verify-bundle.js` and `npm run benchmark`) and enforced right inside Jira Workflow Ship Gates.
 
 You need a Jira Cloud site with the app installed and a **team-managed Scrum project** (e.g. key `DL`). Steps marked *(admin)* need a Jira administrator or project administrator.
 

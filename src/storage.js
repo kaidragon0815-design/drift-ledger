@@ -755,7 +755,7 @@ function normalizeReqHistIndex(v) {
     for (const [id, n] of Object.entries(v.seen)) seen[id] = Number.isInteger(n) ? n : 0;
     return { v: 2, scan: Number.isInteger(v.scan) ? v.scan : 0, seen };
   }
-  return { v: 2, scan: 0, seen: {} };
+  return { v: 2, scan: 0, seen: Object.create(null) };
 }
 
 function reqHistKey(projectKey, reqId) {

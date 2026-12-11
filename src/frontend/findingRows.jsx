@@ -305,8 +305,8 @@ export function buildFindingRows({
             <Stack space="space.050">
               <Text weight="medium">
                 {group.requirementId
-                  ? group.requirementTitle
-                    ? `${group.requirementId} — ${group.requirementTitle}`
+                  ? group.requirementTitle || reqTitles[group.requirementId]
+                    ? `${group.requirementId} — ${group.requirementTitle || reqTitles[group.requirementId]}`
                     : group.requirementId
                   : '—'}
               </Text>

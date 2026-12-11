@@ -1436,7 +1436,7 @@ function ProjectPageApp() {
                             <Text size="small">Checking work items against requirements...</Text>
                           </Inline>
                         ) : null}
-                        <Button appearance="subtle" onClick={() => setAuditModalOpen(true)}>
+                        <Button appearance="subtle" onClick={() => { setAuditBundleText(''); setAuditFormat('markdown'); setAuditModalOpen(true); }}>
                           Export audit report
                         </Button>
                       </Inline>

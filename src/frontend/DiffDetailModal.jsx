@@ -27,6 +27,7 @@ import {
   findingStatusAppearance,
   findingStatusLabel,
   formatRuleLabel,
+  isWorkItemDone,
   packShortLabel,
   reworkRiskHint,
   severityAppearance,
@@ -223,13 +224,7 @@ export function DiffDetailModal({ finding, isPreviewMode = false, onClose, onAck
                     ) : null}
                     <Inline space="space.100" alignBlock="center" shouldWrap>
                       {finding.workItemStatus ? (
-                        <Lozenge
-                          appearance={
-                            finding.workItemStatusCategory === 'done' || /done|closed|resolved|已完成|已結案|已關閉/i.test(finding.workItemStatus)
-                              ? 'success'
-                              : 'inprogress'
-                          }
-                        >
+                        <Lozenge appearance={isWorkItemDone(finding) ? 'success' : 'inprogress'}>
                           {finding.workItemStatus}
                         </Lozenge>
                       ) : null}

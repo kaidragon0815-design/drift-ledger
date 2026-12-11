@@ -20,7 +20,7 @@ import {
   Textfield,
   xcss,
 } from '@forge/react';
-import { PACK_OPTIONS, truncateText } from './helpers.jsx';
+import { PACK_OPTIONS, parseFieldAliases, truncateText } from './helpers.jsx';
 
 const subSectionStyle = xcss({
   backgroundColor: 'elevation.surface',
@@ -311,15 +311,6 @@ export function SettingsPanel({
                 </Stack>
               </Box>
 
-              <Box xcss={subSectionStyle}>
-                <Stack space="space.050">
-                  <Text weight="semibold">Workflow Ship Gate &amp; Jira Automation ready</Text>
-                  <Text size="small" color="color.text.subtle">
-                    Drift Ledger pre-registers two Jira workflow validators in Project settings &gt; Workflows: &quot;Drift Ledger — Block open high-risk drift&quot; and &quot;Drift Ledger — Strict compliance gate&quot;. Add either validator to your Done/Release transition. Jira Automation rules can also inspect issue.properties[&apos;drift-ledger.status&apos;].
-                  </Text>
-                </Stack>
-              </Box>
-
               <Inline space="space.100" alignBlock="center">
                 <Button type="submit" appearance="primary" isDisabled={!canAdminister || savingConfig}>
                   {savingConfig ? 'Saving...' : 'Save settings'}
@@ -349,7 +340,7 @@ export function SettingsPanel({
             </Inline>
           </Inline>
           <Text size="small" color="color.text.subtle">
-            {`Active column aliases: ${fieldAliasesInput.trim() ? fieldAliasesInput.split(/[,\r\n]+/).filter((x) => x.includes('=')).length : 0} mapping(s). Attach "Drift Ledger — Block open high-risk drift" or "Drift Ledger — Strict compliance gate" via Project settings → Workflows → Done transition → Add validator.`}
+            {`Active column aliases: ${Object.keys(parseFieldAliases(fieldAliasesInput)).length} mapping(s). Attach pre-registered workflow validators ("Drift Ledger — Block open high-risk drift" or "Drift Ledger — Strict compliance gate") via Project settings → Workflows → Done transition → Add validator. Jira Automation can also inspect issue.properties['drift-ledger.status'].`}
           </Text>
         </Stack>
       </Box>

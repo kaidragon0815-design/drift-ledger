@@ -457,10 +457,15 @@ function createService(deps = {}) {
     const token = dbIds.length && notionAllowed ? await notionAuth.resolveToken() : null;
     const notionWanted = dbIds.length > 0 && notionAllowed && Boolean(token);
     const useSharedSourceCache = background && typeof store.getSourceCache === 'function' && typeof store.setSourceCache === 'function';
+    const rawPrefixPart = reqIdPrefixes.join('-');
+    const prefixPart =
+      rawPrefixPart.length <= 48
+        ? rawPrefixPart
+        : `p${crypto.createHash('sha256').update(rawPrefixPart).digest('hex').slice(0, 12)}`;
     const fieldAliases = config.fieldAliases || null;
     const aliasSig = fieldAliases ? Object.entries(fieldAliases).map(([k, v]) => `${k}=${v}`).sort().join(';') : '';
     const aliasHash = aliasSig ? crypto.createHash('sha256').update(aliasSig).digest('hex').slice(0, 12) : '';
-    const prefixSig = `${reqIdPrefixes.join(',')}${aliasHash ? `:a${aliasHash}` : ''}`;
+    const prefixSig = `${prefixPart}${aliasHash ? `:a${aliasHash}` : ''}`;
     const fetchConfluencePageCached = async (pageId) => {
       const ck = `conf:${pageId}:${prefixSig}`;
       if (useSharedSourceCache) {
