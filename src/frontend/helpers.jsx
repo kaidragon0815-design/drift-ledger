@@ -817,23 +817,56 @@ export function extractWordDiff(oldVal, newVal) {
   };
 }
 
-/** Parse currency, percentages, plain numbers, and mm/μm engineering tolerances into comparable floats. */
+const CURRENCY_ALIAS = Object.freeze({
+  'NT$': 'TWD',
+  NTD: 'TWD',
+  TWD: 'TWD',
+  'US$': 'USD',
+  USD: 'USD',
+  'HK$': 'HKD',
+  HKD: 'HKD',
+  'S$': 'SGD',
+  SGD: 'SGD',
+  'A$': 'AUD',
+  AUD: 'AUD',
+  'CA$': 'CAD',
+  CAD: 'CAD',
+  'JP¥': 'JPY',
+  '¥': 'JPY',
+  JPY: 'JPY',
+  '€': 'EUR',
+  EUR: 'EUR',
+  '£': 'GBP',
+  GBP: 'GBP',
+});
+
+/** Parse currency, percentages, plain numbers, and mm/μm/mil/in engineering tolerances into comparable floats. */
 export function parseQuantitativeValue(raw) {
   if (typeof raw === 'number') return Number.isFinite(raw) ? { value: raw, unit: '', currency: '' } : null;
   const s = String(raw == null ? '' : raw).normalize('NFC').trim();
   if (!s) return null;
-  const tol = /^(±|\+\/-)?\s*(\d+(?:\.\d+)?)\s*(mm|μm|um|cm)$/i.exec(s);
+  const tol = /^(±|\+\/-)?\s*(\d+(?:\.\d+)?)\s*(mm|μm|um|cm|mil|in)$/i.exec(s);
   if (tol) {
     const val = Number(tol[2]);
     if (!Number.isFinite(val)) return null;
     const unit = tol[3].toLowerCase();
-    const mm = unit === 'cm' ? val * 10 : unit === 'um' || unit === 'μm' ? val / 1000 : val;
+    const mm =
+      unit === 'in'
+        ? val * 25.4
+        : unit === 'mil'
+          ? val * 0.0254
+          : unit === 'cm'
+            ? val * 10
+            : unit === 'um' || unit === 'μm'
+              ? val / 1000
+              : val;
     return { value: Number(mm.toFixed(6)), unit: 'mm', currency: '', isTolerance: Boolean(tol[1]) };
   }
-  const curMatch = /\b(TWD|USD|EUR|JPY|HKD|GBP)\b|NT\$|US\$|HK\$|[$€¥£]/i.exec(s);
-  const currency = curMatch ? curMatch[0].toUpperCase() : '';
+  const curMatch = /\b(TWD|NTD|USD|EUR|JPY|HKD|GBP|SGD|AUD|CAD)\b|NT\$|US\$|HK\$|CA\$|S\$|A\$|JP¥|[$€¥£]/i.exec(s);
+  const rawCur = curMatch ? curMatch[0].toUpperCase() : '';
+  const currency = CURRENCY_ALIAS[rawCur] || rawCur;
   const cleaned = s
-    .replace(/(?:NT\$|US\$|HK\$|TWD|USD|EUR|JPY|HKD|GBP|[$€¥£,])/gi, '')
+    .replace(/(?:NT\$|US\$|HK\$|CA\$|S\$|A\$|JP¥|TWD|NTD|USD|EUR|JPY|HKD|GBP|SGD|AUD|CAD|[$€¥£,])/gi, '')
     .replace(/%$/, '')
     .trim();
   if (!/^-?\d+(?:\.\d+)?$/.test(cleaned)) return null;

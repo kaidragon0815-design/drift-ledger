@@ -8,6 +8,35 @@ const crypto = require('node:crypto');
 
 const HMAC_SECRET_KEY = 'ledger:hmac-key';
 
+function timingSafeHexEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length || bufA.length === 0) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function stableJson(val) {
+  if (val === null || typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) return `[${val.map((x) => (x === undefined ? 'null' : stableJson(x))).join(',')}]`;
+  const keys = Object.keys(val)
+    .filter((k) => val[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(val[k])}`).join(',')}}`;
+}
+
+function computeSnapshotHmac(hmacKey, payload) {
+  if (!hmacKey || !payload || typeof payload !== 'object') return null;
+  return crypto.createHmac('sha256', String(hmacKey)).update(stableJson(payload)).digest('hex');
+}
+
+function verifySnapshotHmac(hmacKey, payload, snapHmac) {
+  if (!hmacKey) return true;
+  if (!snapHmac || typeof snapHmac !== 'string') return false;
+  const expected = computeSnapshotHmac(hmacKey, payload);
+  return timingSafeHexEqual(snapHmac, expected);
+}
+
 /** Read existing site HMAC key without writing (strictly read-only for GET resolvers/actions). */
 async function readSiteHmacKey(store) {
   if (!store || typeof store.getSecret !== 'function') return null;
@@ -77,10 +106,13 @@ async function recordSiteDeletionAudit(store, record, hmacKey = null) {
   return entry;
 }
 
-function verifyDeletionAuditLog(entries, hmacKey = null) {
+function verifyDeletionAuditLog(entries, hmacKey = null, { allowUnsignedHmac = false } = {}) {
   const list = Array.isArray(entries) ? entries : [];
-  if (!list.length) return { verified: true, count: 0, reason: null };
+  if (!list.length) return { verified: true, count: 0, hmacVerifiedCount: 0, reason: null };
   let expectedPrev = null;
+  let seenHmac = false;
+  let hmacVerifiedCount = 0;
+  let firstUnsignedIndex = -1;
   for (let i = 0; i < list.length; i += 1) {
     const e = list[i];
     if (!e || typeof e !== 'object' || !e.digest) {
@@ -97,21 +129,38 @@ function verifyDeletionAuditLog(entries, hmacKey = null) {
       prevDigest: e.prevDigest || null,
     };
     const expectedDigest = crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
-    if (e.digest !== expectedDigest) {
+    if (!timingSafeHexEqual(e.digest, expectedDigest)) {
       return { verified: false, count: list.length, brokenAtIndex: i, reason: `Deletion audit digest mismatch at index ${i}` };
     }
     if (i > 0 && expectedPrev && e.prevDigest !== expectedPrev) {
       return { verified: false, count: list.length, brokenAtIndex: i, reason: `Broken deletion audit chain at index ${i}` };
     }
-    if (hmacKey && e.hmacPrefix) {
-      const expectedPrefix = crypto.createHmac('sha256', String(hmacKey)).update(e.digest).digest('hex').slice(0, 16);
-      if (e.hmacPrefix !== expectedPrefix) {
-        return { verified: false, count: list.length, brokenAtIndex: i, reason: `Deletion audit HMAC mismatch at index ${i}` };
+    if (e.hmacPrefix) {
+      seenHmac = true;
+      if (hmacKey) {
+        const expectedPrefix = crypto.createHmac('sha256', String(hmacKey)).update(e.digest).digest('hex').slice(0, 16);
+        if (!timingSafeHexEqual(e.hmacPrefix, expectedPrefix)) {
+          return { verified: false, count: list.length, brokenAtIndex: i, reason: `Deletion audit HMAC mismatch at index ${i}` };
+        }
+        hmacVerifiedCount += 1;
+      }
+    } else {
+      if (firstUnsignedIndex === -1) firstUnsignedIndex = i;
+      if (seenHmac) {
+        return { verified: false, count: list.length, brokenAtIndex: i, reason: `Deletion audit HMAC stripped at index ${i}` };
       }
     }
     expectedPrev = e.digest;
   }
-  return { verified: true, count: list.length, reason: null };
+  if (hmacKey && !allowUnsignedHmac && hmacVerifiedCount < list.length) {
+    return {
+      verified: false,
+      count: list.length,
+      brokenAtIndex: firstUnsignedIndex >= 0 ? firstUnsignedIndex : 0,
+      reason: 'Deletion audit HMAC missing while site HMAC key is active',
+    };
+  }
+  return { verified: true, count: list.length, hmacVerifiedCount, reason: null };
 }
 
 async function getSiteDeletionAudit(store) {
@@ -152,4 +201,6 @@ module.exports = {
   verifyDeletionAuditLog,
   getSiteDeletionAudit,
   buildOfflineAuditBundle,
+  computeSnapshotHmac,
+  verifySnapshotHmac,
 };

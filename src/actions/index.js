@@ -232,7 +232,9 @@ async function acknowledgeDrift(payload, runtimeContext) {
       ...(typeof payload?.expiresAt === 'string' && payload.expiresAt.trim() ? { expiresAt: payload.expiresAt.trim().slice(0, 40) } : {}),
     };
     if (!isConfirmed(payload)) {
-      return confirmationRequest('acknowledge-drift', args);
+      const s = svc();
+      const preview = typeof s.previewAcknowledgeFinding === 'function' ? await s.previewAcknowledgeFinding(args) : args;
+      return confirmationRequest('acknowledge-drift', preview);
     }
     return svc().acknowledgeFinding(args, { by: accountId(payload, runtimeContext) });
   });

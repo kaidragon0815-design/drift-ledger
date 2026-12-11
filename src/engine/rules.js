@@ -14,9 +14,8 @@ const hasOwn = (obj, k) => Boolean(obj) && Object.prototype.hasOwnProperty.call(
 function isFileField(fieldKey, val) {
   if (!fieldKey || typeof fieldKey !== 'string') return false;
   if (!/(file|attachment|dieline|cad|圖檔|附件)$/i.test(fieldKey)) return false;
-  const raw = Array.isArray(val) ? val[0] : val;
-  if (!raw || typeof raw !== 'string') return false;
-  return /\.[a-z0-9]{1,8}(?:$|\?)/i.test(raw) || /\//.test(raw);
+  const list = Array.isArray(val) ? val : [val];
+  return list.some((v) => typeof v === 'string' && (/\.[a-z0-9]{1,8}(?:$|\?)/i.test(v) || /\//.test(v)));
 }
 
 const REJECTED_FILE_TOKEN_RE = /(?:^|[-_.\s])(draft|wip|temp|old|rejected|unapproved)(?:$|[-_.\s])/i;

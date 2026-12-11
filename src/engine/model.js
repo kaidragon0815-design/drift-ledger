@@ -64,13 +64,34 @@ function normalizeValue(value) {
     const n = Number(pct[1]);
     if (Number.isFinite(n)) return Object.is(n, -0) ? '0' : String(n);
   }
-  // Equivalent length/tolerance units (e.g. "0.05 mm" === "50 um" === "50 μm", "±0.05 mm" === "±50 μm").
-  const tol = /^(±|\+\/-)?\s*(\d+(?:\.\d+)?)\s*(mm|μm|um|cm)$/i.exec(s);
+  // Equivalent length/tolerance units (symmetric + asymmetric, metric + imperial mil/in).
+  const toMm = (num, unitRaw) => {
+    const u = String(unitRaw || '').toLowerCase();
+    if (u === 'in') return num * 25.4;
+    if (u === 'mil') return num * 0.0254;
+    if (u === 'cm') return num * 10;
+    if (u === 'um' || u === 'μm') return num / 1000;
+    return num;
+  };
+  const asymTol = /^([+-]\s*\d+(?:\.\d+)?)\s*(mm|μm|um|cm|mil|in)?\s*\/\s*([+-]\s*\d+(?:\.\d+)?)\s*(mm|μm|um|cm|mil|in)$/i.exec(s);
+  if (asymTol) {
+    const v1 = Number(asymTol[1].replace(/\s+/g, ''));
+    const v2 = Number(asymTol[3].replace(/\s+/g, ''));
+    if (Number.isFinite(v1) && Number.isFinite(v2)) {
+      const u2 = asymTol[4].toLowerCase();
+      const u1 = asymTol[2] ? asymTol[2].toLowerCase() : u2;
+      const fmt = (n) => {
+        const clean = Number(n.toFixed(6));
+        return clean > 0 ? `+${clean}` : Object.is(clean, -0) ? '0' : String(clean);
+      };
+      return `${fmt(toMm(v1, u1))}/${fmt(toMm(v2, u2))}mm`;
+    }
+  }
+  const tol = /^(±|\+\/-)?\s*(\d+(?:\.\d+)?)\s*(mm|μm|um|cm|mil|in)$/i.exec(s);
   if (tol) {
     const val = Number(tol[2]);
     if (Number.isFinite(val)) {
-      const unit = tol[3].toLowerCase();
-      const mmVal = unit === 'cm' ? val * 10 : unit === 'um' || unit === 'μm' ? val / 1000 : val;
+      const mmVal = toMm(val, tol[3]);
       const prefix = tol[1] ? '±' : '';
       const normNum = Number(mmVal.toFixed(6));
       return `${prefix}${normNum}mm`;

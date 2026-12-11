@@ -1038,6 +1038,7 @@ test('v3.3.2 O(1) hot ledger snapshots, 11/11 CAS rebase, atomic link write, emp
     jira,
     confluence: { fetchRequirementsFromPage: async () => reqs },
     clock: () => clockIso,
+    nowMs: () => Date.parse(clockIso),
   });
   await svc1.saveConfig({ projectKey: 'HOT', confluencePageIds: ['1001'], packs: ['campaign'], autoScan: true });
   const scanRes = await svc1.runScan({ projectKey: 'HOT' });
@@ -1062,6 +1063,7 @@ test('v3.3.2 O(1) hot ledger snapshots, 11/11 CAS rebase, atomic link write, emp
     jira,
     confluence: { fetchRequirementsFromPage: async () => reqs },
     clock: () => clockIso,
+    nowMs: () => Date.parse(clockIso),
   });
   const ovWarm = await svcWarm.getOverview({ projectKey: 'HOT' });
   const trWarm = await svcWarm.getIssueTrace({ issueKey: 'HOT-1' });

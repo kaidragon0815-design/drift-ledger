@@ -25,7 +25,17 @@ const { scoreFindings, trend } = require('./engine/health');
 const { observeVersion, withObservedVersion, effectiveEditTime } = require('./engine/history');
 const { compactId } = require('./notionId');
 const { mapLimit } = require('./concurrency');
-const { ensureSiteHmacKey, readSiteHmacKey, writeJiraCheckpoint, recordSiteDeletionAudit, verifyDeletionAuditLog, getSiteDeletionAudit, buildOfflineAuditBundle } = require('./auditAnchor');
+const {
+  ensureSiteHmacKey,
+  readSiteHmacKey,
+  writeJiraCheckpoint,
+  recordSiteDeletionAudit,
+  verifyDeletionAuditLog,
+  getSiteDeletionAudit,
+  buildOfflineAuditBundle,
+  computeSnapshotHmac,
+  verifySnapshotHmac,
+} = require('./auditAnchor');
 const { detectRequirementMatches } = require('./services/matching');
 
 const FINDING_ID_RE = /^F-[0-9a-f]{12}$/;
@@ -241,6 +251,8 @@ function computeShipGate(findingsList) {
   let openLow = 0;
   let acknowledged = 0;
   let earliestAckExpiresAt = null;
+  let earliestHighAckExpiresMs = null;
+  let earliestStrictAckExpiresMs = null;
   let topRule = null;
   for (const f of list) {
     if (!f || f.status === 'resolved') continue;
@@ -248,8 +260,16 @@ function computeShipGate(findingsList) {
       acknowledged += 1;
       if (f.expiresAt) {
         const ms = Date.parse(f.expiresAt);
-        if (!Number.isNaN(ms) && (earliestAckExpiresAt === null || ms < earliestAckExpiresAt)) {
-          earliestAckExpiresAt = ms;
+        if (!Number.isNaN(ms)) {
+          if (earliestAckExpiresAt === null || ms < earliestAckExpiresAt) {
+            earliestAckExpiresAt = ms;
+          }
+          if (f.severity === 'high' && (earliestHighAckExpiresMs === null || ms < earliestHighAckExpiresMs)) {
+            earliestHighAckExpiresMs = ms;
+          }
+          if ((f.severity === 'high' || f.severity === 'medium') && (earliestStrictAckExpiresMs === null || ms < earliestStrictAckExpiresMs)) {
+            earliestStrictAckExpiresMs = ms;
+          }
         }
       }
       continue;
@@ -263,6 +283,8 @@ function computeShipGate(findingsList) {
       openLow += 1;
     }
   }
+  const earliestHighAckExpiresAtIso = earliestHighAckExpiresMs !== null ? new Date(earliestHighAckExpiresMs).toISOString() : null;
+  const earliestStrictAckExpiresAtIso = earliestStrictAckExpiresMs !== null ? new Date(earliestStrictAckExpiresMs).toISOString() : null;
   return {
     status: openHigh > 0 ? 'blocked' : openMedium > 0 ? 'strict_blocked' : 'ready',
     blocked: openHigh > 0,
@@ -273,6 +295,8 @@ function computeShipGate(findingsList) {
     acknowledged,
     total: openHigh + openMedium + openLow + acknowledged,
     earliestAckExpiresAt,
+    earliestHighAckExpiresAtIso,
+    earliestStrictAckExpiresAtIso,
     topRule,
     propertyKey: 'drift-ledger.status',
   };
@@ -683,7 +707,7 @@ function createService(deps = {}) {
     const updatedAt = now;
     await mapLimit(keys, 5, async (k) => {
       const gate = computeShipGate(byItem.get(k) || []);
-      const sig = `${gate.status}|${gate.openHigh}|${gate.openMedium}|${gate.openLow}|${gate.acknowledged}|${gate.earliestAckExpiresAt || ''}|${gate.topRule || ''}`;
+      const sig = `${gate.status}|${gate.openHigh}|${gate.openMedium}|${gate.openLow}|${gate.acknowledged}|${gate.earliestAckExpiresAt || ''}|${gate.earliestHighAckExpiresAtIso || ''}|${gate.earliestStrictAckExpiresAtIso || ''}|${gate.topRule || ''}`;
       if (hasSetProp && (keys.length === 1 || prevCache[k] !== sig)) {
         try {
           await client.setDriftStatus(k, {
@@ -695,6 +719,8 @@ function createService(deps = {}) {
             acknowledged: gate.acknowledged,
             total: gate.total,
             earliestAckExpiresAt: gate.earliestAckExpiresAt,
+            earliestHighAckExpiresAtIso: gate.earliestHighAckExpiresAtIso,
+            earliestStrictAckExpiresAtIso: gate.earliestStrictAckExpiresAtIso,
             topRule: gate.topRule,
             updatedAt,
           });
@@ -720,9 +746,9 @@ function createService(deps = {}) {
     return { syncedCount, failedKeys };
   }
 
-  async function buildAndSavePortfolioProject(pk, ledgerEntries, warnings, now) {
+  async function buildAndSavePortfolioProject(pk, ledgerEntries, warnings, now, { stateOverride = null } = {}) {
     if (typeof store.upsertPortfolioProject !== 'function') return;
-    const replayed = engine.replay(ledgerEntries, { now });
+    const replayed = stateOverride || engine.replay(ledgerEntries, { now });
     let openHigh = 0;
     let openTotal = 0;
     let ackExpiringSoon = 0;
@@ -818,17 +844,21 @@ function createService(deps = {}) {
     return map;
   }
 
-  async function persistLedgerSnapshot(pk, entries, { hmacKey = null, lastScanAt = null, now = clock(), warnings = null } = {}) {
+  async function persistLedgerSnapshot(
+    pk,
+    entries,
+    { hmacKey = null, lastScanAt = null, now = clock(), warnings = null, stateOverride = null, integrityOverride = null } = {},
+  ) {
     if (typeof store.setLedgerSnapshot !== 'function') return;
     try {
       if (!entries || !entries.length) {
         await store.setLedgerSnapshot(pk, null);
         return;
       }
-      const replayed = engine.replay(entries, { now });
+      const replayed = stateOverride || engine.replay(entries, { now });
       const activeStates = [...replayed.values()].filter((s) => s && s.status !== 'resolved' && s.finding);
       const snapLast = entries[entries.length - 1];
-      await store.setLedgerSnapshot(pk, {
+      const snapCore = {
         schemaVersion: 1,
         lastSeq: engine.lastSeq ? engine.lastSeq(entries) : entries.reduce((m, e) => Math.max(m, e.seq || 0), 0),
         totalEntries: entries.length,
@@ -836,8 +866,13 @@ function createService(deps = {}) {
         hmacActive: Boolean(hmacKey),
         lastScanAt: lastScanAt || engine.lastScanAt(entries),
         trend: trend(entries),
-        ledgerIntegrity: engine.verifyLedgerIntegrity(entries, { hmacKey }),
+        ledgerIntegrity: integrityOverride || engine.verifyLedgerIntegrity(entries, { hmacKey }),
         activeStates,
+      };
+      const snapHmac = hmacKey ? computeSnapshotHmac(hmacKey, snapCore) : null;
+      await store.setLedgerSnapshot(pk, {
+        ...snapCore,
+        ...(snapHmac ? { snapHmac } : {}),
       });
     } catch (e) {
       if (Array.isArray(warnings)) {
@@ -868,7 +903,25 @@ function createService(deps = {}) {
         snap.hmacActive === Boolean(resolvedHmacKey) &&
         Array.isArray(snap.activeStates) &&
         snap.ledgerIntegrity;
-      if (headMatch) {
+      const hmacValid =
+        !resolvedHmacKey ||
+        (headMatch &&
+          verifySnapshotHmac(
+            resolvedHmacKey,
+            {
+              schemaVersion: snap.schemaVersion,
+              lastSeq: snap.lastSeq,
+              totalEntries: snap.totalEntries,
+              headHash: snap.headHash,
+              hmacActive: snap.hmacActive,
+              lastScanAt: snap.lastScanAt,
+              trend: snap.trend,
+              ledgerIntegrity: snap.ledgerIntegrity,
+              activeStates: snap.activeStates,
+            },
+            snap.snapHmac,
+          ));
+      if (headMatch && hmacValid) {
         return {
           fromSnapshot: true,
           hmacKey: resolvedHmacKey,
@@ -1022,7 +1075,13 @@ function createService(deps = {}) {
         ...blockedInCache,
       ]),
     ];
-    const gateSyncRes = await syncIssueDriftStatuses(pk, syncKeys, latestLedger, config, { background, workItemsByKey });
+    const latestReplay = engine.replay(latestLedger, { now });
+    const latestIntegrity = engine.verifyLedgerIntegrity(latestLedger, { hmacKey });
+    const gateSyncRes = await syncIssueDriftStatuses(pk, syncKeys, latestLedger, config, {
+      background,
+      workItemsByKey,
+      stateOverride: latestReplay,
+    });
     if (gateSyncRes && Array.isArray(gateSyncRes.failedKeys) && gateSyncRes.failedKeys.length > 0) {
       warnings.push(
         `Ship gate sync failed for ${gateSyncRes.failedKeys.length} issue(s): ${gateSyncRes.failedKeys
@@ -1034,8 +1093,15 @@ function createService(deps = {}) {
     if (newEntries.some((e) => e.type !== engine.ENTRY_TYPES.SCAN)) {
       await maybeWriteCheckpoint(pk, config, latestLedger, background ? 'background-scan' : 'manual-scan', actorBy, warnings);
     }
-    await persistLedgerSnapshot(pk, latestLedger, { hmacKey, lastScanAt: now, now, warnings });
-    await buildAndSavePortfolioProject(pk, latestLedger, warnings, now);
+    await persistLedgerSnapshot(pk, latestLedger, {
+      hmacKey,
+      lastScanAt: now,
+      now,
+      warnings,
+      stateOverride: latestReplay,
+      integrityOverride: latestIntegrity,
+    });
+    await buildAndSavePortfolioProject(pk, latestLedger, warnings, now, { stateOverride: latestReplay });
     if (typeof store.setScanStatus === 'function') {
       await store
         .setScanStatus(pk, {
@@ -1545,6 +1611,37 @@ function createService(deps = {}) {
     return { entries: updated, state: state && state.finding ? state : null };
   }
 
+  async function previewAcknowledgeFinding({ projectKey, findingId, workItemKey, note, expiresAt }) {
+    const pk = await authorizeEditIssues(projectKey);
+    const fid = assertFindingId(findingId);
+    if (expiresAt !== undefined && expiresAt !== null && String(expiresAt).trim() !== '' && Number.isNaN(Date.parse(expiresAt))) {
+      throw new Error('Invalid expiry date (expected YYYY-MM-DD or ISO date)');
+    }
+    const now = clock();
+    const fastView = await readLedgerViewFast(pk, { now, fresh: true });
+    let st = fastView.state.get(fid);
+    if (!st && workItemKey) {
+      const key = assertIssueKey(workItemKey);
+      if (projectKeyOf(key) === pk) {
+        const traceRes = await getIssueTrace({ issueKey: key });
+        const matched = (traceRes.findings || []).find((f) => f.id === fid);
+        if (matched) st = { findingId: fid, status: matched.status || 'open', finding: matched };
+      }
+    }
+    if (!st || !st.finding || st.status === 'resolved') {
+      throw new Error(`Finding ${fid} not found or already resolved in project ${pk}.`);
+    }
+    return {
+      projectKey: pk,
+      findingId: fid,
+      workItemKey: st.finding.workItemKey || workItemKey || null,
+      findingTitle: st.finding.title || fid,
+      currentStatus: st.status,
+      ...(note ? { note: String(note).slice(0, 500) } : {}),
+      ...(expiresAt ? { expiresAt: String(expiresAt).slice(0, 40) } : {}),
+    };
+  }
+
   async function acknowledgeFinding({ projectKey, findingId, workItemKey, note, expiresAt, reasonCode }, { by } = {}) {
     const pk = await authorizeEditIssues(projectKey);
     const fid = assertFindingId(findingId);
@@ -1587,6 +1684,7 @@ function createService(deps = {}) {
     const now = clock();
     const cleanNote = note === undefined ? undefined : note === null ? null : String(note).slice(0, 500);
     let touchedItems = new Set();
+    let lastBuiltCount = 0;
     const buildBulkAck = (curEntries) => {
       const localTouched = new Set();
       const batch = [];
@@ -1601,19 +1699,18 @@ function createService(deps = {}) {
         }
       }
       touchedItems = localTouched;
+      lastBuiltCount = batch.length;
       return batch;
     };
     const initialBatch = buildBulkAck(entries);
-    let appliedCount = 0;
     if (initialBatch.length) {
       entries = await store.appendLedger(pk, initialBatch, entries, { hmacKey, rebase: buildBulkAck });
-      appliedCount = touchedItems.size > 0 ? initialBatch.length : 0;
       await persistLedgerSnapshot(pk, entries, { hmacKey, now });
       const config = await getConfig(pk);
       await syncIssueDriftStatuses(pk, [...touchedItems], entries, config, { background: false });
       await maybeWriteCheckpoint(pk, config, entries, 'bulk-acknowledge', by, null);
     }
-    return { ok: true, count: appliedCount };
+    return { ok: true, count: lastBuiltCount };
   }
 
   async function saveConfig({ projectKey, confluencePageIds, notionDatabaseId, notionDatabaseIds, packs, watchedFields, reqIdPrefixes, syncLabels, ignoreOrphans, autoScan, auditCheckpointIssueKey, autoRebaselineOnFixDone }, { by } = {}) {
@@ -2063,7 +2160,7 @@ function createService(deps = {}) {
     const pairRequests = slice
       .map((m) => ({ workItemKey: m.issueKey, req: availableMap.get(m.requirementId), note: `Batch auto-linked (${m.matchedBy})` }))
       .filter((p) => p.req);
-    const { updatedKeys } = await applyBatchSnapshots(pk, pairRequests, { by, reason: 'batch-auto-link', allReqs: availableList, config });
+    const { updatedKeys, failedKeys } = await applyBatchSnapshots(pk, pairRequests, { by, reason: 'batch-auto-link', allReqs: availableList, config });
     const remainingCount = Math.max(0, matches.length - slice.length);
     return {
       ok: true,
@@ -2074,6 +2171,7 @@ function createService(deps = {}) {
       partial: remainingCount > 0,
       matches,
       linked: updatedKeys,
+      ...(failedKeys && failedKeys.length ? { failedKeys } : {}),
     };
   }
 
@@ -2109,8 +2207,8 @@ function createService(deps = {}) {
     }
     const pairs = [...pairByKey.values()];
     if (!pairs.length) return { ok: true, count: 0, updatedWorkItems: [] };
-    const { updatedKeys } = await applyBatchSnapshots(pk, pairs, { by, reason: 'bulk-rebaseline', allReqs: [...latestReqMap.values()], config });
-    return { ok: true, count: updatedKeys.length, updatedWorkItems: updatedKeys };
+    const { updatedKeys, failedKeys } = await applyBatchSnapshots(pk, pairs, { by, reason: 'bulk-rebaseline', allReqs: [...latestReqMap.values()], config });
+    return { ok: true, count: updatedKeys.length, updatedWorkItems: updatedKeys, ...(failedKeys && failedKeys.length ? { failedKeys } : {}) };
   }
 
   async function getOfflineAuditBundle({ projectKey, filtered = false }) {
@@ -2668,6 +2766,7 @@ function createService(deps = {}) {
     getPortfolioSummary,
     getSiteAuditLog,
     previewLinkRequirement,
+    previewAcknowledgeFinding,
     createFixTask,
     previewFixTask,
     listDrift,

@@ -510,12 +510,13 @@ function createStore(kvsArg) {
       const recent = await kvs().get('siteaudit:deletions');
       const cur = Array.isArray(recent) ? recent : [];
       const combined = [...cur, entry];
-      if (combined.length <= 200) {
+      if (combined.length < 400) {
         await kvs().set('siteaudit:deletions', combined);
         return combined;
       }
-      const overflow = combined.slice(0, combined.length - 200);
-      const keep = combined.slice(-200);
+      // Archive in full 200-entry batches to prevent 1-entry KVS shard fragmentation.
+      const overflow = combined.slice(0, 200);
+      const keep = combined.slice(200);
       const meta = (await kvs().get('siteaudit:deletions:meta').catch(() => null)) || { shards: 0 };
       const idx = Number.isInteger(meta.shards) ? meta.shards : 0;
       await kvs().set(`siteaudit:deletions:archive:${idx}`, overflow);
