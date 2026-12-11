@@ -8,10 +8,6 @@ import ForgeReconciler, {
   Button,
   ButtonGroup,
   Checkbox,
-  DatePicker,
-  DynamicTable,
-  Form,
-  Grid,
   Heading,
   HorizontalStackBarChart,
   Inline,
@@ -24,9 +20,7 @@ import ForgeReconciler, {
   ModalHeader,
   ModalTitle,
   ModalTransition,
-  Pressable,
   SectionMessage,
-  Select,
   Spinner,
   Stack,
   Tab,
@@ -35,7 +29,6 @@ import ForgeReconciler, {
   Tabs,
   Text,
   Textfield,
-  Tooltip,
   useProductContext,
   xcss,
 } from '@forge/react';
@@ -49,21 +42,19 @@ import {
   RESET_DEMO_CONFIRM_PHRASE,
   buildPackSeverityChartData,
   computeFallbackScore,
-  displayValue,
   errorMessage,
   estimateReworkExposure,
-  evidenceView,
   filterFindings,
   findingStatusAppearance,
   findingStatusLabel,
-  formatAuthor,
-  formatFieldName,
+  formatFieldAliases,
   formatRuleLabel,
   formatTimestamp,
   groupFindingsByRequirement,
   groupFindingsByWorkItem,
   packShortLabel,
   parseConfluenceIds,
+  parseFieldAliases,
   parseNotionDatabaseIds,
   parseReqIdPrefixes,
   parseWatchedFields,
@@ -75,14 +66,19 @@ import {
   summarizeFindingsForFilter,
   toggleExpanded,
   trendText,
-  truncateText,
 } from './helpers.jsx';
 import { DiffDetailModal } from './DiffDetailModal.jsx';
 import { EvidenceCell } from './issueTrace.jsx';
 import { SpotlightBanner } from './SpotlightBanner.jsx';
-import { BulkActionBar } from './BulkActionBar.jsx';
 import { OnboardingHero } from './OnboardingHero.jsx';
 import { ExportAuditModal } from './ExportAuditModal.jsx';
+import { LiveContrastStrip } from './LiveContrastStrip.jsx';
+import { SettingsPanel } from './SettingsPanel.jsx';
+import { ImpactRadarSection } from './ImpactRadarSection.jsx';
+import { FindingsSection } from './FindingsSection.jsx';
+import { VersionTimelineSection } from './VersionTimelineSection.jsx';
+import { ActionModals } from './ActionModals.jsx';
+import { KpiSummaryGrid } from './KpiSummaryGrid.jsx';
 
 /** Max loadDemo calls per click while the backend reports partial progress. */
 const DEMO_MAX_ROUNDS = 5;
@@ -125,52 +121,6 @@ const cardStyle = xcss({
   padding: 'space.200',
 });
 
-const summaryCardStyle = xcss({
-  backgroundColor: 'elevation.surface.raised',
-  borderColor: 'color.border',
-  borderStyle: 'solid',
-  borderWidth: 'border.width.selected',
-  borderRadius: 'radius.medium',
-  padding: 'space.200',
-  textAlign: 'left',
-});
-
-const summaryCardActiveStyle = xcss({
-  backgroundColor: 'elevation.surface.raised',
-  borderColor: 'color.border.selected',
-  borderStyle: 'solid',
-  borderWidth: 'border.width.selected',
-  borderRadius: 'radius.medium',
-  padding: 'space.200',
-  textAlign: 'left',
-});
-
-const scoreTrackStyle = xcss({
-  backgroundColor: 'color.background.neutral',
-  borderRadius: 'radius.small',
-  height: '8px',
-  width: '100%',
-  overflow: 'hidden',
-});
-
-const dangerCardStyle = xcss({
-  backgroundColor: 'color.background.danger',
-  borderColor: 'color.border.danger',
-  borderStyle: 'solid',
-  borderWidth: 'border.width',
-  borderRadius: 'radius.medium',
-  padding: 'space.200',
-});
-
-const checklistBoxStyle = xcss({
-  backgroundColor: 'elevation.surface',
-  borderColor: 'color.border',
-  borderStyle: 'solid',
-  borderWidth: 'border.width',
-  borderRadius: 'radius.medium',
-  padding: 'space.200',
-});
-
 const FINDINGS_HEAD = {
   cells: [
     { key: 'select', content: 'Select' },
@@ -178,16 +128,6 @@ const FINDINGS_HEAD = {
     { key: 'rule', content: 'What drifted', isSortable: true },
     { key: 'linked', content: 'Req → Work', isSortable: true },
     { key: 'evidence', content: EVIDENCE_COLUMN_LABEL },
-    { key: 'actions', content: 'Actions' },
-  ],
-};
-
-const IMPACT_RADAR_HEAD = {
-  cells: [
-    { key: 'severity', content: 'Risk', isSortable: true },
-    { key: 'requirement', content: 'Requirement', isSortable: true },
-    { key: 'workItems', content: 'Affected Jira work' },
-    { key: 'breakdown', content: 'Drift breakdown' },
     { key: 'actions', content: 'Actions' },
   ],
 };
@@ -240,6 +180,7 @@ function ProjectPageApp() {
   const [confluenceIdsInput, setConfluenceIdsInput] = useState('');
   const [notionDbInput, setNotionDbInput] = useState('');
   const [watchedFieldsInput, setWatchedFieldsInput] = useState('');
+  const [fieldAliasesInput, setFieldAliasesInput] = useState('');
   const [reqPrefixesInput, setReqPrefixesInput] = useState('REQ');
   const [syncLabelsEnabled, setSyncLabelsEnabled] = useState(false);
   const [ignoreOrphansEnabled, setIgnoreOrphansEnabled] = useState(false);
@@ -319,6 +260,7 @@ function ProjectPageApp() {
         : cfg.notionDatabaseId || '',
     );
     setWatchedFieldsInput(Array.isArray(cfg.watchedFields) ? cfg.watchedFields.join(', ') : '');
+    setFieldAliasesInput(formatFieldAliases(cfg.fieldAliases));
     setReqPrefixesInput(
       Array.isArray(cfg.reqIdPrefixes) && cfg.reqIdPrefixes.length ? cfg.reqIdPrefixes.join(', ') : 'REQ',
     );
@@ -950,6 +892,7 @@ function ProjectPageApp() {
       const notionDatabaseId = notionDatabaseIds[0] || null;
       const reqIdPrefixes = parseReqIdPrefixes(reqPrefixesInput);
       const watchedFields = parseWatchedFields(watchedFieldsInput);
+      const fieldAliases = parseFieldAliases(fieldAliasesInput);
       const cleanCheckpoint = checkpointIssueInput.trim().toUpperCase();
       const res = await invoke('saveConfig', {
         projectKey,
@@ -959,6 +902,7 @@ function ProjectPageApp() {
         reqIdPrefixes,
         packs: selectedPacks,
         watchedFields,
+        ...(Object.keys(fieldAliases).length ? { fieldAliases } : {}),
         syncLabels: syncLabelsEnabled,
         ignoreOrphans: ignoreOrphansEnabled,
         autoScan: autoScanEnabled,
@@ -1508,142 +1452,6 @@ function ProjectPageApp() {
       })
     : filteredFindings.map(buildFlatRow);
 
-  const impactRadarRows = requirementGroups.map((group) => {
-    const reqTitle = reqTitles[group.requirementId] || '';
-    const isExpanded = Boolean(expandedGroups[group.requirementId]);
-    return {
-      key: `req-group-${group.requirementId}`,
-      cells: [
-        {
-          key: `${severityRank(group.topSeverity)}-${group.requirementId}`,
-          content: (
-            <Lozenge appearance={severityAppearance(group.topSeverity)}>
-              {severityLabel(group.topSeverity)}
-            </Lozenge>
-          ),
-        },
-        {
-          key: group.requirementId,
-          content: (
-            <Stack space="space.050">
-              <Inline space="space.075" alignBlock="center" shouldWrap>
-                <Text weight="semibold">
-                  {reqTitle ? `${group.requirementId} — ${reqTitle}` : group.requirementId}
-                </Text>
-                <Lozenge appearance="default">{packShortLabel(group.pack)}</Lozenge>
-              </Inline>
-              {group.notionUrl ? (
-                <Link href={group.notionUrl} openNewTab>
-                  Open in Notion
-                </Link>
-              ) : null}
-            </Stack>
-          ),
-        },
-        {
-          key: `${group.requirementId}-items`,
-          content: group.workItems.length ? (
-            <Stack space="space.075">
-              <Inline space="space.050" alignBlock="center" shouldWrap>
-                {group.workItems.map((k) => (
-                  <Link key={`${group.requirementId}-${k}`} href={`/browse/${k}`} openNewTab>
-                    {k}
-                  </Link>
-                ))}
-              </Inline>
-              {isExpanded ? (
-                <Stack space="space.075">
-                  {group.findings.map((f) => {
-                    const topEv = evidenceView(f.evidence, { collapsedLines: 1 }).lines[0];
-                    return (
-                      <Box key={`radar-detail-${f.id}`} xcss={checklistBoxStyle}>
-                        <Stack space="space.025">
-                          <Inline space="space.075" alignBlock="center" shouldWrap>
-                            {f.workItemKey ? (
-                              <Link href={`/browse/${f.workItemKey}`} openNewTab>
-                                {f.workItemKey}
-                              </Link>
-                            ) : (
-                              <Text weight="semibold">{group.requirementId}</Text>
-                            )}
-                            {f.workItemStatus ? (
-                              <Lozenge
-                                appearance={
-                                  f.workItemStatusCategory === 'done' || /done|closed|resolved|已完成|已結案|已關閉/i.test(f.workItemStatus)
-                                    ? 'success'
-                                    : 'inprogress'
-                                }
-                              >
-                                {f.workItemStatus}
-                              </Lozenge>
-                            ) : null}
-                            <Lozenge appearance={severityAppearance(f.severity)}>{severityLabel(f.severity)}</Lozenge>
-                          </Inline>
-                          {f.workItemSummary ? (
-                            <Text size="small" weight="medium">
-                              {f.workItemSummary}
-                            </Text>
-                          ) : null}
-                          <Text size="small" color="color.text.subtle">
-                            {`${f.workItemAssignee ? `Owner: ${f.workItemAssignee} · ` : ''}${topEv || f.title || formatRuleLabel(f.ruleId)}`}
-                          </Text>
-                        </Stack>
-                      </Box>
-                    );
-                  })}
-                </Stack>
-              ) : null}
-            </Stack>
-          ) : (
-            <Text size="small" color="color.text.subtle">
-              No linked Jira work item
-            </Text>
-          ),
-        },
-        {
-          key: `${group.requirementId}-counts`,
-          content: (
-            <Inline space="space.075" alignBlock="center" shouldWrap>
-              {group.high > 0 ? <Lozenge appearance="removed">{`${group.high} HIGH`}</Lozenge> : null}
-              {group.medium > 0 ? <Lozenge appearance="moved">{`${group.medium} MED`}</Lozenge> : null}
-              {group.low > 0 ? <Lozenge appearance="default">{`${group.low} LOW`}</Lozenge> : null}
-            </Inline>
-          ),
-        },
-        {
-          key: `${group.requirementId}-action`,
-          content: (
-            <Stack space="space.050">
-              {group.workItems.length > 0 ? (
-                <Button appearance="subtle" spacing="compact" onClick={() => toggleRadarGroup(group.requirementId)}>
-                  {isExpanded ? 'Collapse details' : 'Expand details'}
-                </Button>
-              ) : null}
-              <ButtonGroup>
-                <Button
-                  appearance="default"
-                  spacing="compact"
-                  onClick={() => {
-                    resetAllFilters();
-                    setReqIdFilter(group.requirementId === '(Unlinked work)' ? '' : group.requirementId);
-                    setSelectedTab(0);
-                  }}
-                >
-                  {`View ${group.total} finding${group.total === 1 ? '' : 's'}`}
-                </Button>
-                {group.findings[0] ? (
-                  <Button appearance="subtle" spacing="compact" onClick={() => setDetailFinding(group.findings[0])}>
-                    Inspect top risk
-                  </Button>
-                ) : null}
-              </ButtonGroup>
-            </Stack>
-          ),
-        },
-      ],
-    };
-  });
-
   const demoWriteBlocked = !demoDryRun && demoConfirmText.trim().toUpperCase() !== JIRA_WRITE_CONFIRM_PHRASE;
   const resetConfirmBlocked = resetConfirmText.trim().toUpperCase() !== RESET_DEMO_CONFIRM_PHRASE;
   const showNotionDemo = onboarding.notionConfigured && Boolean(overview?.config?.notionDatabaseId) && !isPreviewMode && canAdminister;
@@ -1669,313 +1477,60 @@ function ProjectPageApp() {
   const scorePercent = scoreInfo.available ? Math.max(0, Math.min(100, Number(scoreInfo.value) || 0)) : 0;
 
   const liveSourcesActive = onboarding.sourcesConfigured && onboarding.hasScan && !onboarding.demoLoaded;
-  const renderDemoSection = () => (
-    <Box xcss={checklistBoxStyle}>
-      <Stack space="space.100">
-        <Inline spread="space-between" alignBlock="center" shouldWrap>
-          <Inline space="space.100" alignBlock="center" shouldWrap>
-            <Heading size="small">Demo &amp; Notion simulation</Heading>
-            {showNotionDemo ? <Lozenge appearance="inprogress">Notion connected</Lozenge> : null}
-          </Inline>
-          {liveSourcesActive ? (
-            <Button appearance="subtle" spacing="compact" onClick={() => setShowDemoTools((v) => !v)}>
-              {showDemoTools ? 'Hide demo tools' : 'Show demo tools'}
-            </Button>
-          ) : null}
-        </Inline>
-        {!liveSourcesActive || showDemoTools ? (
-          <Stack space="space.100">
-            {showNotionDemo ? (
-              <Text size="small" color="color.text.subtle">
-                Create sample Jira work items linked to your Notion requirements, then edit a brief in Notion and run a scan to test live drift detection.
-              </Text>
-            ) : (
-              <Text size="small" color="color.text.subtle">
-                Run a safe in-memory preview or load demo data to test Drift Ledger workflows.
-              </Text>
-            )}
-            <Inline space="space.100" alignBlock="center" shouldWrap>
-              {showNotionDemo ? (
-                <Button appearance="default" isDisabled={scanning || notionDemoSubmitting} onClick={openNotionDemoModal}>
-                  Create work items for Notion requirements
-                </Button>
-              ) : null}
-              {canAdminister ? (
-                <Button appearance="default" isDisabled={loading || scanning} onClick={openDemoModal}>
-                  Load demo scenarios
-                </Button>
-              ) : null}
-              {onboarding.demoLoaded && canAdminister ? (
-                <Button appearance="subtle" isDisabled={loading || scanning} onClick={openResetModal}>
-                  Reset demo items
-                </Button>
-              ) : null}
-            </Inline>
-          </Stack>
-        ) : (
-          <Text size="small" color="color.text.subtle">
-            Live requirement sources are active in this project. Expand if you want to run simulation exercises.
-          </Text>
-        )}
-      </Stack>
-    </Box>
-  );
-
   const renderSettingsAndDemo = () => (
-    <Stack space="space.250">
-      {!canAdminister ? (
-        <SectionMessage appearance="information" title="Project administrator permission required to edit settings">
-          <Text>
-            You have read access to {projectKey}. Only project administrators can change requirement sources, monitoring settings, or clear project data.
-          </Text>
-        </SectionMessage>
-      ) : null}
-
-      <Box xcss={checklistBoxStyle}>
-        <Stack space="space.200">
-          <Stack space="space.050">
-            <Heading size="small">Project source &amp; monitoring settings</Heading>
-            <Text size="small" color="color.text.subtle">
-              Choose where requirements for {projectKey} live, which industry checks run, and how Drift Ledger monitors changes.
-            </Text>
-          </Stack>
-
-          {configError ? (
-            <SectionMessage appearance="error" title="Could not save settings">
-              <Text>{configError}</Text>
-            </SectionMessage>
-          ) : null}
-
-          {configMessage ? (
-            <SectionMessage appearance="success" title="Settings updated">
-              <Text>{configMessage}</Text>
-            </SectionMessage>
-          ) : null}
-
-          <Form onSubmit={handleSaveConfig}>
-            <Stack space="space.200">
-              <Stack space="space.050">
-                <Label labelFor="settings-confluence-ids">Confluence page URLs or IDs (comma-separated)</Label>
-                <Textfield
-                  id="settings-confluence-ids"
-                  name="confluencePageIds"
-                  value={confluenceIdsInput}
-                  isDisabled={!canAdminister || savingConfig}
-                  placeholder="e.g. 12345678 or https://.../wiki/.../pages/12345678"
-                  onChange={(e) => setConfluenceIdsInput(e.target.value)}
-                />
-                <Text size="small" color="color.text.subtle">
-                  Paste full Confluence page URLs or numeric IDs containing a requirements table (up to 20 pages).
-                </Text>
-              </Stack>
-
-              <Stack space="space.050">
-                <Inline space="space.100" alignBlock="center" shouldWrap>
-                  <Label labelFor="settings-notion-db">Notion database URL(s) or ID(s) (optional, comma-separated)</Label>
-                  {onboarding.notionConfigured ? (
-                    <Lozenge appearance="success">Notion connected</Lozenge>
-                  ) : null}
-                </Inline>
-                <Textfield
-                  id="settings-notion-db"
-                  name="notionDatabaseId"
-                  value={notionDbInput}
-                  isDisabled={!canAdminister || savingConfig}
-                  placeholder="e.g. https://www.notion.so/... or 12345678-1234-..."
-                  onChange={(e) => setNotionDbInput(e.target.value)}
-                />
-                <Text size="small" color="color.text.subtle">
-                  Paste up to 8 Notion database URLs or 32-character IDs (query params stripped automatically). Jira admins manage the integration token in{' '}
-                  <Link href="/jira/settings/apps" openNewTab>
-                    Jira settings &gt; Apps &gt; Drift Ledger settings
-                  </Link>
-                  .
-                </Text>
-              </Stack>
-
-              <Stack space="space.075">
-                <Text weight="semibold">Industry checks</Text>
-                {PACK_OPTIONS.map((pack) => (
-                  <Checkbox
-                    key={pack.key}
-                    name={`pack-${pack.key}`}
-                    label={pack.label}
-                    isChecked={selectedPacks.includes(pack.key)}
-                    isDisabled={!canAdminister || savingConfig}
-                    onChange={(e) => handleTogglePack(pack.key, Boolean(e.target.checked))}
-                  />
-                ))}
-              </Stack>
-
-              <Stack space="space.050">
-                <Label labelFor="settings-watched-fields">Custom high-risk fields (optional, comma or newline-separated)</Label>
-                <Textfield
-                  id="settings-watched-fields"
-                  name="watchedFields"
-                  value={watchedFieldsInput}
-                  isDisabled={!canAdminister || savingConfig}
-                  placeholder="e.g. budgetCap, Steel Grade, approvalLevel"
-                  onChange={(e) => setWatchedFieldsInput(e.target.value)}
-                />
-                <Text size="small" color="color.text.subtle">
-                  Multi-word headers such as &quot;Steel Grade&quot; are matched automatically alongside camelCase field keys.
-                </Text>
-              </Stack>
-
-              <Stack space="space.050">
-                <Label labelFor="settings-req-prefixes">Custom requirement ID prefixes (optional)</Label>
-                <Textfield
-                  id="settings-req-prefixes"
-                  name="reqIdPrefixes"
-                  value={reqPrefixesInput}
-                  isDisabled={!canAdminister || savingConfig}
-                  placeholder="e.g. REQ, ECO, CTL, SOW"
-                  onChange={(e) => setReqPrefixesInput(e.target.value)}
-                />
-                <Text size="small" color="color.text.subtle">
-                  Recognizes IDs like REQ-001, ECO-12, CTL-05, or SOW-3 across Notion, Confluence, and Jira issue keys.
-                </Text>
-              </Stack>
-
-              <Stack space="space.050">
-                <Text weight="semibold">Automatic background monitoring &amp; workflow enforcement</Text>
-                <Checkbox
-                  name="autoScan"
-                  label="Run hourly scheduled scan and check drift automatically when Jira work items are updated"
-                  isChecked={autoScanEnabled}
-                  isDisabled={!canAdminister || savingConfig}
-                  onChange={(e) => setAutoScanEnabled(Boolean(e.target.checked))}
-                />
-                <Checkbox
-                  name="syncLabels"
-                  label="Sync drift-high Jira label automatically during scans for JQL filters and boards"
-                  isChecked={syncLabelsEnabled}
-                  isDisabled={!canAdminister || savingConfig}
-                  onChange={(e) => setSyncLabelsEnabled(Boolean(e.target.checked))}
-                />
-                <Checkbox
-                  name="ignoreOrphans"
-                  label="Suppress unlinked routine work-item alerts (only check items linked to a requirement)"
-                  isChecked={ignoreOrphansEnabled}
-                  isDisabled={!canAdminister || savingConfig}
-                  onChange={(e) => setIgnoreOrphansEnabled(Boolean(e.target.checked))}
-                />
-                <Checkbox
-                  name="autoRebaselineOnFixDone"
-                  label="Automatically re-baseline linked snapshot when its Drift Ledger fix task is completed (Done)"
-                  isChecked={autoRebaselineEnabled}
-                  isDisabled={!canAdminister || savingConfig}
-                  onChange={(e) => setAutoRebaselineEnabled(Boolean(e.target.checked))}
-                />
-              </Stack>
-
-              <Stack space="space.050">
-                <Label labelFor="settings-checkpoint-issue">Audit checkpoint Jira issue key (optional external anchor)</Label>
-                <Textfield
-                  id="settings-checkpoint-issue"
-                  name="auditCheckpointIssueKey"
-                  value={checkpointIssueInput}
-                  isDisabled={!canAdminister || savingConfig}
-                  placeholder="e.g. COMP-1"
-                  onChange={(e) => setCheckpointIssueInput(e.target.value)}
-                />
-                <Text size="small" color="color.text.subtle">
-                  When set, Drift Ledger posts immutable hash-chain checkpoints as Jira comments on this issue after ledger changes.
-                </Text>
-              </Stack>
-
-              <Box xcss={checklistBoxStyle}>
-                <Stack space="space.075">
-                  <Inline spread="space-between" alignBlock="center" shouldWrap>
-                    <Text weight="semibold">Batch auto-link existing Jira items</Text>
-                    <Button
-                      appearance="default"
-                      spacing="compact"
-                      isDisabled={!canEditIssues || batchAutoLoading}
-                      onClick={handlePreviewBatchAutoLink}
-                    >
-                      {batchAutoLoading ? 'Checking...' : 'Preview auto-link matches'}
-                    </Button>
-                  </Inline>
-                  <Text size="small" color="color.text.subtle">
-                    Finds unlinked Jira issues mentioning exact REQ IDs, Notion links, or Confluence page URLs and links them in one batch.
-                  </Text>
-                  {batchAutoPreview ? (
-                    <Stack space="space.075">
-                      <Inline space="space.100" alignBlock="center" shouldWrap>
-                        <Lozenge appearance={batchAutoPreview.count > 0 ? 'inprogress' : 'default'}>
-                          {`${batchAutoPreview.count || 0} exact match(es) ready`}
-                        </Lozenge>
-                        {batchAutoPreview.count > 0 ? (
-                          <Button appearance="primary" spacing="compact" isDisabled={batchAutoLoading || !canEditIssues} onClick={handleApplyBatchAutoLink}>
-                            {batchAutoPreview.count > 50 ? 'Link first 50 matches' : `Link all ${batchAutoPreview.count}`}
-                          </Button>
-                        ) : null}
-                      </Inline>
-                      {Array.isArray(batchAutoPreview.matches) && batchAutoPreview.matches.length > 0 ? (
-                        <Stack space="space.025">
-                          {batchAutoPreview.matches.slice(0, 8).map((m) => (
-                            <Text key={`autolink-${m.issueKey}`} size="small" color="color.text.subtle">
-                              {`${m.issueKey} → ${m.requirementId} (${m.matchedBy}) — ${truncateText(m.summary || '', 48)}`}
-                            </Text>
-                          ))}
-                          {batchAutoPreview.matches.length > 8 ? (
-                            <Text size="small" color="color.text.subtle">{`… and ${batchAutoPreview.matches.length - 8} more match(es)`}</Text>
-                          ) : null}
-                        </Stack>
-                      ) : null}
-                    </Stack>
-                  ) : null}
-                </Stack>
-              </Box>
-
-              <Box xcss={checklistBoxStyle}>
-                <Stack space="space.050">
-                  <Text weight="semibold">Workflow Ship Gate &amp; Jira Automation ready</Text>
-                  <Text size="small" color="color.text.subtle">
-                    Drift Ledger pre-registers two Jira workflow validators in Project settings &gt; Workflows: &quot;Drift Ledger — Block open high-risk drift&quot; and &quot;Drift Ledger — Strict compliance gate&quot;. Add either validator to your Done/Release transition. Jira Automation rules can also inspect issue.properties[&apos;drift-ledger.status&apos;].
-                  </Text>
-                </Stack>
-              </Box>
-
-              <Inline space="space.100" alignBlock="center">
-                <Button type="submit" appearance="primary" isDisabled={!canAdminister || savingConfig}>
-                  {savingConfig ? 'Saving...' : 'Save settings'}
-                </Button>
-                {savingConfig ? <Spinner size="small" /> : null}
-              </Inline>
-            </Stack>
-          </Form>
-        </Stack>
-      </Box>
-
-      {renderDemoSection()}
-
-      {canAdminister && hasProjectData ? (
-        <Box xcss={dangerCardStyle}>
-          <Stack space="space.100">
-            <Heading size="small">Danger zone — Clear Drift Ledger data</Heading>
-            <Text size="small" color="color.text.subtle">
-              Permanently remove this project&apos;s stored findings ledger, observed Notion version history, requirement cache, and source settings. Jira issues are not deleted.
-            </Text>
-            <Inline space="space.100" alignBlock="center">
-              <Button
-                appearance="danger"
-                isDisabled={loading || scanning}
-                onClick={() => {
-                  setClearAllConfirm('');
-                  setClearAllLinks(true);
-                  setClearAllError(null);
-                  setClearAllOpen(true);
-                }}
-              >
-                Clear all project data
-              </Button>
-            </Inline>
-          </Stack>
-        </Box>
-      ) : null}
-    </Stack>
+    <SettingsPanel
+      projectKey={projectKey}
+      canAdminister={canAdminister}
+      canEditIssues={canEditIssues}
+      hasProjectData={hasProjectData}
+      onboarding={onboarding}
+      loading={loading}
+      scanning={scanning}
+      savingConfig={savingConfig}
+      configError={configError}
+      configMessage={configMessage}
+      confluenceIdsInput={confluenceIdsInput}
+      setConfluenceIdsInput={setConfluenceIdsInput}
+      notionDbInput={notionDbInput}
+      setNotionDbInput={setNotionDbInput}
+      selectedPacks={selectedPacks}
+      onTogglePack={handleTogglePack}
+      watchedFieldsInput={watchedFieldsInput}
+      setWatchedFieldsInput={setWatchedFieldsInput}
+      fieldAliasesInput={fieldAliasesInput}
+      setFieldAliasesInput={setFieldAliasesInput}
+      reqPrefixesInput={reqPrefixesInput}
+      setReqPrefixesInput={setReqPrefixesInput}
+      autoScanEnabled={autoScanEnabled}
+      setAutoScanEnabled={setAutoScanEnabled}
+      syncLabelsEnabled={syncLabelsEnabled}
+      setSyncLabelsEnabled={setSyncLabelsEnabled}
+      ignoreOrphansEnabled={ignoreOrphansEnabled}
+      setIgnoreOrphansEnabled={setIgnoreOrphansEnabled}
+      autoRebaselineEnabled={autoRebaselineEnabled}
+      setAutoRebaselineEnabled={setAutoRebaselineEnabled}
+      checkpointIssueInput={checkpointIssueInput}
+      setCheckpointIssueInput={setCheckpointIssueInput}
+      batchAutoLoading={batchAutoLoading}
+      batchAutoPreview={batchAutoPreview}
+      onPreviewBatchAutoLink={handlePreviewBatchAutoLink}
+      onApplyBatchAutoLink={handleApplyBatchAutoLink}
+      onSaveConfig={handleSaveConfig}
+      showNotionDemo={showNotionDemo}
+      notionDemoSubmitting={notionDemoSubmitting}
+      liveSourcesActive={liveSourcesActive}
+      showDemoTools={showDemoTools}
+      setShowDemoTools={setShowDemoTools}
+      onOpenNotionDemoModal={openNotionDemoModal}
+      onOpenDemoModal={openDemoModal}
+      onOpenResetModal={openResetModal}
+      onOpenClearAllModal={() => {
+        setClearAllConfirm('');
+        setClearAllLinks(true);
+        setClearAllError(null);
+        setClearAllOpen(true);
+      }}
+    />
   );
 
   return (
@@ -2141,129 +1696,25 @@ function ProjectPageApp() {
                       toggleKpiSeverity('high');
                     }}
                   />
-                  <Box xcss={cardStyle}>
-                    <Stack space="space.150">
-                      <Inline spread="space-between" alignBlock="center" shouldWrap space="space.150">
-                        <Stack space="space.050">
-                          <Inline space="space.100" alignBlock="center" shouldWrap>
-                            <Text size="small" weight="semibold">
-                              Drift Score (100 = no open drift)
-                            </Text>
-                            <Tooltip content={scoreInfo.formula}>
-                              <Lozenge appearance="default">How it is scored</Lozenge>
-                            </Tooltip>
-                          </Inline>
-                          <Inline space="space.150" alignBlock="center" shouldWrap>
-                            <Heading size="xxlarge">{scoreInfo.displayValue}</Heading>
-                            <Text size="small" color="color.text.subtle">
-                              / 100
-                            </Text>
-                            <Lozenge appearance={scoreInfo.appearance}>{scoreInfo.label}</Lozenge>
-                          </Inline>
-                        </Stack>
-
-                        <Stack space="space.050">
-                          {trendLine ? (
-                            <Text size="small" weight="medium">
-                              {trendLine}
-                            </Text>
-                          ) : isPreviewMode ? (
-                            <Text size="small" color="color.text.subtle">
-                              Computed from in-memory demo preview findings.
-                            </Text>
-                          ) : (
-                            <Text size="small" color="color.text.subtle">
-                              Run another scan after changes to track new and resolved drift over time.
-                            </Text>
-                          )}
-                          {scoreNextActionHint ? (
-                            <Text size="small" color="color.text.subtle">
-                              {scoreNextActionHint}
-                            </Text>
-                          ) : null}
-                        </Stack>
-                      </Inline>
-                      {scoreInfo.available ? (
-                        <Box xcss={scoreTrackStyle}>
-                          <Box
-                            xcss={xcss({
-                              backgroundColor:
-                                scorePercent >= 80
-                                  ? 'color.background.success.bold'
-                                  : scorePercent >= 50
-                                    ? 'color.background.warning.bold'
-                                    : 'color.background.danger.bold',
-                              borderRadius: 'radius.small',
-                              height: '8px',
-                              width: `${scorePercent}%`,
-                            })}
-                          />
-                        </Box>
-                      ) : null}
-                    </Stack>
-                  </Box>
-
-                  <Grid templateColumns="repeat(4, 1fr)" columnGap="space.200">
-                    <Pressable
-                      xcss={(severityFilter?.value || 'all') === 'all' ? summaryCardActiveStyle : summaryCardStyle}
-                      onClick={() => toggleKpiSeverity(null)}
-                    >
-                      <Stack space="space.050" alignInline="start">
-                        <Inline space="space.075" alignBlock="center">
-                          <Lozenge appearance="inprogress">ALL FINDINGS</Lozenge>
-                        </Inline>
-                        <Heading size="large">{activeSummary.total ?? 0}</Heading>
-                        <Text size="small" color="color.text.subtle">
-                          Click to show all
-                        </Text>
-                      </Stack>
-                    </Pressable>
-
-                    <Pressable
-                      xcss={severityFilter?.value === 'high' ? summaryCardActiveStyle : summaryCardStyle}
-                      onClick={() => toggleKpiSeverity('high')}
-                    >
-                      <Stack space="space.050" alignInline="start">
-                        <Inline space="space.075" alignBlock="center">
-                          <Lozenge appearance="removed">HIGH</Lozenge>
-                        </Inline>
-                        <Heading size="large">{activeSummary.bySeverity?.high ?? 0}</Heading>
-                        <Text size="small" color="color.text.subtle">
-                          {`${severityCountsByStatus.high.open} open · ${severityCountsByStatus.high.ack} acknowledged`}
-                        </Text>
-                      </Stack>
-                    </Pressable>
-
-                    <Pressable
-                      xcss={severityFilter?.value === 'medium' ? summaryCardActiveStyle : summaryCardStyle}
-                      onClick={() => toggleKpiSeverity('medium')}
-                    >
-                      <Stack space="space.050" alignInline="start">
-                        <Inline space="space.075" alignBlock="center">
-                          <Lozenge appearance="moved">MEDIUM</Lozenge>
-                        </Inline>
-                        <Heading size="large">{activeSummary.bySeverity?.medium ?? 0}</Heading>
-                        <Text size="small" color="color.text.subtle">
-                          {`${severityCountsByStatus.medium.open} open · ${severityCountsByStatus.medium.ack} acknowledged`}
-                        </Text>
-                      </Stack>
-                    </Pressable>
-
-                    <Pressable
-                      xcss={severityFilter?.value === 'low' ? summaryCardActiveStyle : summaryCardStyle}
-                      onClick={() => toggleKpiSeverity('low')}
-                    >
-                      <Stack space="space.050" alignInline="start">
-                        <Inline space="space.075" alignBlock="center">
-                          <Lozenge appearance="default">LOW</Lozenge>
-                        </Inline>
-                        <Heading size="large">{activeSummary.bySeverity?.low ?? 0}</Heading>
-                        <Text size="small" color="color.text.subtle">
-                          {`${severityCountsByStatus.low.open} open · ${severityCountsByStatus.low.ack} acknowledged`}
-                        </Text>
-                      </Stack>
-                    </Pressable>
-                  </Grid>
+                  <LiveContrastStrip
+                    findings={scopedBaseFindings}
+                    isPreviewMode={isPreviewMode}
+                    canEditIssues={canEditIssues}
+                    busy={bulkBusy}
+                    onInspect={(top) => setDetailFinding(top)}
+                    onRebaseline={handleRebaselineFromModal}
+                  />
+                  <KpiSummaryGrid
+                    scoreInfo={scoreInfo}
+                    scorePercent={scorePercent}
+                    trendLine={trendLine}
+                    isPreviewMode={isPreviewMode}
+                    scoreNextActionHint={scoreNextActionHint}
+                    severityFilter={severityFilter}
+                    activeSummary={activeSummary}
+                    severityCountsByStatus={severityCountsByStatus}
+                    onToggleKpiSeverity={toggleKpiSeverity}
+                  />
 
                   {!focusMode && chartData.length > 0 ? (
                     <Box xcss={cardStyle}>
@@ -2314,268 +1765,80 @@ function ProjectPageApp() {
                       </TabList>
                       <TabPanel>
                         <Box paddingBlockStart="space.150">
-                          <Stack space="space.150">
-                            <Grid templateColumns="2fr 1fr 1fr 1fr auto" columnGap="space.100" alignItems="end">
-                              <Stack space="space.050">
-                                <Label labelFor="findings-search">Search findings</Label>
-                                <Textfield
-                                  id="findings-search"
-                                  name="findingsSearch"
-                                  value={searchQuery}
-                                  placeholder="Jira key, REQ ID, field, or summary..."
-                                  onChange={(e) => setSearchQuery(e.target.value)}
-                                />
-                              </Stack>
-                              <Stack space="space.050">
-                                <Label labelFor="severity-filter">Severity</Label>
-                                <Select
-                                  inputId="severity-filter"
-                                  options={SEVERITY_FILTER_OPTIONS}
-                                  value={severityFilter}
-                                  onChange={(opt) => setSeverityFilter(opt || SEVERITY_FILTER_OPTIONS[0])}
-                                />
-                              </Stack>
-                              <Stack space="space.050">
-                                <Label labelFor="status-filter">Status</Label>
-                                <Select
-                                  inputId="status-filter"
-                                  options={STATUS_FILTER_OPTIONS}
-                                  value={statusFilter}
-                                  onChange={(opt) => setStatusFilter(opt || STATUS_FILTER_OPTIONS[0])}
-                                />
-                              </Stack>
-                              <Stack space="space.050">
-                                <Label labelFor="pack-filter">Check pack</Label>
-                                <Select
-                                  inputId="pack-filter"
-                                  options={PACK_FILTER_OPTIONS}
-                                  value={packFilter}
-                                  onChange={(opt) => setPackFilter(opt || PACK_FILTER_OPTIONS[0])}
-                                />
-                              </Stack>
-                                <Inline space="space.075" alignBlock="center" shouldWrap>
-                                  {currentAccountId ? (
-                                    <Button
-                                      appearance={myItemsOnly ? 'primary' : 'default'}
-                                      onClick={() => setMyItemsOnly((v) => !v)}
-                                    >
-                                      {myItemsOnly ? 'Showing: My items' : 'My items'}
-                                    </Button>
-                                  ) : null}
-                                  <Button
-                                    appearance={hideToDo ? 'primary' : 'default'}
-                                    onClick={() => setHideToDo((v) => !v)}
-                                  >
-                                    {hideToDo ? 'Hiding To Do' : 'Hide To Do'}
-                                  </Button>
-                                  <Button
-                                    appearance="subtle"
-                                    onClick={() => setGroupedView((v) => !v)}
-                                  >
-                                    {groupedView ? 'Grouped by issue' : 'Flat list'}
-                                  </Button>
-                                  {!isPreviewMode && canEditIssues ? (
-                                    <Button
-                                      appearance="default"
-                                      isDisabled={batchAutoLoading}
-                                      onClick={handlePreviewBatchAutoLink}
-                                    >
-                                      {batchAutoLoading ? 'Scanning matches...' : 'Auto-link matched'}
-                                    </Button>
-                                  ) : null}
-                                  {hasActiveFilters ? (
-                                    <Button appearance="subtle" onClick={resetAllFilters}>
-                                      Show all
-                                    </Button>
-                                  ) : null}
-                                </Inline>
-                            </Grid>
-
-                            {batchAutoPreview ? (
-                              <Box xcss={checklistBoxStyle}>
-                                <Stack space="space.075">
-                                  <Inline spread="space-between" alignBlock="center" shouldWrap>
-                                    <Inline space="space.075" alignBlock="center">
-                                      <Text weight="semibold">Auto-link candidate preview</Text>
-                                      <Lozenge appearance={batchAutoPreview.count > 0 ? 'inprogress' : 'default'}>
-                                        {`${batchAutoPreview.count || 0} match(es)`}
-                                      </Lozenge>
-                                    </Inline>
-                                    <Inline space="space.075">
-                                      {batchAutoPreview.count > 0 ? (
-                                        <Button appearance="primary" spacing="compact" isDisabled={batchAutoLoading || !canEditIssues} onClick={handleApplyBatchAutoLink}>
-                                          {batchAutoPreview.count > 50 ? 'Link first 50 matches' : `Link all ${batchAutoPreview.count}`}
-                                        </Button>
-                                      ) : null}
-                                      <Button appearance="subtle" spacing="compact" onClick={() => setBatchAutoPreview(null)}>
-                                        Dismiss
-                                      </Button>
-                                    </Inline>
-                                  </Inline>
-                                  {Array.isArray(batchAutoPreview.matches) && batchAutoPreview.matches.length > 0 ? (
-                                    <Stack space="space.025">
-                                      {batchAutoPreview.matches.slice(0, 8).map((m) => (
-                                        <Text key={`toolbar-autolink-${m.issueKey}`} size="small" color="color.text.subtle">
-                                          {`${m.issueKey} → ${m.requirementId} (${m.matchedBy}) — ${truncateText(m.summary || '', 56)}`}
-                                        </Text>
-                                      ))}
-                                      {batchAutoPreview.matches.length > 8 ? (
-                                        <Text size="small" color="color.text.subtle">{`… and ${batchAutoPreview.matches.length - 8} more match(es)`}</Text>
-                                      ) : null}
-                                    </Stack>
-                                  ) : (
-                                    <Text size="small" color="color.text.subtle">No unlinked issues with exact REQ IDs, Notion URLs, or Confluence links found.</Text>
-                                  )}
-                                </Stack>
-                              </Box>
-                            ) : null}
-
-                            {reqIdFilter || hasActiveFilters ? (
-                              <Inline space="space.100" alignBlock="center" shouldWrap>
-                                <Lozenge appearance="inprogress">{`Filtered scope: ${filteredFindings.length} of ${activeFindings.length}`}</Lozenge>
-                                <Text size="small" color="color.text.subtle">
-                                  {`KPIs, Drift Score & Impact Radar reflect this active scope`}
-                                </Text>
-                                {reqIdFilter ? (
-                                  <Inline space="space.050" alignBlock="center">
-                                    <Lozenge appearance="inprogress">{`Requirement: ${reqIdFilter}`}</Lozenge>
-                                    <Button appearance="subtle" spacing="compact" onClick={() => setReqIdFilter('')}>
-                                      Clear requirement
-                                    </Button>
-                                  </Inline>
-                                ) : null}
-                              </Inline>
-                            ) : null}
-
-                            <BulkActionBar
-                              selectedCount={selectedFindingIds.length}
-                              orphanCount={selectedOrphanCount}
-                              rebaselineCount={selectedRebaselineCount}
-                              canEditIssues={!isPreviewMode && canEditIssues}
-                              submitting={bulkBusy}
-                              onBulkAck={openBulkAckModal}
-                              onBulkNoReq={() => handleBulkNoReq()}
-                              onBulkRebaseline={handleBulkRebaseline}
-                              onClear={() => setSelectedFindingIds([])}
-                            />
-
-                            <DynamicTable
-                              head={findingsTableHead}
-                              rows={rows}
-                              rowsPerPage={15}
-                              isLoading={scanning}
-                              emptyView={
-                                <Box padding="space.300">
-                                  <Stack space="space.100" alignInline="center">
-                                    <Text weight="semibold">
-                                      {hasActiveFilters ? 'No findings match these filters' : 'No drift found'}
-                                    </Text>
-                                    <Text size="small" color="color.text.subtle">
-                                      {hasActiveFilters
-                                        ? 'Adjust or reset your filters to view all findings.'
-                                        : 'Every scanned work item matches the current version of its requirement.'}
-                                    </Text>
-                                  </Stack>
-                                </Box>
-                              }
-                            />
-                          </Stack>
-                        </Box>
-                      </TabPanel>
-                      <TabPanel>
-                        <Box paddingBlockStart="space.150">
-                          <DynamicTable
-                            head={IMPACT_RADAR_HEAD}
-                            rows={impactRadarRows}
-                            rowsPerPage={15}
-                            isLoading={scanning}
-                            emptyView={
-                              <Box padding="space.300">
-                                <Stack space="space.100" alignInline="center">
-                                  <Text weight="semibold">All requirements are in sync</Text>
-                                  <Text size="small" color="color.text.subtle">
-                                    No requirements currently have drifted work items.
-                                  </Text>
-                                </Stack>
-                              </Box>
-                            }
+                          <FindingsSection
+                            searchQuery={searchQuery}
+                            setSearchQuery={setSearchQuery}
+                            severityFilter={severityFilter}
+                            setSeverityFilter={setSeverityFilter}
+                            severityFilterOptions={SEVERITY_FILTER_OPTIONS}
+                            statusFilter={statusFilter}
+                            setStatusFilter={setStatusFilter}
+                            statusFilterOptions={STATUS_FILTER_OPTIONS}
+                            packFilter={packFilter}
+                            setPackFilter={setPackFilter}
+                            packFilterOptions={PACK_FILTER_OPTIONS}
+                            currentAccountId={currentAccountId}
+                            myItemsOnly={myItemsOnly}
+                            setMyItemsOnly={setMyItemsOnly}
+                            hideToDo={hideToDo}
+                            setHideToDo={setHideToDo}
+                            groupedView={groupedView}
+                            setGroupedView={setGroupedView}
+                            isPreviewMode={isPreviewMode}
+                            canEditIssues={canEditIssues}
+                            batchAutoLoading={batchAutoLoading}
+                            onPreviewBatchAutoLink={handlePreviewBatchAutoLink}
+                            onApplyBatchAutoLink={handleApplyBatchAutoLink}
+                            batchAutoPreview={batchAutoPreview}
+                            setBatchAutoPreview={setBatchAutoPreview}
+                            hasActiveFilters={hasActiveFilters}
+                            onResetAllFilters={resetAllFilters}
+                            reqIdFilter={reqIdFilter}
+                            setReqIdFilter={setReqIdFilter}
+                            filteredFindings={filteredFindings}
+                            activeFindings={activeFindings}
+                            selectedFindingIds={selectedFindingIds}
+                            setSelectedFindingIds={setSelectedFindingIds}
+                            selectedOrphanCount={selectedOrphanCount}
+                            selectedRebaselineCount={selectedRebaselineCount}
+                            bulkBusy={bulkBusy}
+                            onBulkAck={openBulkAckModal}
+                            onBulkNoReq={() => handleBulkNoReq()}
+                            onBulkRebaseline={handleBulkRebaseline}
+                            findingsTableHead={findingsTableHead}
+                            rows={rows}
+                            scanning={scanning}
                           />
                         </Box>
                       </TabPanel>
                       <TabPanel>
                         <Box paddingBlockStart="space.150">
-                          <Stack space="space.150">
-                            <Text size="small" color="color.text.subtle">
-                              Tracks observed Notion requirement revisions recorded across scans (v1, v2, …).
-                            </Text>
-                            {historyLoading ? (
-                              <Inline space="space.100" alignBlock="center">
-                                <Spinner size="small" />
-                                <Text size="small">Loading Notion version history...</Text>
-                              </Inline>
-                            ) : historyItems.length === 0 ? (
-                              <Box padding="space.300">
-                                <Stack space="space.100" alignInline="center">
-                                  <Text weight="semibold">No observed Notion history yet</Text>
-                                  <Text size="small" color="color.text.subtle">
-                                    Connect a Notion database under Settings &amp; Demo and run a scan to start recording requirement versions.
-                                  </Text>
-                                </Stack>
-                              </Box>
-                            ) : (
-                              <Stack space="space.150">
-                                {historyItems.map((item) => (
-                                  <Box key={`hist-${item.reqId}`} xcss={checklistBoxStyle}>
-                                    <Stack space="space.100">
-                                      <Inline spread="space-between" alignBlock="center" shouldWrap>
-                                        <Inline space="space.100" alignBlock="center" shouldWrap>
-                                          <Text weight="semibold">{`${item.reqId} — ${item.title}`}</Text>
-                                          <Lozenge appearance="default">{packShortLabel(item.pack)}</Lozenge>
-                                          <Lozenge appearance={item.currentVersion > 1 ? 'moved' : 'success'}>
-                                            {`v${item.currentVersion} current`}
-                                          </Lozenge>
-                                        </Inline>
-                                        <Inline space="space.150" alignBlock="center">
-                                          <Button
-                                            appearance="subtle"
-                                            spacing="compact"
-                                            onClick={() => {
-                                              resetAllFilters();
-                                              setReqIdFilter(item.reqId);
-                                              setSelectedTab(0);
-                                            }}
-                                          >
-                                            View findings
-                                          </Button>
-                                          {item.url ? (
-                                            <Link href={item.url} openNewTab>
-                                              Open in Notion
-                                            </Link>
-                                          ) : null}
-                                        </Inline>
-                                      </Inline>
-                                      {item.versions.map((ver) => (
-                                        <Inline key={`${item.reqId}-v${ver.version}`} space="space.100" alignBlock="baseline" shouldWrap>
-                                          <Lozenge appearance={ver.version === item.currentVersion ? 'inprogress' : 'default'}>
-                                            {`v${ver.version}`}
-                                          </Lozenge>
-                                          <Text size="small" color="color.text.subtle">
-                                            {formatTimestamp(ver.lastEditedTime || ver.observedAt) || 'Observed'}
-                                            {formatAuthor(ver.lastEditedBy) ? ` by ${formatAuthor(ver.lastEditedBy)}` : ''}
-                                          </Text>
-                                          <Text size="small">
-                                            {ver.changes && ver.changes.length > 0
-                                              ? ver.changes.map((c) => `${formatFieldName(c.field)}: ${displayValue(c.from)} → ${displayValue(c.to)}`).join(' · ')
-                                              : 'Baseline version recorded'}
-                                          </Text>
-                                        </Inline>
-                                      ))}
-                                    </Stack>
-                                  </Box>
-                                ))}
-                              </Stack>
-                            )}
-                          </Stack>
+                          <ImpactRadarSection
+                            requirementGroups={requirementGroups}
+                            reqTitles={reqTitles}
+                            expandedGroups={expandedGroups}
+                            scanning={scanning}
+                            onToggleGroup={toggleRadarGroup}
+                            onViewGroupFindings={(reqId) => {
+                              resetAllFilters();
+                              setReqIdFilter(reqId === '(Unlinked work)' ? '' : reqId);
+                              setSelectedTab(0);
+                            }}
+                            onInspectFinding={(f) => setDetailFinding(f)}
+                          />
+                        </Box>
+                      </TabPanel>
+                      <TabPanel>
+                        <Box paddingBlockStart="space.150">
+                          <VersionTimelineSection
+                            historyLoading={historyLoading}
+                            historyItems={historyItems}
+                            onViewFindingsForReq={(reqId) => {
+                              resetAllFilters();
+                              setReqIdFilter(reqId);
+                              setSelectedTab(0);
+                            }}
+                          />
                         </Box>
                       </TabPanel>
                       <TabPanel>
@@ -2592,335 +1855,54 @@ function ProjectPageApp() {
         )}
       </Stack>
 
-      {/* Load Demo Modal */}
-      <ModalTransition>
-        {demoModalOpen ? (
-          <Modal onClose={closeDemoModal} width="medium">
-            <ModalHeader>
-              <ModalTitle>Load demo scenario</ModalTitle>
-            </ModalHeader>
-            <ModalBody>
-              <Stack space="space.200">
-                {demoModalError ? (
-                  <SectionMessage appearance="error" title="Demo loader error">
-                    <Text>{demoModalError}</Text>
-                  </SectionMessage>
-                ) : null}
-                {demoProgress ? (
-                  <SectionMessage appearance="information" title="Loading demo">
-                    <Text>{demoProgress}</Text>
-                  </SectionMessage>
-                ) : null}
-
-                <Stack space="space.050">
-                  <Text weight="semibold">Scenario</Text>
-                  <Select
-                    inputId="demo-scenario-select"
-                    options={DEMO_SCENARIO_OPTIONS}
-                    value={demoScenario}
-                    onChange={(opt) => setDemoScenario(opt || DEMO_SCENARIO_OPTIONS[0])}
-                  />
-                </Stack>
-
-                <Stack space="space.050">
-                  <Text weight="semibold">Phase</Text>
-                  <Select
-                    inputId="demo-phase-select"
-                    options={DEMO_PHASE_OPTIONS}
-                    value={demoPhase}
-                    onChange={(opt) => setDemoPhase(opt || DEMO_PHASE_OPTIONS[1])}
-                  />
-                </Stack>
-
-                <Checkbox
-                  name="demoDryRun"
-                  label={
-                    canAdminister
-                      ? 'Preview only (no Jira writes)'
-                      : 'Preview only (project admin required to write demo items)'
-                  }
-                  isChecked={demoDryRun}
-                  isDisabled={!canAdminister}
-                  onChange={(e) => {
-                    if (!canAdminister) {
-                      setDemoDryRun(true);
-                      return;
-                    }
-                    const checked = Boolean(e.target.checked);
-                    setDemoDryRun(checked);
-                    if (checked) {
-                      setDemoConfirmText('');
-                      setDemoModalError(null);
-                    }
-                  }}
-                />
-
-                {demoDryRun ? (
-                  <SectionMessage appearance="information" title="Preview mode enabled">
-                    <Text>
-                      Shows what Drift Ledger would find on fictional demo data. Nothing is created or changed in Jira.
-                    </Text>
-                  </SectionMessage>
-                ) : (
-                  <Stack space="space.150">
-                    <SectionMessage appearance="warning" title="Explicit confirmation required before Jira writes">
-                      <Text>
-                        Turning off preview creates or updates demo work items labeled &quot;drift-ledger-demo&quot; in {projectKey}, links them to demo requirements and records a scan in Drift Ledger. Use Reset demo to remove them later.
-                      </Text>
-                    </SectionMessage>
-                    <Stack space="space.050">
-                      <Text weight="semibold">
-                        Type {JIRA_WRITE_CONFIRM_PHRASE} to confirm writing demo data to Jira project {projectKey}:
-                      </Text>
-                      <Textfield
-                        name="demoConfirmText"
-                        value={demoConfirmText}
-                        placeholder={JIRA_WRITE_CONFIRM_PHRASE}
-                        onChange={(e) => setDemoConfirmText(e.target.value)}
-                      />
-                    </Stack>
-                  </Stack>
-                )}
-              </Stack>
-            </ModalBody>
-            <ModalFooter>
-              <Button appearance="subtle" isDisabled={demoSubmitting} onClick={closeDemoModal}>
-                Cancel
-              </Button>
-              <Button
-                appearance={demoDryRun ? 'primary' : 'warning'}
-                isDisabled={demoSubmitting || demoWriteBlocked}
-                onClick={handleLoadDemo}
-              >
-                {demoSubmitting
-                  ? 'Running...'
-                  : demoDryRun
-                    ? 'Run preview'
-                    : 'Confirm & write demo to Jira'}
-              </Button>
-            </ModalFooter>
-          </Modal>
-        ) : null}
-      </ModalTransition>
-
-      {/* Notion live demo modal */}
-      <ModalTransition>
-        {notionDemoOpen ? (
-          <Modal onClose={closeNotionDemoModal} width="medium">
-            <ModalHeader>
-              <ModalTitle>Create work items for Notion requirements</ModalTitle>
-            </ModalHeader>
-            <ModalBody>
-              <Stack space="space.200">
-                {notionDemoError ? (
-                  <SectionMessage appearance="error" title="Something went wrong">
-                    <Text>{notionDemoError}</Text>
-                  </SectionMessage>
-                ) : null}
-                {notionDemoProgress ? (
-                  <SectionMessage appearance="information" title="Working">
-                    <Text>{notionDemoProgress}</Text>
-                  </SectionMessage>
-                ) : null}
-                {notionDemoLoading ? (
-                  <Inline space="space.100" alignBlock="center">
-                    <Spinner size="small" />
-                    <Text>Reading the requirements in Notion…</Text>
-                  </Inline>
-                ) : null}
-                {notionDemoPlan ? (
-                  <Stack space="space.075">
-                    <Text weight="semibold">Work items</Text>
-                    {notionDemoPlan.map((p) => (
-                      <Inline key={p.id} space="space.100" alignBlock="center" shouldWrap>
-                        <Lozenge appearance={p.action === 'skip' ? 'removed' : p.action === 'exists' ? 'success' : 'new'}>
-                          {p.action === 'skip' ? 'Skipped' : p.action === 'exists' ? `Exists ${p.issueKey || ''}` : p.status || 'New'}
-                        </Lozenge>
-                        <Text>
-                          {p.summary} → {p.requirementId}
-                          {p.builtAgainstVersion ? ` (as of version ${p.builtAgainstVersion})` : ''}
-                        </Text>
-                      </Inline>
-                    ))}
-                  </Stack>
-                ) : null}
-                {notionDemoWarnings.length ? (
-                  <SectionMessage appearance="warning" title="Notes">
-                    <Stack space="space.050">
-                      {notionDemoWarnings.map((w, idx) => (
-                        <Text key={`nw-${idx}`}>{w}</Text>
-                      ))}
-                    </Stack>
-                  </SectionMessage>
-                ) : null}
-                {notionDemoPlan && notionPlanToCreate.length === 0 ? (
-                  <SectionMessage appearance="information" title="Nothing to create">
-                    <Text>All work items already exist. Edit a requirement in Notion and click Run scan.</Text>
-                  </SectionMessage>
-                ) : null}
-                {notionPlanToCreate.length > 0 ? (
-                  <Stack space="space.150">
-                    <SectionMessage appearance="warning" title="This writes to Jira">
-                      <Text>
-                        Creates {notionPlanToCreate.length} work item(s) in {projectKey} labeled &quot;drift-ledger-demo&quot; and
-                        &quot;drift-ledger-notion&quot;, links each to its Notion requirement, sets its status and records a scan.
-                        Notion itself is never changed. Reset demo removes these work items again.
-                      </Text>
-                    </SectionMessage>
-                    <Stack space="space.050">
-                      <Text weight="semibold">Type {JIRA_WRITE_CONFIRM_PHRASE} to confirm:</Text>
-                      <Textfield
-                        name="notionDemoConfirm"
-                        value={notionDemoConfirm}
-                        placeholder={JIRA_WRITE_CONFIRM_PHRASE}
-                        onChange={(e) => setNotionDemoConfirm(e.target.value)}
-                      />
-                    </Stack>
-                  </Stack>
-                ) : null}
-              </Stack>
-            </ModalBody>
-            <ModalFooter>
-              <Button appearance="subtle" isDisabled={notionDemoSubmitting} onClick={closeNotionDemoModal}>
-                Cancel
-              </Button>
-              <Button appearance="primary" isDisabled={notionDemoSubmitting || notionDemoBlocked} onClick={handleCreateNotionDemo}>
-                {notionDemoSubmitting ? 'Creating...' : 'Create work items'}
-              </Button>
-            </ModalFooter>
-          </Modal>
-        ) : null}
-      </ModalTransition>
-
-      {/* Acknowledge Finding Modal */}
-      <ModalTransition>
-        {ackTarget ? (
-          <Modal onClose={closeAckModal} width="medium">
-            <ModalHeader>
-              <ModalTitle>
-                {bulkAckMode ? 'Bulk acknowledge drift findings' : ackTarget.note ? 'Edit acknowledgement note' : 'Acknowledge drift finding'}
-              </ModalTitle>
-            </ModalHeader>
-            <ModalBody>
-              <Stack space="space.150">
-                {ackError ? (
-                  <SectionMessage appearance="error" title="Acknowledge failed">
-                    <Text>{ackError}</Text>
-                  </SectionMessage>
-                ) : null}
-
-                <Inline space="space.100" alignBlock="center" shouldWrap>
-                  <Lozenge appearance={severityAppearance(ackTarget.severity)}>
-                    {severityLabel(ackTarget.severity)}
-                  </Lozenge>
-                  <Lozenge appearance="default">{packShortLabel(ackTarget.pack)}</Lozenge>
-                  <Text size="small" color="color.text.subtle">
-                    {`${ackTarget.requirementId || '—'}${ackTarget.workItemKey ? ` → ${ackTarget.workItemKey}` : ''}`}
-                  </Text>
-                </Inline>
-
-                <Text>{ackTarget.title}</Text>
-
-                <Stack space="space.050">
-                  <Label labelFor="project-ack-note">Acknowledgement note</Label>
-                  <Textfield
-                    id="project-ack-note"
-                    name="ackNote"
-                    value={ackNote}
-                    maxLength={500}
-                    placeholder="Add context or decision note (e.g. Approved exception until next sprint)"
-                    onChange={(e) => setAckNote(e.target.value)}
-                  />
-                </Stack>
-                <Stack space="space.050">
-                  <Label labelFor="project-ack-expires">Review / expiry date (optional)</Label>
-                  <DatePicker
-                    id="project-ack-expires"
-                    name="ackExpiresAt"
-                    value={ackExpiresAt}
-                    onChange={(val) => setAckExpiresAt(val || '')}
-                  />
-                </Stack>
-              </Stack>
-            </ModalBody>
-            <ModalFooter>
-              <Button appearance="subtle" isDisabled={ackSubmitting} onClick={closeAckModal}>
-                Cancel
-              </Button>
-              <Button appearance="primary" isDisabled={ackSubmitting} onClick={handleAcknowledge}>
-                {ackSubmitting ? 'Saving...' : bulkAckMode ? 'Acknowledge selected' : ackTarget.note ? 'Save note' : 'Acknowledge finding'}
-              </Button>
-            </ModalFooter>
-          </Modal>
-        ) : null}
-      </ModalTransition>
-
-      {/* Create Fix Task Confirm Modal */}
-      <ModalTransition>
-        {fixTarget ? (
-          <Modal onClose={closeFixModal} width="medium">
-            <ModalHeader>
-              <ModalTitle>Confirm creating Jira fix task</ModalTitle>
-            </ModalHeader>
-            <ModalBody>
-              <Stack space="space.150">
-                {fixError ? (
-                  <SectionMessage appearance="error" title="Could not create fix task">
-                    <Text>{fixError}</Text>
-                  </SectionMessage>
-                ) : null}
-
-                <SectionMessage appearance="warning" title="This action writes a new issue to Jira">
-                  <Text>
-                    A new Jira work item titled &quot;Fix drift: {fixTarget.title}&quot; will be created in project {projectKey}
-                    {fixTarget.workItemKey ? ` and linked to ${fixTarget.workItemKey}` : ''}.
-                    {fixTarget.status === 'open' || !fixTarget.status
-                      ? ' This finding will also be marked as acknowledged in Drift Ledger.'
-                      : ''}
-                  </Text>
-                </SectionMessage>
-
-                <Stack space="space.050">
-                  <Inline space="space.100" alignBlock="center" shouldWrap>
-                    <Lozenge appearance={severityAppearance(fixTarget.severity)}>
-                      {severityLabel(fixTarget.severity)}
-                    </Lozenge>
-                    <Lozenge appearance="default">{packShortLabel(fixTarget.pack)}</Lozenge>
-                    <Text size="small" color="color.text.subtle">
-                      {`Requirement: ${fixTarget.requirementId || '—'} · Work item: ${fixTarget.workItemKey || '—'}`}
-                    </Text>
-                  </Inline>
-                  {evidenceView(fixTarget.evidence, { expanded: true }).items.map((item, idx) => (
-                    <Text key={`fix-ev-${idx}`} size="small">
-                      {item.text}
-                      {item.url ? (
-                        <>
-                          {' · '}
-                          <Link href={item.url} openNewTab>
-                            {item.linkLabel || 'Open in Notion'}
-                          </Link>
-                        </>
-                      ) : null}
-                    </Text>
-                  ))}
-                </Stack>
-              </Stack>
-            </ModalBody>
-            <ModalFooter>
-              <Button appearance="subtle" isDisabled={fixSubmitting} onClick={closeFixModal}>
-                Cancel
-              </Button>
-              <Button
-                appearance="primary"
-                isDisabled={fixSubmitting}
-                onClick={handleCreateFixTask}
-              >
-                {fixSubmitting ? 'Creating...' : 'Create fix task'}
-              </Button>
-            </ModalFooter>
-          </Modal>
-        ) : null}
-      </ModalTransition>
+      <ActionModals
+        projectKey={projectKey}
+        canAdminister={canAdminister}
+        demoModalOpen={demoModalOpen}
+        closeDemoModal={closeDemoModal}
+        demoModalError={demoModalError}
+        setDemoModalError={setDemoModalError}
+        demoProgress={demoProgress}
+        demoScenario={demoScenario}
+        setDemoScenario={setDemoScenario}
+        demoPhase={demoPhase}
+        setDemoPhase={setDemoPhase}
+        demoDryRun={demoDryRun}
+        setDemoDryRun={setDemoDryRun}
+        demoConfirmText={demoConfirmText}
+        setDemoConfirmText={setDemoConfirmText}
+        demoSubmitting={demoSubmitting}
+        demoWriteBlocked={demoWriteBlocked}
+        handleLoadDemo={handleLoadDemo}
+        notionDemoOpen={notionDemoOpen}
+        closeNotionDemoModal={closeNotionDemoModal}
+        notionDemoError={notionDemoError}
+        notionDemoProgress={notionDemoProgress}
+        notionDemoLoading={notionDemoLoading}
+        notionDemoPlan={notionDemoPlan}
+        notionDemoWarnings={notionDemoWarnings}
+        notionPlanToCreate={notionPlanToCreate}
+        notionDemoConfirm={notionDemoConfirm}
+        setNotionDemoConfirm={setNotionDemoConfirm}
+        notionDemoSubmitting={notionDemoSubmitting}
+        notionDemoBlocked={notionDemoBlocked}
+        handleCreateNotionDemo={handleCreateNotionDemo}
+        ackTarget={ackTarget}
+        bulkAckMode={bulkAckMode}
+        closeAckModal={closeAckModal}
+        ackError={ackError}
+        ackNote={ackNote}
+        setAckNote={setAckNote}
+        ackExpiresAt={ackExpiresAt}
+        setAckExpiresAt={setAckExpiresAt}
+        ackSubmitting={ackSubmitting}
+        handleAcknowledge={handleAcknowledge}
+        fixTarget={fixTarget}
+        closeFixModal={closeFixModal}
+        fixError={fixError}
+        fixSubmitting={fixSubmitting}
+        handleCreateFixTask={handleCreateFixTask}
+      />
 
       <DiffDetailModal
         finding={detailFinding}

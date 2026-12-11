@@ -1,12 +1,14 @@
 /**
- * Drift Ledger — Audit Report Export Modal (Markdown, Slack Digest, CSV, SOC 2 Offline JSON Bundle).
+ * Drift Ledger — Audit Report Export Modal with Executive Summary Strip & SOC 2 Offline Verifier Receipt.
  * Created 2026-12-06.
  */
 import React from 'react';
 import {
+  Box,
   Button,
   CodeBlock,
   Inline,
+  Lozenge,
   Modal,
   ModalBody,
   ModalFooter,
@@ -16,12 +18,23 @@ import {
   Spinner,
   Stack,
   Text,
+  xcss,
 } from '@forge/react';
 import {
   formatAuditCsv,
   formatAuditMarkdown,
   formatSlackDigest,
+  severityCounts,
 } from './helpers.jsx';
+
+const receiptStripStyle = xcss({
+  backgroundColor: 'elevation.surface',
+  borderColor: 'color.border',
+  borderStyle: 'solid',
+  borderWidth: 'border.width',
+  borderRadius: 'radius.small',
+  padding: 'space.150',
+});
 
 export function ExportAuditModal({
   open = false,
@@ -38,6 +51,11 @@ export function ExportAuditModal({
   auditBundleLoading = false,
   auditBundleText = '',
 }) {
+  const counts = severityCounts(filteredFindings);
+  const headShort = ledgerIntegrity?.headHash ? String(ledgerIntegrity.headHash).slice(0, 12) : null;
+  const affectedItems = new Set((filteredFindings || []).map((f) => f?.workItemKey).filter(Boolean)).size;
+  const affectedReqs = new Set((filteredFindings || []).map((f) => f?.requirementId).filter(Boolean)).size;
+
   return (
     <ModalTransition>
       {open ? (
@@ -47,6 +65,31 @@ export function ExportAuditModal({
           </ModalHeader>
           <ModalBody>
             <Stack space="space.150">
+              {/* Executive Audit Summary & Hash-Chain Receipt Strip */}
+              <Box xcss={receiptStripStyle}>
+                <Inline spread="space-between" alignBlock="center" shouldWrap>
+                  <Inline space="space.075" alignBlock="center" shouldWrap>
+                    <Lozenge appearance={rawScore && rawScore.value >= 80 ? 'success' : rawScore && rawScore.value >= 50 ? 'moved' : 'removed'}>
+                      {`Score: ${rawScore && typeof rawScore.value === 'number' ? rawScore.value : '—'}/100`}
+                    </Lozenge>
+                    <Lozenge appearance="removed">{`${counts.high} HIGH`}</Lozenge>
+                    <Lozenge appearance="moved">{`${counts.medium} MED`}</Lozenge>
+                    <Lozenge appearance="default">{`${counts.low} LOW`}</Lozenge>
+                    <Text size="small" color="color.text.subtle">
+                      {`${affectedReqs} brief(s) · ${affectedItems} Jira item(s)`}
+                    </Text>
+                  </Inline>
+                  <Inline space="space.075" alignBlock="center" shouldWrap>
+                    {ledgerIntegrity?.verified ? (
+                      <Lozenge appearance="success">
+                        {`Hash-chain verified (${ledgerIntegrity.hashedEntries || 0} entries)`}
+                      </Lozenge>
+                    ) : null}
+                    {headShort ? <Lozenge appearance="default">{`Head ${headShort}`}</Lozenge> : null}
+                  </Inline>
+                </Inline>
+              </Box>
+
               <Inline spread="space-between" alignBlock="center" shouldWrap>
                 <Inline space="space.075" alignBlock="center" shouldWrap>
                   <Button
@@ -80,6 +123,11 @@ export function ExportAuditModal({
                     : `Exporting all ${activeFindings.length} finding(s)`}
                 </Text>
               </Inline>
+              {auditFormat === 'json' ? (
+                <Text size="small" color="color.text.subtle">
+                  {`Verify independently offline: node scripts/verify-bundle.js <bundle.json>${headShort ? ` --expected-head ${ledgerIntegrity.headHash}` : ''}`}
+                </Text>
+              ) : null}
               {auditBundleLoading && auditFormat === 'json' ? (
                 <Inline space="space.100" alignBlock="center">
                   <Spinner size="small" />

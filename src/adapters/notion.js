@@ -110,7 +110,7 @@ function propertyValue(p) {
  * Pure parser: Notion database query results → Requirement[].
  * Property names follow the Confluence table header (REQ-ID, Title, Pack, Version, Status, fields..., Acceptance).
  */
-function parseNotionRows(rows, { userNames, reqIdPrefixes } = {}) {
+function parseNotionRows(rows, { userNames, reqIdPrefixes, fieldAliases } = {}) {
   const out = [];
   for (const row of rows || []) {
     const props = row.properties || {};
@@ -138,7 +138,7 @@ function parseNotionRows(rows, { userNames, reqIdPrefixes } = {}) {
         updatedAt: row.last_edited_time || null,
         updatedBy: editorLabel,
       },
-      { reqIdPrefixes },
+      { reqIdPrefixes, fieldAliases },
     );
     const pageId = row.id ? compactId(row.id) : null;
     for (const r of reqs) {
@@ -304,7 +304,7 @@ function createNotionClient({ token, fetchImpl } = {}) {
  * service turns either into a warning so the scan runs with sourcesComplete=false (no false DANGLING_LINK).
  * @returns {Promise<{requirements:object[], hasMore:boolean, warnings:string[]}>}
  */
-async function fetchNotionRequirementsWithMeta(databaseId, { token, env = process.env, fetchImpl, maxPages = 10, reqIdPrefixes } = {}) {
+async function fetchNotionRequirementsWithMeta(databaseId, { token, env = process.env, fetchImpl, maxPages = 10, reqIdPrefixes, fieldAliases } = {}) {
   const t = token || (env && env.NOTION_TOKEN) || null;
   if (!t || !databaseId) return { requirements: [], hasMore: false, warnings: [] };
   const client = createNotionClient({ token: t, fetchImpl });
@@ -312,7 +312,7 @@ async function fetchNotionRequirementsWithMeta(databaseId, { token, env = proces
   const userNames = await client.resolveUserNames(rows);
   const out = [...(warnings || [])];
   if (hasMore) out.push(`Notion database has more rows than Drift Ledger reads (${maxPages} pages of 100); some requirements were not read.`);
-  return { requirements: parseNotionRows(rows, { userNames, reqIdPrefixes }), hasMore: Boolean(hasMore), warnings: out };
+  return { requirements: parseNotionRows(rows, { userNames, reqIdPrefixes, fieldAliases }), hasMore: Boolean(hasMore), warnings: out };
 }
 
 /** Query a Notion database (all pages) and parse rows. Returns [] without a token. */
@@ -341,14 +341,14 @@ async function verifyToken(token, { fetchImpl } = {}) {
   return client.verifyMe();
 }
 
-async function fetchNotionPageRequirement(pageId, { token, env = process.env, fetchImpl, reqIdPrefixes } = {}) {
+async function fetchNotionPageRequirement(pageId, { token, env = process.env, fetchImpl, reqIdPrefixes, fieldAliases } = {}) {
   const t = token || (env && env.NOTION_TOKEN) || null;
   if (!t || !pageId) return null;
   const client = createNotionClient({ token: t, fetchImpl });
   const page = await client.retrievePage(pageId);
   if (!page) return null;
   const userNames = await client.resolveUserNames([page]);
-  return parseNotionRows([page], { userNames, reqIdPrefixes })[0] || null;
+  return parseNotionRows([page], { userNames, reqIdPrefixes, fieldAliases })[0] || null;
 }
 
 module.exports = {

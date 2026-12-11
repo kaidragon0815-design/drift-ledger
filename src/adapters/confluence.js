@@ -6,7 +6,7 @@
  */
 'use strict';
 
-const { decodeEntities, rowsToRequirements, toFieldKey, normalizeReqIdPrefixes } = require('./text');
+const { decodeEntities, rowsToRequirements, toFieldKey, canonicalFieldKey, normalizeReqIdPrefixes } = require('./text');
 const { forgeApi, ensureOk, fetchWithRetry } = require('./forge');
 
 function stripTags(html) {
@@ -27,10 +27,11 @@ function cellTextKey(cell) {
   return toFieldKey(Array.isArray(cell) ? cell.join(' ') : cell);
 }
 
-function findHeaderCol(cells) {
+function findHeaderCol(cells, fieldAliases = null) {
   if (!Array.isArray(cells) || cells.length < 2) return -1;
   const maxCol = Math.min(2, cells.length - 1);
   for (let c = 0; c <= maxCol; c++) {
+    if (fieldAliases && canonicalFieldKey(cells[c], 'core', fieldAliases) === 'id') return c;
     const k = cellTextKey(cells[c]);
     if (STRONG_ID_KEYS.has(k)) return c;
     if (ALL_ID_KEYS.has(k) && cells.length >= 3) return c;
@@ -272,7 +273,7 @@ function parseRequirementTable(body, pageMeta = {}, opts = {}) {
     let headerIdx = -1;
     let idCol = -1;
     for (let i = 0; i < rows.length; i++) {
-      const c = findHeaderCol(rows[i]);
+      const c = findHeaderCol(rows[i], opts.fieldAliases);
       if (c !== -1) {
         headerIdx = i;
         idCol = c;
@@ -281,10 +282,10 @@ function parseRequirementTable(body, pageMeta = {}, opts = {}) {
     }
     let horizWarnings = [];
     const isTwoColCard = rows.length >= 2 && rows.every((r) => Array.isArray(r) && (r.length === 2 || r.length === 1)) && rows.some((r) => r.length === 2);
-    if (headerIdx !== -1 && !(isTwoColCard && idCol === 0 && rows.length >= 3 && !ALL_ID_KEYS.has(cellTextKey(rows[0][0])))) {
+    if (headerIdx !== -1 && !(isTwoColCard && idCol === 0 && rows.length >= 3 && !ALL_ID_KEYS.has(cellTextKey(rows[0][0])) && canonicalFieldKey(rows[0][0], 'core', opts.fieldAliases) !== 'id')) {
       const hdr = alignIdColumn(rows[headerIdx], idCol);
       const dataRows = rows.slice(headerIdx + 1).map((r) => alignIdColumn(r, idCol));
-      const parsed = rowsToRequirements(hdr, dataRows, base, { reqIdPrefixes: opts.reqIdPrefixes });
+      const parsed = rowsToRequirements(hdr, dataRows, base, { reqIdPrefixes: opts.reqIdPrefixes, fieldAliases: opts.fieldAliases });
       if (parsed.truncated) truncated = true;
       if (parsed.length > 0) {
         if (Array.isArray(parsed.parseWarnings)) parseWarnings.push(...parsed.parseWarnings);
@@ -303,11 +304,13 @@ function parseRequirementTable(body, pageMeta = {}, opts = {}) {
         const vTxt = String(Array.isArray(r[1]) ? r[1].join(' ') : r[1] || '').trim();
         return !(/^(property|field|key|attribute|項目|欄位|屬性|名稱)$/i.test(kTxt) && /^(value|content|details|val|值|內容|數值)$/i.test(vTxt));
       });
-      const hasIdKey = cleanRows.some((r) => ALL_ID_KEYS.has(cellTextKey(r[0])));
+      const hasIdKey = cleanRows.some(
+        (r) => ALL_ID_KEYS.has(cellTextKey(r[0])) || canonicalFieldKey(r[0], 'core', opts.fieldAliases) === 'id',
+      );
       if (hasIdKey && cleanRows.length >= 1) {
         const kvHeader = cleanRows.map((r) => (Array.isArray(r[0]) ? r[0].join(' ') : String(r[0] || '')));
         const kvRow = cleanRows.map((r) => r[1]);
-        const parsed = rowsToRequirements(kvHeader, [kvRow], base, { reqIdPrefixes: opts.reqIdPrefixes });
+        const parsed = rowsToRequirements(kvHeader, [kvRow], base, { reqIdPrefixes: opts.reqIdPrefixes, fieldAliases: opts.fieldAliases });
         if (parsed.length > 0) {
           if (Array.isArray(parsed.parseWarnings)) parseWarnings.push(...parsed.parseWarnings);
           out.push(...parsed);
@@ -318,7 +321,7 @@ function parseRequirementTable(body, pageMeta = {}, opts = {}) {
     if (horizWarnings.length) parseWarnings.push(...horizWarnings);
   }
   if (out.length === 0 && adfDoc) {
-    const fromSections = parseAdfHeadingSections(adfDoc, base, { reqIdPrefixes: opts.reqIdPrefixes });
+    const fromSections = parseAdfHeadingSections(adfDoc, base, { reqIdPrefixes: opts.reqIdPrefixes, fieldAliases: opts.fieldAliases });
     if (fromSections.length > 0) out.push(...fromSections);
   }
   if (out.length === 0 && tables.length > 0 && parseWarnings.length === 0) {
@@ -332,7 +335,7 @@ function parseRequirementTable(body, pageMeta = {}, opts = {}) {
 }
 
 /** Fetch a page (as the current user or app in background triggers) and parse its requirement table. */
-async function fetchRequirementsFromPage(pageId, { asApp = false, reqIdPrefixes } = {}) {
+async function fetchRequirementsFromPage(pageId, { asApp = false, reqIdPrefixes, fieldAliases } = {}) {
   if (!/^\d{1,20}$/.test(String(pageId))) throw new Error(`Invalid Confluence page id "${pageId}"`);
   const { api, route } = forgeApi();
   const actor = asApp ? api.asApp() : api.asUser();
@@ -362,7 +365,7 @@ async function fetchRequirementsFromPage(pageId, { asApp = false, reqIdPrefixes 
     lastUpdated: (page.version && page.version.createdAt) || null,
     lastUpdatedBy: (page.version && page.version.authorId) || null,
   };
-  return parseRequirementTable(body, meta, { reqIdPrefixes });
+  return parseRequirementTable(body, meta, { reqIdPrefixes, fieldAliases });
 }
 
 module.exports = { parseRequirementTable, fetchRequirementsFromPage, storageTables, adfTables };

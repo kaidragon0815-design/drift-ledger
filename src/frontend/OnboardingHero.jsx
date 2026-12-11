@@ -1,8 +1,8 @@
 /**
- * Drift Ledger — First-run Onboarding Hero with 3-second instant drift contrast card.
+ * Drift Ledger — First-run Onboarding Hero with 4-industry instant 3-second drift contrast switcher.
  * Created 2026-12-06.
  */
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Box,
   Button,
@@ -54,6 +54,53 @@ const latestCardStyle = xcss({
   padding: 'space.150',
 });
 
+const EXAMPLE_CATCHES = [
+  {
+    key: 'campaign',
+    label: 'Campaign',
+    badge: 'Done & stale',
+    headline: 'DL-14 [Done] · REQ-C01 Promo Discount Drift',
+    builtLabel: 'Built against (Jira baseline)',
+    builtValue: 'Discount: 20%',
+    nowLabel: 'Now required (latest brief)',
+    nowValue: 'Discount: 25%',
+    impact: 'Discount (%) shifted by +5 percentage points (20% → 25%) after creative sign-off. Zero LLM guesswork — every diff links to exact evidence.',
+  },
+  {
+    key: 'mold-eco',
+    label: 'Mold ECO',
+    badge: 'CNC scrap risk',
+    headline: 'DL-22 [In Progress] · ECO-0417 Cavity Tolerance Drift',
+    builtLabel: 'Built against (Rev C baseline)',
+    builtValue: 'Rev C · ±0.08 mm',
+    nowLabel: 'Now required (Rev D ECO)',
+    nowValue: 'Rev D · ±0.05 mm',
+    impact: 'Tolerance tightened by -37.5% (0.08mm → 0.05mm, metric/imperial & fullwidth equivalents normalized) — blocks tooling release before scrap.',
+  },
+  {
+    key: 'print-proof',
+    label: 'Print Proof',
+    badge: 'Reprint risk',
+    headline: 'DL-31 [In Progress] · REQ-P02 Approved Print Proof',
+    builtLabel: 'Built against (attached file)',
+    builtValue: 'box_draft_v3.ai',
+    nowLabel: 'Now required (signed proof)',
+    nowValue: 'box_approved_v4.ai',
+    impact: 'Jira attachment cross-check flags unapproved draft proofs & Pantone spot color drift before plate-making.',
+  },
+  {
+    key: 'insurance',
+    label: 'Insurance',
+    badge: 'Compliance gate',
+    headline: 'DL-40 [In Progress] · REQ-I05 SME Policy Coverage',
+    builtLabel: 'Built against (Terms 2026.1)',
+    builtValue: 'Limit: TWD 5,000,000',
+    nowLabel: 'Now required (Terms 2026.2)',
+    nowValue: 'Limit: TWD 8,000,000',
+    impact: 'Coverage limit variance +3,000,000 (+60.0%) caught against effective policy date; historical policies before effectiveDate never false-alarm.',
+  },
+];
+
 export function OnboardingHero({
   onboarding = {},
   heroPreviewLoading = false,
@@ -61,6 +108,9 @@ export function OnboardingHero({
   onQuickDemoPreview,
   onOpenDemoModal,
 }) {
+  const [selectedExample, setSelectedExample] = useState(0);
+  const example = EXAMPLE_CATCHES[selectedExample] || EXAMPLE_CATCHES[0];
+
   return (
     <Box xcss={heroCardStyle}>
       <Stack space="space.250">
@@ -85,34 +135,49 @@ export function OnboardingHero({
           </Inline>
         </Stack>
 
-        {/* 3-second visual proof card: instant stale vs latest diff preview */}
+        {/* 3-second visual proof card with 4-industry instant switcher */}
         <Box xcss={checklistBoxStyle}>
           <Stack space="space.150">
-            <Inline space="space.075" alignBlock="center" shouldWrap>
-              <Lozenge appearance="removed">HIGH</Lozenge>
-              <Lozenge appearance="removed">Ship Gate: Blocked</Lozenge>
-              <Text weight="semibold">Example catch — DL-14 [Done] · REQ-C01 Promo Discount Drift</Text>
+            <Inline spread="space-between" alignBlock="center" shouldWrap>
+              <Inline space="space.075" alignBlock="center" shouldWrap>
+                <Lozenge appearance="removed">HIGH</Lozenge>
+                <Lozenge appearance="removed">Ship Gate: Blocked</Lozenge>
+                <Lozenge appearance="moved">{example.badge}</Lozenge>
+                <Text weight="semibold">{example.headline}</Text>
+              </Inline>
+              <Inline space="space.050" alignBlock="center" shouldWrap>
+                {EXAMPLE_CATCHES.map((ex, idx) => (
+                  <Button
+                    key={ex.key}
+                    appearance={idx === selectedExample ? 'default' : 'subtle'}
+                    spacing="compact"
+                    onClick={() => setSelectedExample(idx)}
+                  >
+                    {ex.label}
+                  </Button>
+                ))}
+              </Inline>
             </Inline>
             <Grid templateColumns="1fr 1fr" columnGap="space.150">
               <Box xcss={staleCardStyle}>
                 <Stack space="space.050">
                   <Text size="small" color="color.text.subtle" weight="semibold">
-                    Built against (Jira baseline)
+                    {example.builtLabel}
                   </Text>
-                  <Heading size="small">Discount: 20%</Heading>
+                  <Heading size="small">{example.builtValue}</Heading>
                 </Stack>
               </Box>
               <Box xcss={latestCardStyle}>
                 <Stack space="space.050">
                   <Text size="small" color="color.text.subtle" weight="semibold">
-                    Now required (latest brief)
+                    {example.nowLabel}
                   </Text>
-                  <Heading size="small">Discount: 25%</Heading>
+                  <Heading size="small">{example.nowValue}</Heading>
                 </Stack>
               </Box>
             </Grid>
             <Text size="small" color="color.text.subtle">
-              Discount (%) shifted by +5 percentage points (20% → 25%) after launch sign-off. Zero LLM guessing — every diff links to exact evidence.
+              {example.impact}
             </Text>
           </Stack>
         </Box>

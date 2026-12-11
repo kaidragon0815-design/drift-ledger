@@ -108,8 +108,43 @@ const PACK_DISAMBIGUATION = {
   生效日: { 'mold-eco': 'revEffectiveDate' },
 };
 
-function canonicalFieldKey(rawHeaderOrKey, pack) {
-  const k = SPECIAL[rawHeaderOrKey] ? rawHeaderOrKey : toFieldKey(Array.isArray(rawHeaderOrKey) ? rawHeaderOrKey.join(' ') : rawHeaderOrKey);
+function stripTrailingUnitParens(header) {
+  const raw = String(Array.isArray(header) ? header.join(' ') : header || '').trim();
+  const stripped = raw.replace(/(?:\s*[（(][^()（）]{1,20}[)）])+$/g, '').trim();
+  return stripped || raw;
+}
+
+function buildAliasMap(fieldAliases) {
+  const map = new Map();
+  if (!fieldAliases || typeof fieldAliases !== 'object' || Array.isArray(fieldAliases)) return map;
+  for (const [k, v] of Object.entries(fieldAliases)) {
+    const src = String(k || '').trim();
+    const dst = String(v || '').trim();
+    if (!src || !dst) continue;
+    const canonDst = SPECIAL[toFieldKey(dst)] || (FORBIDDEN_FIELD_KEYS.has(dst) ? '' : dst);
+    if (!canonDst || FORBIDDEN_FIELD_KEYS.has(canonDst.toLowerCase())) continue;
+    map.set(src.toLowerCase(), canonDst);
+    const stripped = stripTrailingUnitParens(src);
+    if (stripped) map.set(stripped.toLowerCase(), canonDst);
+    const fk = toFieldKey(stripped || src);
+    if (fk) map.set(fk.toLowerCase(), canonDst);
+  }
+  return map;
+}
+
+function canonicalFieldKey(rawHeaderOrKey, pack, fieldAliases = null) {
+  const rawStr = String(Array.isArray(rawHeaderOrKey) ? rawHeaderOrKey.join(' ') : rawHeaderOrKey || '').trim();
+  if (!rawStr) return '';
+  const stripped = stripTrailingUnitParens(rawStr);
+  if (fieldAliases) {
+    const aliasMap = fieldAliases instanceof Map ? fieldAliases : buildAliasMap(fieldAliases);
+    const hit =
+      aliasMap.get(rawStr.toLowerCase()) ||
+      aliasMap.get(stripped.toLowerCase()) ||
+      aliasMap.get(toFieldKey(stripped).toLowerCase());
+    if (hit) return FORBIDDEN_FIELD_KEYS.has(hit) ? '' : hit;
+  }
+  const k = SPECIAL[rawStr] ? rawStr : SPECIAL[stripped] ? stripped : toFieldKey(stripped);
   if (!k) return '';
   const cleanPack = String(pack || '').trim().toLowerCase();
   if (cleanPack && PACK_DISAMBIGUATION[k] && PACK_DISAMBIGUATION[k][cleanPack]) {
@@ -158,8 +193,9 @@ function boundFieldValue(val) {
  */
 function rowsToRequirements(header, rows, base, opts = {}) {
   const reqIdRe = buildReqIdRegex(opts && opts.reqIdPrefixes);
-  const rawTokens = header.map((h) => toFieldKey(Array.isArray(h) ? h.join(' ') : h));
-  const baseKeys = rawTokens.map((k) => canonicalFieldKey(k, base && base.defaultPack));
+  const aliasMap = buildAliasMap(opts && opts.fieldAliases);
+  const rawHeaders = header.map((h) => (Array.isArray(h) ? h.join(' ') : String(h || '')));
+  const baseKeys = rawHeaders.map((h) => canonicalFieldKey(h, base && base.defaultPack, aliasMap));
   const packColIdx = baseKeys.indexOf('pack');
   const allRows = Array.isArray(rows) ? rows : [];
   const truncated = allRows.length > 500;
@@ -168,7 +204,7 @@ function rowsToRequirements(header, rows, base, opts = {}) {
   allRows.slice(0, 500).forEach((row, idx) => {
     const rawRowPack = packColIdx !== -1 && row[packColIdx] !== undefined ? String(Array.isArray(row[packColIdx]) ? row[packColIdx].join(' ') : row[packColIdx]).trim().toLowerCase() : '';
     const rowPack = rawRowPack || (base && base.defaultPack) || 'core';
-    const keys = rawTokens.map((k) => canonicalFieldKey(k, rowPack));
+    const keys = rawHeaders.map((h) => canonicalFieldKey(h, rowPack, aliasMap));
     const rec = { fields: {}, acceptance: [] };
     keys.forEach((k, i) => {
       const cell = row[i] === undefined ? '' : row[i];

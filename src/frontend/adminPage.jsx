@@ -7,6 +7,7 @@ import ForgeReconciler, {
   Box,
   Button,
   ButtonGroup,
+  Checkbox,
   Form,
   Heading,
   Inline,
@@ -69,6 +70,7 @@ function AdminPageApp() {
   const [notion, setNotion] = useState({ configured: false, last4: null, savedAt: null, savedBy: null, source: null });
   const [banner, setBanner] = useState(null);
   const [allowedProjectsInput, setAllowedProjectsInput] = useState('');
+  const [strictAllowlist, setStrictAllowlist] = useState(false);
   const [savingPolicy, setSavingPolicy] = useState(false);
   const [policyError, setPolicyError] = useState(null);
   const [autoscanHealth, setAutoscanHealth] = useState(null);
@@ -110,6 +112,7 @@ function AdminPageApp() {
         setDatabaseIdInput((prev) => prev || String(res.defaults.notionDatabaseId));
       }
       setAllowedProjectsInput(Array.isArray(res?.defaults?.allowedProjects) ? res.defaults.allowedProjects.join(', ') : '');
+      setStrictAllowlist(Boolean(res?.defaults?.strictAllowlist));
       setAutoscanHealth(res?.autoscanHealth || null);
       const [pRes, logRes] = await Promise.all([
         invoke('getPortfolioSummary', { limit: 50, offset: 0 }).catch(() => null),
@@ -206,14 +209,18 @@ function AdminPageApp() {
         .split(/[\s,]+/)
         .map((s) => s.trim().toUpperCase())
         .filter(Boolean);
-      const res = await invoke('saveAdminPolicy', { allowedProjects });
+      const res = await invoke('saveAdminPolicy', { allowedProjects, strictAllowlist });
       setAllowedProjectsInput(Array.isArray(res?.defaults?.allowedProjects) ? res.defaults.allowedProjects.join(', ') : '');
+      setStrictAllowlist(Boolean(res?.defaults?.strictAllowlist));
+      const strictOn = Boolean(res?.defaults?.strictAllowlist);
       setBanner({
         appearance: 'success',
         title: 'Project allowlist saved',
         body: allowedProjects.length
           ? `Shared Notion integration is now restricted to project(s): ${allowedProjects.join(', ')}.`
-          : 'Shared Notion integration is available to all Jira projects on this site.',
+          : strictOn
+            ? 'Strict allowlist active with empty list: all projects are blocked from Notion until allowlisted.'
+            : 'Shared Notion integration is available to all Jira projects on this site.',
       });
       await loadSettings({ silent: true });
     } catch (err) {
@@ -424,9 +431,18 @@ function AdminPageApp() {
                 <Box xcss={subSectionStyle}>
                   <Stack space="space.150">
                     <Stack space="space.050">
-                      <Heading size="small">Project access allowlist</Heading>
+                      <Inline space="space.100" alignBlock="center" shouldWrap>
+                        <Heading size="small">Project access allowlist</Heading>
+                        <Lozenge appearance={strictAllowlist || allowedProjectsInput.trim() ? 'success' : 'moved'}>
+                          {strictAllowlist
+                            ? 'Strict allowlist active'
+                            : allowedProjectsInput.trim()
+                              ? 'Allowlist restricted'
+                              : 'Open to all projects'}
+                        </Lozenge>
+                      </Inline>
                       <Text size="small" color="color.text.subtle">
-                        Restrict Notion scanning to specific Jira project keys (comma-separated, e.g. DL, MKT). Leave empty to allow all projects on this Jira site.
+                        Restrict Notion scanning to specific Jira project keys (comma-separated, e.g. DL, MKT). Enable strict mode to deny all unlisted projects even when the list is empty.
                       </Text>
                     </Stack>
                     {policyError ? (
@@ -442,7 +458,7 @@ function AdminPageApp() {
                             id="allowed-projects-input"
                             name="allowedProjects"
                             value={allowedProjectsInput}
-                            placeholder="All projects (or e.g. DL, MKT)"
+                            placeholder="e.g. DL, MKT (or leave empty)"
                             isDisabled={savingPolicy}
                             onChange={(e) => setAllowedProjectsInput(e.target.value)}
                           />
@@ -450,6 +466,13 @@ function AdminPageApp() {
                             {savingPolicy ? 'Saving...' : 'Save allowlist'}
                           </Button>
                         </Inline>
+                        <Checkbox
+                          name="strictAllowlist"
+                          label="Strict allowlist mode (block all unlisted projects even if list is empty)"
+                          isChecked={strictAllowlist}
+                          isDisabled={savingPolicy}
+                          onChange={(e) => setStrictAllowlist(Boolean(e.target.checked))}
+                        />
                       </Stack>
                     </Form>
                   </Stack>

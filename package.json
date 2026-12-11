@@ -1,6 +1,6 @@
 {
   "name": "drift-ledger",
-  "version": "3.5.0",
+  "version": "3.6.0",
   "private": true,
   "description": "Drift Ledger - deterministic requirement drift ledger for Jira business teams (Codegeist 2026). Created 2026-12-06.",
   "license": "MIT",
@@ -10,7 +10,8 @@
   },
   "scripts": {
     "test": "node --test \"test/**/*.test.js\"",
-    "lint": "eslint src test eslint.config.js",
+    "lint": "eslint src test scripts eslint.config.js",
+    "verify:rovo": "node scripts/verify-rovo-actions.js",
     "forge:lint": "forge lint"
   },
   "dependencies": {

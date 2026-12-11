@@ -231,6 +231,24 @@ function normalizeConfig(input = {}) {
     const rawKey = input.auditCheckpointIssueKey ? String(input.auditCheckpointIssueKey).trim().toUpperCase() : '';
     out.auditCheckpointIssueKey = rawKey ? assertIssueKey(rawKey) : null;
   }
+  if (input.fieldAliases !== undefined) {
+    if (input.fieldAliases !== null && (typeof input.fieldAliases !== 'object' || Array.isArray(input.fieldAliases))) {
+      throw new Error('fieldAliases must be a key-value map');
+    }
+    const cleanAliases = {};
+    for (const [k, v] of Object.entries(input.fieldAliases || {})) {
+      const src = String(k || '').trim();
+      const dst = String(v || '').trim();
+      if (!src || !dst) continue;
+      if (src.length > 60 || dst.length > 60) throw new Error('Custom field alias name exceeds 60 characters');
+      if (FORBIDDEN_FIELD_KEYS.has(src) || FORBIDDEN_FIELD_KEYS.has(dst) || FORBIDDEN_FIELD_KEYS.has(src.toLowerCase()) || FORBIDDEN_FIELD_KEYS.has(dst.toLowerCase())) {
+        throw new Error('Invalid custom field alias key');
+      }
+      if (Object.keys(cleanAliases).length >= 30) throw new Error('At most 30 custom field aliases are supported');
+      cleanAliases[src] = dst;
+    }
+    if (Object.keys(cleanAliases).length > 0) out.fieldAliases = cleanAliases;
+  }
   return out;
 }
 
@@ -406,8 +424,9 @@ function createService(deps = {}) {
   async function getNotionAllowlistPolicy(projectKey) {
     const defaults = await store.getAdminDefaults();
     const allowlist = defaults && Array.isArray(defaults.allowedProjects) ? defaults.allowedProjects.map((x) => String(x).toUpperCase()) : [];
-    const allowed = !allowlist.length || allowlist.includes(projectKey);
-    return { allowlist, allowed };
+    const strictAllowlist = Boolean(defaults && defaults.strictAllowlist);
+    const allowed = strictAllowlist ? allowlist.includes(projectKey) : (!allowlist.length || allowlist.includes(projectKey));
+    return { allowlist, strictAllowlist, allowed };
   }
 
   async function getConfig(projectKey) {
@@ -433,11 +452,13 @@ function createService(deps = {}) {
     const pageIds = config.confluencePageIds || [];
     const dbIds = configNotionDbIds(config);
     const reqIdPrefixes = normalizeReqIdPrefixes(config.reqIdPrefixes);
-    const { allowlist, allowed: notionAllowed } = dbIds.length ? await getNotionAllowlistPolicy(projectKey) : { allowlist: [], allowed: true };
+    const { allowlist, strictAllowlist, allowed: notionAllowed } = dbIds.length ? await getNotionAllowlistPolicy(projectKey) : { allowlist: [], strictAllowlist: false, allowed: true };
     const token = dbIds.length && notionAllowed ? await notionAuth.resolveToken() : null;
     const notionWanted = dbIds.length > 0 && notionAllowed && Boolean(token);
     const useSharedSourceCache = background && typeof store.getSourceCache === 'function' && typeof store.setSourceCache === 'function';
-    const prefixSig = reqIdPrefixes.join(',');
+    const fieldAliases = config.fieldAliases || null;
+    const aliasSig = fieldAliases ? Object.entries(fieldAliases).map(([k, v]) => `${k}=${v}`).sort().join(';') : '';
+    const prefixSig = `${reqIdPrefixes.join(',')}${aliasSig ? `|${aliasSig}` : ''}`;
     const fetchConfluencePageCached = async (pageId) => {
       const ck = `conf:${pageId}:${prefixSig}`;
       if (useSharedSourceCache) {
@@ -446,7 +467,7 @@ function createService(deps = {}) {
           return hit.data;
         }
       }
-      const res = await confluence().fetchRequirementsFromPage(pageId, { asApp: Boolean(deps.asApp), reqIdPrefixes });
+      const res = await confluence().fetchRequirementsFromPage(pageId, { asApp: Boolean(deps.asApp), reqIdPrefixes, ...(fieldAliases ? { fieldAliases } : {}) });
       if (useSharedSourceCache) {
         const serializable = Array.isArray(res)
           ? {
@@ -467,7 +488,7 @@ function createService(deps = {}) {
           return hit.data;
         }
       }
-      const res = await fetchNotion(dbId, token, { reqIdPrefixes });
+      const res = await fetchNotion(dbId, token, { reqIdPrefixes, ...(fieldAliases ? { fieldAliases } : {}) });
       if (useSharedSourceCache) {
         await store.setSourceCache(ck, { cachedAtMs: nowMs(), data: res }).catch(() => {});
       }
@@ -508,7 +529,11 @@ function createService(deps = {}) {
     if (dbIds.length) {
       if (!notionAllowed) {
         sourceFailed = true;
-        warnings.push(`Notion database: access is restricted to administrator allowlisted projects (${allowlist.join(', ')}).`);
+        warnings.push(
+          strictAllowlist && allowlist.length === 0
+            ? 'Notion database: blocked by strict allowlist mode (no projects allowlisted in Drift Ledger admin settings).'
+            : `Notion database: access is restricted to administrator allowlisted projects (${allowlist.join(', ')}).`,
+        );
       } else if (notionWanted) {
         dbIds.forEach((dbId, j) => {
           const r = settled[pageIds.length + j];
@@ -561,13 +586,13 @@ function createService(deps = {}) {
   }
 
   /** Notion rows with completeness metadata (older injected adapters only expose fetchNotionRequirements). */
-  async function fetchNotion(databaseId, token, { reqIdPrefixes } = {}) {
+  async function fetchNotion(databaseId, token, { reqIdPrefixes, fieldAliases } = {}) {
     const n = notion();
     if (typeof n.fetchNotionRequirementsWithMeta === 'function') {
-      const m = (await n.fetchNotionRequirementsWithMeta(databaseId, { token, reqIdPrefixes })) || {};
+      const m = (await n.fetchNotionRequirementsWithMeta(databaseId, { token, reqIdPrefixes, fieldAliases })) || {};
       return { requirements: Array.isArray(m.requirements) ? m.requirements : [], warnings: Array.isArray(m.warnings) ? m.warnings : [] };
     }
-    return { requirements: (await n.fetchNotionRequirements(databaseId, { token, reqIdPrefixes })) || [], warnings: [] };
+    return { requirements: (await n.fetchNotionRequirements(databaseId, { token, reqIdPrefixes, fieldAliases })) || [], warnings: [] };
   }
 
   /**
@@ -1247,6 +1272,15 @@ function createService(deps = {}) {
       const cursor = await store.getAutoScanCursor();
       const idx = cursor ? ordered.indexOf(cursor) : -1;
       if (idx >= 0) ordered = [...ordered.slice(idx + 1), ...ordered.slice(0, idx + 1)];
+    }
+    if (ordered.length > 1 && typeof store.getScanStatus === 'function') {
+      const statuses = await mapLimit(ordered, 6, async (pk, orderIdx) => {
+        const st = await store.getScanStatus(pk).catch(() => null);
+        const ms = st && st.at ? Date.parse(st.at) : NaN;
+        return { pk, atMs: Number.isNaN(ms) ? -1 : ms, orderIdx };
+      });
+      statuses.sort((a, b) => a.atMs - b.atMs || a.orderIdx - b.orderIdx);
+      ordered = statuses.map((s) => s.pk);
     }
     const results = [];
     let timedOut = false;
@@ -2598,30 +2632,46 @@ function createService(deps = {}) {
       defaults: {
         notionDatabaseId: (defaults && defaults.notionDatabaseId) || null,
         allowedProjects: (defaults && Array.isArray(defaults.allowedProjects) && defaults.allowedProjects) || [],
+        ...(defaults && defaults.strictAllowlist !== undefined ? { strictAllowlist: Boolean(defaults.strictAllowlist) } : {}),
       },
       autoscanHealth: autoscanHealth ? { ...autoscanHealth, registeredCount: registeredProjects.length } : { registeredCount: registeredProjects.length, lastRunAt: null, failed: [] },
     };
   }
 
-  async function saveNotionToken({ token, verify = false, allowedProjects }, { by } = {}) {
+  async function saveNotionToken({ token, verify = false, allowedProjects, strictAllowlist }, { by } = {}) {
     await assertAdmin();
     if (verify && typeof notion().verifyToken === 'function') {
       await notion().verifyToken(token);
     }
     const saved = await notionAuth.save(token, { by: by || null });
-    if (allowedProjects !== undefined) {
+    if (allowedProjects !== undefined || strictAllowlist !== undefined) {
       const defaults = (await store.getAdminDefaults()) || {};
-      await store.setAdminDefaults({ ...defaults, allowedProjects: normalizeAllowedProjects(allowedProjects) });
+      await store.setAdminDefaults({
+        ...defaults,
+        ...(allowedProjects !== undefined ? { allowedProjects: normalizeAllowedProjects(allowedProjects) } : {}),
+        ...(strictAllowlist !== undefined ? { strictAllowlist: Boolean(strictAllowlist) } : {}),
+      });
     }
     return { ok: true, notion: { configured: true, last4: saved.last4, savedAt: saved.savedAt, savedBy: by || null, source: 'secret' } };
   }
 
-  async function saveAdminPolicy({ allowedProjects }) {
+  async function saveAdminPolicy({ allowedProjects, strictAllowlist }) {
     await assertAdmin();
     const defaults = (await store.getAdminDefaults()) || {};
-    const next = { ...defaults, allowedProjects: normalizeAllowedProjects(allowedProjects) };
+    const next = {
+      ...defaults,
+      allowedProjects: normalizeAllowedProjects(allowedProjects),
+      ...(strictAllowlist !== undefined ? { strictAllowlist: Boolean(strictAllowlist) } : {}),
+    };
     await store.setAdminDefaults(next);
-    return { ok: true, defaults: { notionDatabaseId: next.notionDatabaseId || null, allowedProjects: next.allowedProjects } };
+    return {
+      ok: true,
+      defaults: {
+        notionDatabaseId: next.notionDatabaseId || null,
+        allowedProjects: next.allowedProjects,
+        strictAllowlist: Boolean(next.strictAllowlist),
+      },
+    };
   }
 
   async function clearNotionToken() {

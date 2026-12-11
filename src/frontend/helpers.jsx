@@ -235,6 +235,36 @@ export function parseWatchedFields(raw) {
   return out;
 }
 
+/**
+ * Parse custom column/header aliases separated by commas or newlines: "Epic Ref=id, 折扣價=offerPrice".
+ * Rejects prototype-polluting keys and caps at 30 entries.
+ */
+export function parseFieldAliases(raw) {
+  const out = {};
+  if (!raw) return out;
+  for (const part of String(raw).split(/[\r\n,]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) continue;
+    const src = trimmed.slice(0, eq).trim().slice(0, 60);
+    const dst = trimmed.slice(eq + 1).trim().slice(0, 60);
+    if (!src || !dst) continue;
+    if (UNSAFE_WATCHED_KEYS.has(src.toLowerCase()) || UNSAFE_WATCHED_KEYS.has(dst.toLowerCase())) continue;
+    if (Object.keys(out).length >= 30) break;
+    out[src] = dst;
+  }
+  return out;
+}
+
+export function formatFieldAliases(aliases) {
+  if (!aliases || typeof aliases !== 'object' || Array.isArray(aliases)) return '';
+  return Object.entries(aliases)
+    .filter(([k, v]) => typeof k === 'string' && typeof v === 'string' && k.trim() && v.trim())
+    .map(([k, v]) => `${k.trim()}=${v.trim()}`)
+    .join(', ');
+}
+
 export function errorMessage(err, fallback = 'Unexpected error occurred.') {
   if (!err) return fallback;
   if (typeof err === 'string') return err;
@@ -941,6 +971,8 @@ export function estimateReworkExposure(finding) {
       notes.push(`${label} variance: ${sign}${diff}${pct} (${displayValue(ev.actual)} → ${displayValue(ev.expected)}) — verify financial exposure.`);
     } else if (/quantity|qty/i.test(ev.field)) {
       notes.push(`${label} variance: ${sign}${diff}${pct} (${oldN} → ${newN} units) — confirm inventory & tooling capacity.`);
+    } else {
+      notes.push(`${label} shifted by ${sign}${diff}${pct} (${displayValue(ev.actual)} → ${displayValue(ev.expected)})`);
     }
   }
   return notes.length ? notes.join(' | ') : null;
