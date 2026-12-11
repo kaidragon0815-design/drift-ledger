@@ -8,6 +8,8 @@
  */
 'use strict';
 
+const crypto = require('node:crypto');
+
 const ENTRY_TYPES = Object.freeze({
   OPENED: 'FINDING_OPENED',
   UPDATED: 'FINDING_UPDATED',
@@ -51,6 +53,8 @@ function replay(entries) {
         acknowledgedBy: null,
         note: null,
         fixIssueKey: null,
+        expiresAt: null,
+        reasonCode: null,
         timesOpened: (prev ? prev.timesOpened : 0) + 1,
       });
     } else if (e.type === ENTRY_TYPES.UPDATED && prev && prev.status !== 'resolved') {
@@ -64,6 +68,8 @@ function replay(entries) {
         acknowledgedAt: e.at,
         acknowledgedBy: e.by || null,
         note: hasOwn(e, 'note') ? e.note : prev.note,
+        expiresAt: e.expiresAt || null,
+        reasonCode: e.reasonCode || null,
       });
     } else if (e.type === ENTRY_TYPES.FIX_CREATED && prev && prev.status !== 'resolved') {
       state.set(e.findingId, {
@@ -77,6 +83,73 @@ function replay(entries) {
     }
   }
   return state;
+}
+
+/** Compute SHA-256 chain hash over an entry's immutable transition payload + prior hash. */
+function computeEntryHash(entry, prevHash = null) {
+  const payload = stableJson({
+    seq: entry.seq || 0,
+    at: entry.at || null,
+    type: entry.type || null,
+    findingId: entry.findingId || null,
+    by: entry.by || null,
+    note: entry.note ?? null,
+    fixIssueKey: entry.fixIssueKey || null,
+    expiresAt: entry.expiresAt || null,
+    reasonCode: entry.reasonCode || null,
+    severity: (entry.finding && entry.finding.severity) || null,
+    ruleId: (entry.finding && entry.finding.ruleId) || null,
+    prevHash: prevHash || null,
+  });
+  return crypto.createHash('sha256').update(payload).digest('hex').slice(0, 16);
+}
+
+function attachHashChain(newEntries, priorEntries) {
+  const sortedPrior = sortedEntries(priorEntries);
+  let prevHash = sortedPrior.length && sortedPrior[sortedPrior.length - 1].hash ? sortedPrior[sortedPrior.length - 1].hash : null;
+  for (const e of newEntries) {
+    if (prevHash) e.prevHash = prevHash;
+    e.hash = computeEntryHash(e, prevHash);
+    prevHash = e.hash;
+  }
+  return newEntries;
+}
+
+/** Verify tamper-evident SHA-256 hash chain integrity across ledger entries (legacy unhashed entries stay compatible). */
+function verifyLedgerIntegrity(entries) {
+  const list = sortedEntries(entries);
+  const hashed = list.filter((e) => typeof e.hash === 'string' && e.hash.length > 0);
+  if (!hashed.length) {
+    return { verified: true, totalEntries: list.length, hashedEntries: 0, brokenAtSeq: null, reason: null };
+  }
+  let started = false;
+  let prevHash = null;
+  for (const e of list) {
+    if (!started && !e.hash) continue;
+    started = true;
+    const expectedPrev = prevHash;
+    if ((e.prevHash || null) !== expectedPrev) {
+      return {
+        verified: false,
+        totalEntries: list.length,
+        hashedEntries: hashed.length,
+        brokenAtSeq: e.seq,
+        reason: `Broken chain link before seq ${e.seq}`,
+      };
+    }
+    const expectedHash = computeEntryHash(e, expectedPrev);
+    if (e.hash !== expectedHash) {
+      return {
+        verified: false,
+        totalEntries: list.length,
+        hashedEntries: hashed.length,
+        brokenAtSeq: e.seq,
+        reason: `Hash mismatch at seq ${e.seq}`,
+      };
+    }
+    prevHash = e.hash;
+  }
+  return { verified: true, totalEntries: list.length, hashedEntries: hashed.length, brokenAtSeq: null, reason: null };
 }
 
 /** Timestamp of the latest SCAN entry, or null. */
@@ -115,8 +188,15 @@ function applyScan(ledgerEntries, findings, { by = 'drift-ledger', now, allowRes
   let resolved = 0;
   for (const [id, f] of current) {
     const s = state.get(id);
-    if (!s || s.status === 'resolved') {
-      out.push({ seq: ++seq, at, type: ENTRY_TYPES.OPENED, findingId: id, by, note: s ? 'reopened' : null, finding: f });
+    const ackExpired =
+      s &&
+      s.status === 'acknowledged' &&
+      s.expiresAt &&
+      !Number.isNaN(Date.parse(s.expiresAt)) &&
+      Date.parse(at) >= Date.parse(s.expiresAt);
+    if (!s || s.status === 'resolved' || ackExpired) {
+      const note = ackExpired ? 'acknowledgement expired' : s ? 'reopened' : null;
+      out.push({ seq: ++seq, at, type: ENTRY_TYPES.OPENED, findingId: id, by, note, finding: f });
       opened++;
     } else if (findingNeedsUpdate(s.finding, f)) {
       out.push({ seq: ++seq, at, type: ENTRY_TYPES.UPDATED, findingId: id, by, note: 'finding details updated', finding: f });
@@ -137,35 +217,54 @@ function applyScan(ledgerEntries, findings, { by = 'drift-ledger', now, allowRes
     }
   }
   if (skipNoopScan && opened === 0 && updated === 0 && resolved === 0 && lastScanAt(ledgerEntries)) {
-    return out;
+    return attachHashChain(out, ledgerEntries);
   }
   out.push({ seq: seq + 1, at, type: ENTRY_TYPES.SCAN, findingId: null, by, note: `findings=${current.size} opened=${opened} updated=${updated} resolved=${resolved}` });
-  return out;
+  return attachHashChain(out, ledgerEntries);
 }
 
 /** New ACKNOWLEDGED entry (or [] if the finding is unknown or already resolved). */
-function acknowledge(ledgerEntries, findingId, { by, note, now } = {}) {
+function acknowledge(ledgerEntries, findingId, { by, note, now, expiresAt, reasonCode } = {}) {
   const s = replay(ledgerEntries).get(findingId);
   if (!s || s.status === 'resolved') return [];
   const nextNote = note === undefined || note === null ? null : String(note).slice(0, 500) || null;
-  return [{ seq: lastSeq(ledgerEntries) + 1, at: now || new Date().toISOString(), type: ENTRY_TYPES.ACKNOWLEDGED, findingId, by: by || null, note: nextNote }];
+  const cleanExp = expiresAt && !Number.isNaN(Date.parse(expiresAt)) ? String(expiresAt).trim().slice(0, 40) : null;
+  const cleanReason = reasonCode ? String(reasonCode).trim().slice(0, 40) : null;
+  return attachHashChain(
+    [
+      {
+        seq: lastSeq(ledgerEntries) + 1,
+        at: now || new Date().toISOString(),
+        type: ENTRY_TYPES.ACKNOWLEDGED,
+        findingId,
+        by: by || null,
+        note: nextNote,
+        ...(cleanExp ? { expiresAt: cleanExp } : {}),
+        ...(cleanReason ? { reasonCode: cleanReason } : {}),
+      },
+    ],
+    ledgerEntries,
+  );
 }
 
 /** New FIX_TASK_CREATED entry recording the linked fix issue key independently from user notes. */
 function recordFixTask(ledgerEntries, findingId, { fixIssueKey, by, note, now } = {}) {
   const s = replay(ledgerEntries).get(findingId);
   if (!s || s.status === 'resolved' || !fixIssueKey) return [];
-  return [
-    {
-      seq: lastSeq(ledgerEntries) + 1,
-      at: now || new Date().toISOString(),
-      type: ENTRY_TYPES.FIX_CREATED,
-      findingId,
-      fixIssueKey,
-      by: by || null,
-      note: note ? String(note).slice(0, 500) : `Fix task ${fixIssueKey} created`,
-    },
-  ];
+  return attachHashChain(
+    [
+      {
+        seq: lastSeq(ledgerEntries) + 1,
+        at: now || new Date().toISOString(),
+        type: ENTRY_TYPES.FIX_CREATED,
+        findingId,
+        fixIssueKey,
+        by: by || null,
+        note: note ? String(note).slice(0, 500) : `Fix task ${fixIssueKey} created`,
+      },
+    ],
+    ledgerEntries,
+  );
 }
 
 /** Split entries into storage chunks of CHUNK_SIZE. */
@@ -176,4 +275,36 @@ function chunkEntries(entries, size = CHUNK_SIZE) {
   return chunks;
 }
 
-module.exports = { ENTRY_TYPES, CHUNK_SIZE, replay, applyScan, acknowledge, recordFixTask, lastScanAt, lastSeq, chunkEntries };
+/** Open a single finding (e.g. direct Issue Panel action on unscanned project) with hash-chain integrity. */
+function openSingleFinding(ledgerEntries, finding, { by = 'drift-ledger', note = 'opened from issue trace', now } = {}) {
+  if (!finding || !finding.id) return [];
+  return attachHashChain(
+    [
+      {
+        seq: lastSeq(ledgerEntries) + 1,
+        at: now || new Date().toISOString(),
+        type: ENTRY_TYPES.OPENED,
+        findingId: finding.id,
+        by,
+        note,
+        finding,
+      },
+    ],
+    ledgerEntries,
+  );
+}
+
+module.exports = {
+  ENTRY_TYPES,
+  CHUNK_SIZE,
+  replay,
+  applyScan,
+  acknowledge,
+  recordFixTask,
+  openSingleFinding,
+  computeEntryHash,
+  verifyLedgerIntegrity,
+  lastScanAt,
+  lastSeq,
+  chunkEntries,
+};

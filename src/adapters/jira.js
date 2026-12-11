@@ -8,7 +8,8 @@
 const { forgeApi, ensureOk } = require('./forge');
 
 const LINK_PROPERTY = 'drift-ledger.link';
-const SEARCH_FIELDS = ['summary', 'status', 'assignee', 'duedate', 'labels', 'statuscategorychangedate', 'created', 'security'];
+const STATUS_PROPERTY = 'drift-ledger.status';
+const SEARCH_FIELDS = ['summary', 'status', 'assignee', 'duedate', 'labels', 'statuscategorychangedate', 'created', 'security', 'attachment'];
 const PROJECT_KEY_RE = /^[A-Z][A-Z0-9_]{1,9}$/;
 const ISSUE_KEY_RE = /^[A-Z][A-Z0-9_]+-\d+$/;
 
@@ -51,6 +52,14 @@ function issueToWorkItem(issue) {
     requirementId: link && link.requirementId ? link.requirementId : null,
     snapshot: link && link.snapshot ? link.snapshot : null,
     labels: Array.isArray(f.labels) ? f.labels : [],
+    attachments: Array.isArray(f.attachment)
+      ? f.attachment.slice(0, 50).map((a) => ({
+          filename: (a && a.filename) || '',
+          size: Number(a && a.size) || 0,
+          mimeType: (a && a.mimeType) || null,
+          created: (a && a.created) || null,
+        }))
+      : [],
   };
 }
 
@@ -163,6 +172,37 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
     const res = await asUser().requestJira(route`/rest/api/3/issue/${key}/properties/${LINK_PROPERTY}`, { method: 'DELETE', headers: { Accept: 'application/json' } });
     if (res && (res.status === 204 || res.status === 404 || res.ok)) return true;
     await ensureOk(res, `Delete link property of ${key}`);
+    return true;
+  }
+
+  /** Write compact drift status summary to Jira Issue Property `drift-ledger.status` for workflow validators & automation. */
+  async function setDriftStatus(issueKey, value) {
+    const key = assertIssueKey(issueKey);
+    await requestJson(route`/rest/api/3/issue/${key}/properties/${STATUS_PROPERTY}`, { method: 'PUT', body: JSON.stringify(value || {}) }, `Write drift status of ${key}`);
+    return true;
+  }
+
+  async function deleteDriftStatus(issueKey) {
+    const key = assertIssueKey(issueKey);
+    const res = await asUser().requestJira(route`/rest/api/3/issue/${key}/properties/${STATUS_PROPERTY}`, { method: 'DELETE', headers: { Accept: 'application/json' } });
+    if (res && (res.status === 204 || res.status === 404 || res.ok)) return true;
+    await ensureOk(res, `Delete drift status of ${key}`);
+    return true;
+  }
+
+  /** Incrementally add/remove Drift Ledger labels on a Jira issue when `syncLabels` is enabled. */
+  async function syncDriftLabels(issueKey, { add = [], remove = [] } = {}) {
+    const key = assertIssueKey(issueKey);
+    const ops = [
+      ...add.map((l) => ({ add: String(l) })),
+      ...remove.map((l) => ({ remove: String(l) })),
+    ];
+    if (!ops.length) return false;
+    await requestJson(
+      route`/rest/api/3/issue/${key}`,
+      { method: 'PUT', body: JSON.stringify({ update: { labels: ops } }) },
+      `Sync labels on ${key}`,
+    );
     return true;
   }
 
@@ -401,6 +441,9 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
     getLink,
     setLink,
     deleteLinkProperty,
+    setDriftStatus,
+    deleteDriftStatus,
+    syncDriftLabels,
     createIssue,
     linkIssues,
     transitionToCategory,
@@ -418,6 +461,7 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
 
 module.exports = {
   LINK_PROPERTY,
+  STATUS_PROPERTY,
   createJiraClient,
   issueToWorkItem,
   textToAdf,

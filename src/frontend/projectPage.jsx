@@ -228,6 +228,8 @@ function ProjectPageApp() {
   const [confluenceIdsInput, setConfluenceIdsInput] = useState('');
   const [notionDbInput, setNotionDbInput] = useState('');
   const [watchedFieldsInput, setWatchedFieldsInput] = useState('');
+  const [reqPrefixesInput, setReqPrefixesInput] = useState('REQ');
+  const [syncLabelsEnabled, setSyncLabelsEnabled] = useState(false);
   const [autoScanEnabled, setAutoScanEnabled] = useState(false);
   const [selectedPacks, setSelectedPacks] = useState(PACK_OPTIONS.map((p) => p.key));
   const [savingConfig, setSavingConfig] = useState(false);
@@ -282,6 +284,7 @@ function ProjectPageApp() {
   // Acknowledge modal state
   const [ackTarget, setAckTarget] = useState(null);
   const [ackNote, setAckNote] = useState('');
+  const [ackExpiresAt, setAckExpiresAt] = useState('');
   const [ackSubmitting, setAckSubmitting] = useState(false);
   const [ackError, setAckError] = useState(null);
 
@@ -293,8 +296,16 @@ function ProjectPageApp() {
   const syncConfigFields = useCallback((cfg) => {
     if (!cfg) return;
     setConfluenceIdsInput(Array.isArray(cfg.confluencePageIds) ? cfg.confluencePageIds.join(', ') : '');
-    setNotionDbInput(cfg.notionDatabaseId || '');
+    setNotionDbInput(
+      Array.isArray(cfg.notionDatabaseIds) && cfg.notionDatabaseIds.length
+        ? cfg.notionDatabaseIds.join(', ')
+        : cfg.notionDatabaseId || '',
+    );
     setWatchedFieldsInput(Array.isArray(cfg.watchedFields) ? cfg.watchedFields.join(', ') : '');
+    setReqPrefixesInput(
+      Array.isArray(cfg.reqIdPrefixes) && cfg.reqIdPrefixes.length ? cfg.reqIdPrefixes.join(', ') : 'REQ',
+    );
+    setSyncLabelsEnabled(cfg.syncLabels === true);
     setAutoScanEnabled(cfg.autoScan === true);
     setSelectedPacks(Array.isArray(cfg.packs) ? cfg.packs : PACK_OPTIONS.map((p) => p.key));
   }, []);
@@ -644,8 +655,11 @@ function ProjectPageApp() {
       setClearAllConfirm('');
       setPreviewData(null);
       setHistoryItems([]);
-      const linkSummary = res?.linksCleared
-        ? ` Cleared ${res.linksCleared} issue link propert${res.linksCleared === 1 ? 'y' : 'ies'}.`
+      const clearedCount = Array.isArray(res?.linksCleared)
+        ? res.linksCleared.length
+        : Number(res?.linksCleared) || 0;
+      const linkSummary = clearedCount > 0
+        ? ` Cleared ${clearedCount} issue link propert${clearedCount === 1 ? 'y' : 'ies'}.`
         : '';
       const demoNote = res?.demoWarning ? ` ${res.demoWarning}` : '';
       setBanner({
@@ -683,6 +697,7 @@ function ProjectPageApp() {
   const openAckModal = (finding) => {
     setAckTarget(finding);
     setAckNote(finding.note || '');
+    setAckExpiresAt(finding.expiresAt ? String(finding.expiresAt).slice(0, 10) : '');
     setAckError(null);
   };
 
@@ -690,6 +705,7 @@ function ProjectPageApp() {
     if (ackSubmitting) return;
     setAckTarget(null);
     setAckNote('');
+    setAckExpiresAt('');
     setAckError(null);
   };
 
@@ -702,6 +718,7 @@ function ProjectPageApp() {
         projectKey,
         findingId: ackTarget.id,
         note: ackNote.trim(),
+        ...(ackExpiresAt.trim() ? { expiresAt: ackExpiresAt.trim() } : {}),
       });
       if (!res?.ok) {
         setAckError(res?.error || 'Could not acknowledge finding.');
@@ -710,6 +727,7 @@ function ProjectPageApp() {
       const ackTitle = ackTarget.title || formatRuleLabel(ackTarget.ruleId);
       setAckTarget(null);
       setAckNote('');
+      setAckExpiresAt('');
       setBanner({
         appearance: 'success',
         title: 'Finding acknowledged',
@@ -775,14 +793,24 @@ function ProjectPageApp() {
     setConfigMessage(null);
     try {
       const confluencePageIds = parseConfluenceIds(confluenceIdsInput);
-      const notionDatabaseId = notionDbInput.trim() || null;
+      const notionDatabaseIds = parseConfluenceIds(notionDbInput).slice(0, 8);
+      const notionDatabaseId = notionDatabaseIds[0] || null;
+      const parsedPrefixes = reqPrefixesInput
+        .split(/[\s,;]+/)
+        .map((s) => s.trim().toUpperCase().replace(/-+$/, ''))
+        .filter((s) => /^[A-Z][A-Z0-9]{1,7}$/.test(s))
+        .slice(0, 10);
+      const reqIdPrefixes = parsedPrefixes.length ? parsedPrefixes : ['REQ'];
       const watchedFields = parseWatchedFields(watchedFieldsInput);
       const res = await invoke('saveConfig', {
         projectKey,
         confluencePageIds,
         notionDatabaseId,
+        notionDatabaseIds,
+        reqIdPrefixes,
         packs: selectedPacks,
         watchedFields,
+        syncLabels: syncLabelsEnabled,
         autoScan: autoScanEnabled,
       });
       if (res?.config) {
@@ -1271,7 +1299,7 @@ function ProjectPageApp() {
 
               <Stack space="space.050">
                 <Inline space="space.100" alignBlock="center" shouldWrap>
-                  <Label labelFor="settings-notion-db">Notion database ID (optional)</Label>
+                  <Label labelFor="settings-notion-db">Notion database ID(s) (optional, comma-separated)</Label>
                   {onboarding.notionConfigured ? (
                     <Lozenge appearance="success">Notion connected</Lozenge>
                   ) : null}
@@ -1281,11 +1309,11 @@ function ProjectPageApp() {
                   name="notionDatabaseId"
                   value={notionDbInput}
                   isDisabled={!canAdminister || savingConfig}
-                  placeholder="e.g. 12345678-1234-1234-1234-1234567890ab"
+                  placeholder="e.g. 12345678-1234-1234-1234-1234567890ab, ..."
                   onChange={(e) => setNotionDbInput(e.target.value)}
                 />
                 <Text size="small" color="color.text.subtle">
-                  The 32-character ID from the Notion database link. Jira admins manage the integration token in{' '}
+                  Enter up to 8 Notion database IDs (32-character hex or UUID). Jira admins manage the integration token in{' '}
                   <Link href="/jira/settings/apps" openNewTab>
                     Jira settings &gt; Apps &gt; Drift Ledger settings
                   </Link>
@@ -1323,7 +1351,22 @@ function ProjectPageApp() {
               </Stack>
 
               <Stack space="space.050">
-                <Text weight="semibold">Automatic background monitoring</Text>
+                <Label labelFor="settings-req-prefixes">Custom requirement ID prefixes (optional)</Label>
+                <Textfield
+                  id="settings-req-prefixes"
+                  name="reqIdPrefixes"
+                  value={reqPrefixesInput}
+                  isDisabled={!canAdminister || savingConfig}
+                  placeholder="e.g. REQ, ECO, CTL, SOW"
+                  onChange={(e) => setReqPrefixesInput(e.target.value)}
+                />
+                <Text size="small" color="color.text.subtle">
+                  Recognizes IDs like REQ-001, ECO-12, CTL-05, or SOW-3 across Notion, Confluence, and Jira issue keys.
+                </Text>
+              </Stack>
+
+              <Stack space="space.050">
+                <Text weight="semibold">Automatic background monitoring &amp; workflow enforcement</Text>
                 <Checkbox
                   name="autoScan"
                   label="Run hourly scheduled scan and check drift automatically when Jira work items are updated"
@@ -1331,7 +1374,23 @@ function ProjectPageApp() {
                   isDisabled={!canAdminister || savingConfig}
                   onChange={(e) => setAutoScanEnabled(Boolean(e.target.checked))}
                 />
+                <Checkbox
+                  name="syncLabels"
+                  label="Sync drift-high Jira label automatically during scans for JQL filters and boards"
+                  isChecked={syncLabelsEnabled}
+                  isDisabled={!canAdminister || savingConfig}
+                  onChange={(e) => setSyncLabelsEnabled(Boolean(e.target.checked))}
+                />
               </Stack>
+
+              <Box xcss={checklistBoxStyle}>
+                <Stack space="space.050">
+                  <Text weight="semibold">Workflow Ship Gate &amp; Jira Automation ready</Text>
+                  <Text size="small" color="color.text.subtle">
+                    Drift Ledger pre-registers two Jira workflow validators in Project settings &gt; Workflows: &quot;Drift Ledger — Block open high-risk drift&quot; and &quot;Drift Ledger — Strict compliance gate&quot;. Add either validator to your Done/Release transition. Jira Automation rules can also inspect issue.properties[&apos;drift-ledger.status&apos;].
+                  </Text>
+                </Stack>
+              </Box>
 
               <Inline space="space.100" alignBlock="center">
                 <Button type="submit" appearance="primary" isDisabled={!canAdminister || savingConfig}>
@@ -1382,6 +1441,9 @@ function ProjectPageApp() {
             <Inline space="space.100" alignBlock="center" shouldWrap>
               <Heading size="large">Drift Overview</Heading>
               <Lozenge appearance="inprogress">{projectKey}</Lozenge>
+              {overview?.ledgerIntegrity?.verified ? (
+                <Lozenge appearance="success">Hash chain verified</Lozenge>
+              ) : null}
               {onboarding.demoLoaded ? <Lozenge appearance="new">Demo loaded</Lozenge> : null}
               {isPreviewMode ? <Lozenge appearance="moved">Preview mode</Lozenge> : null}
             </Inline>
@@ -2212,6 +2274,17 @@ function ProjectPageApp() {
                     onChange={(e) => setAckNote(e.target.value)}
                   />
                 </Stack>
+                <Stack space="space.050">
+                  <Label labelFor="project-ack-expires">Review / expiry date (optional, YYYY-MM-DD)</Label>
+                  <Textfield
+                    id="project-ack-expires"
+                    name="ackExpiresAt"
+                    value={ackExpiresAt}
+                    maxLength={32}
+                    placeholder="YYYY-MM-DD"
+                    onChange={(e) => setAckExpiresAt(e.target.value)}
+                  />
+                </Stack>
               </Stack>
             </ModalBody>
             <ModalFooter>
@@ -2219,7 +2292,7 @@ function ProjectPageApp() {
                 Cancel
               </Button>
               <Button appearance="primary" isDisabled={ackSubmitting} onClick={handleAcknowledge}>
-                {ackSubmitting ? 'Saving...' : 'Acknowledge finding'}
+                {ackSubmitting ? 'Saving...' : ackTarget.note ? 'Save note' : 'Acknowledge finding'}
               </Button>
             </ModalFooter>
           </Modal>
@@ -2352,6 +2425,7 @@ function ProjectPageApp() {
                           score: rawScore,
                           lastScanAt: overview?.lastScanAt,
                           findings: filteredFindings,
+                          ledgerIntegrity: overview?.ledgerIntegrity,
                         })
                   }
                 />

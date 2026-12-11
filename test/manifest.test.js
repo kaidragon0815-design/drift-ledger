@@ -115,3 +115,15 @@ test('admin page module: UI Kit, resolver, title, resource; no new scopes', () =
   const scopes = [...manifest.split('scopes:')[1].split('external:')[0].matchAll(/- ([\w:-]+)/g)].map((m) => m[1]);
   assert.deepEqual(scopes, ['read:jira-work', 'write:jira-work', 'storage:app', 'read:page:confluence']);
 });
+
+test('workflow validator modules declare both ship gates without new scopes or external egress', () => {
+  assert.match(manifest, /jira:workflowValidator:/);
+  assert.match(manifest, /- key: drift-ledger-ship-gate\n/);
+  assert.match(manifest, /Drift Ledger — Block open high-risk drift/);
+  assert.match(manifest, /issue\.properties\['drift-ledger\.status'\]\.openHigh == 0/);
+  assert.match(manifest, /- key: drift-ledger-strict-gate\n/);
+  assert.match(manifest, /Drift Ledger — Strict compliance gate/);
+  assert.match(manifest, /issue\.properties\['drift-ledger\.status'\]\.openMedium == 0/);
+  const egress = [...manifest.split('external:')[1].matchAll(/-\s+address:\s+(\S+)/g)].map((m) => m[1]);
+  assert.deepEqual(egress, ['https://api.notion.com']);
+});

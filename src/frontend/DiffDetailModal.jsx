@@ -92,6 +92,9 @@ export function DiffDetailModal({ finding, isPreviewMode = false, onClose, onAck
                 </Lozenge>
                 <Lozenge appearance="default">{packShortLabel(finding.pack)}</Lozenge>
                 {finding.watched ? <Lozenge appearance="moved">Watched field</Lozenge> : null}
+                {finding.severity === 'high' && finding.status !== 'acknowledged' && finding.status !== 'resolved' ? (
+                  <Lozenge appearance="removed">Blocks Ship Gate</Lozenge>
+                ) : null}
                 <Text size="small" color="color.text.subtle">
                   {`${formatRuleLabel(finding.ruleId)} · ${finding.requirementId || 'Unlinked'}`}
                 </Text>

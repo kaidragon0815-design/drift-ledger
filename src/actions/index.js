@@ -183,7 +183,9 @@ async function linkRequirement(payload, runtimeContext) {
     const raw = payload && payload.requirementId;
     if (!issueKey || !raw) return { ok: false, errorCode: 'INVALID_INPUT', error: 'issueKey and requirementId are required.' };
     const requirementId = String(raw).trim().toUpperCase();
-    if (!/^REQ-[A-Z0-9_-]{1,60}$/.test(requirementId)) return { ok: false, errorCode: 'INVALID_INPUT', error: 'Invalid requirement id (expected REQ-...).' };
+    if (!/^[A-Z0-9][A-Z0-9_-]{0,15}-[A-Z0-9_-]{1,60}$/.test(requirementId)) {
+      return { ok: false, errorCode: 'INVALID_INPUT', error: 'Invalid requirement id (expected <PREFIX>-...).' };
+    }
     if (!isConfirmed(payload)) {
       const s = svc();
       const preview = typeof s.previewLinkRequirement === 'function' ? await s.previewLinkRequirement({ issueKey, requirementId }) : { issueKey, requirementId };

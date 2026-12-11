@@ -177,17 +177,25 @@ export function parseWatchedFields(raw) {
     if (/^[A-Za-z][A-Za-z0-9]*$/.test(trimmed)) {
       key = trimmed[0].toLowerCase() + trimmed.slice(1);
     } else {
-      const cleaned = trimmed.replace(/%/g, ' pct ').replace(/[^A-Za-z0-9]+/g, ' ').trim();
+      const cleaned = trimmed.normalize('NFC').replace(/%/g, ' pct ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
       if (!cleaned) continue;
       const words = cleaned.split(/\s+/);
-      key = words
-        .map((w, idx) => {
-          const isAllUpper = w.length > 1 && w === w.toUpperCase();
-          const base = isAllUpper ? w.toLowerCase() : w;
-          if (idx === 0) return base[0].toLowerCase() + base.slice(1);
-          return base[0].toUpperCase() + base.slice(1).toLowerCase();
-        })
-        .join('');
+      if (words.every((w) => /^[A-Za-z0-9]+$/.test(w))) {
+        key = words
+          .map((w, idx) => {
+            const isAllUpper = w.length > 1 && w === w.toUpperCase();
+            const base = isAllUpper ? w.toLowerCase() : w;
+            if (idx === 0) return base[0].toLowerCase() + base.slice(1);
+            return base[0].toUpperCase() + base.slice(1).toLowerCase();
+          })
+          .join('');
+      } else {
+        key = words
+          .map((w, idx) =>
+            /^[A-Za-z]/.test(w) ? (idx === 0 ? w.toLowerCase() : w[0].toUpperCase() + w.slice(1).toLowerCase()) : w,
+          )
+          .join('');
+      }
     }
     if (!key || UNSAFE_WATCHED_KEYS.has(key) || seen.has(key)) continue;
     seen.add(key);
@@ -516,7 +524,7 @@ export function formatFieldName(field) {
 export function reworkRiskHint(packKey, severity) {
   const appearance = severity === 'high' ? 'error' : severity === 'medium' ? 'warning' : 'information';
   if (severity === 'low') {
-    return { appearance, text: 'Low-severity hygiene check — review during regular review.' };
+    return { appearance, text: 'Low-severity hygiene check — address during regular planning.' };
   }
   switch (packKey) {
     case 'campaign':
@@ -697,7 +705,7 @@ function suggestAuditAction(f) {
 }
 
 /** Generate a clean Markdown audit report ready to paste into Confluence, Notion, or email. */
-export function formatAuditMarkdown({ projectKey, score, lastScanAt, findings }) {
+export function formatAuditMarkdown({ projectKey, score, lastScanAt, findings, ledgerIntegrity }) {
   const list = Array.isArray(findings) ? findings : [];
   const scoreLine = score && typeof score.value === 'number' ? `${score.value}/100 (${score.label || ''})` : 'N/A';
   const scanLine = formatTimestamp(lastScanAt) || 'Not scanned yet';
@@ -714,6 +722,9 @@ export function formatAuditMarkdown({ projectKey, score, lastScanAt, findings })
     `- **Drift Score:** ${scoreLine}`,
     `- **Last scan:** ${scanLine}`,
     `- **Total findings:** ${list.length}`,
+    ...(ledgerIntegrity && ledgerIntegrity.verified
+      ? [`- **Ledger integrity:** Verified (${ledgerIntegrity.hashedEntries || 0} hash-chained entries)`]
+      : []),
     '',
     '## Executive Summary',
     '',

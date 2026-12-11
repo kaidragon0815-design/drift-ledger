@@ -229,6 +229,17 @@ modules:
       handler: index.scheduledScan
     - key: issue-updated-fn
       handler: index.onIssueUpdated
+  jira:workflowValidator:
+    - key: drift-ledger-ship-gate
+      name: Drift Ledger — Block open high-risk drift
+      description: Blocks a workflow transition when Drift Ledger detects unacknowledged high-severity requirement drift on this work item.
+      expression: "issue.properties['drift-ledger.status'] == null || issue.properties['drift-ledger.status'].openHigh == 0"
+      errorMessage: "Blocked by Drift Ledger: this work item has open high-severity requirement drift. Open the Drift Ledger panel to inspect the diff, re-baseline, or acknowledge before shipping."
+    - key: drift-ledger-strict-gate
+      name: Drift Ledger — Strict compliance gate (block high & medium drift)
+      description: Blocks a workflow transition when Drift Ledger detects any open high- or medium-severity requirement drift on this work item.
+      expression: "issue.properties['drift-ledger.status'] == null || (issue.properties['drift-ledger.status'].openHigh == 0 && issue.properties['drift-ledger.status'].openMedium == 0)"
+      errorMessage: "Blocked by Drift Ledger (strict compliance): open high- or medium-severity requirement drift must be resolved, re-baselined, or acknowledged before transitioning."
 
 resources:
   - key: projectPage

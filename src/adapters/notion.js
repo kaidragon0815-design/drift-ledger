@@ -37,6 +37,17 @@ function richText(arr) {
   return (arr || []).map((t) => t.plain_text || (t.text && t.text.content) || '').join('');
 }
 
+/** Extract a stable fingerprint for a Notion `files` entry (strip ephemeral S3 query signatures). */
+function normalizeFileRef(f) {
+  if (!f || typeof f !== 'object') return '';
+  if (typeof f.name === 'string' && f.name.trim()) return f.name.trim();
+  const rawUrl = (f.file && f.file.url) || (f.external && f.external.url) || '';
+  if (!rawUrl) return '';
+  const cleanUrl = String(rawUrl).split('?')[0];
+  const tail = cleanUrl.split('/').filter(Boolean).pop();
+  return tail || cleanUrl;
+}
+
 /** Extract a plain JS value from a Notion property object. */
 function propertyValue(p) {
   if (!p || typeof p !== 'object') return '';
@@ -65,6 +76,23 @@ function propertyValue(p) {
       return p[p.type] || '';
     case 'people':
       return (p.people || []).map((u) => u.name || u.id);
+    case 'files':
+      return (p.files || []).map(normalizeFileRef).filter(Boolean);
+    case 'relation':
+      return (p.relation || []).map((r) => compactId(r && r.id) || (r && r.id)).filter(Boolean);
+    case 'rollup': {
+      if (!p.rollup) return '';
+      if (p.rollup.type === 'number') return p.rollup.number == null ? '' : p.rollup.number;
+      if (p.rollup.type === 'date') return p.rollup.date ? p.rollup.date.start : '';
+      if (p.rollup.type === 'array' && Array.isArray(p.rollup.array)) {
+        const vals = p.rollup.array.flatMap((el) => {
+          const v = propertyValue(el);
+          return Array.isArray(v) ? v : v !== '' && v != null ? [v] : [];
+        });
+        return vals.length ? vals : '';
+      }
+      return '';
+    }
     case 'formula': {
       if (!p.formula) return '';
       const fval = p.formula[p.formula.type];
@@ -82,22 +110,36 @@ function propertyValue(p) {
  * Pure parser: Notion database query results → Requirement[].
  * Property names follow the Confluence table header (REQ-ID, Title, Pack, Version, Status, fields..., Acceptance).
  */
-function parseNotionRows(rows, { userNames } = {}) {
+function parseNotionRows(rows, { userNames, reqIdPrefixes } = {}) {
   const out = [];
   for (const row of rows || []) {
     const props = row.properties || {};
     const names = Object.keys(props);
-    const header = [...SPECIAL_ORDER.filter((n) => names.some((x) => x.toLowerCase() === n.toLowerCase())), ...names.filter((n) => !SPECIAL_ORDER.some((s) => s.toLowerCase() === n.toLowerCase()))];
+    const baseHeader = [...SPECIAL_ORDER.filter((n) => names.some((x) => x.toLowerCase() === n.toLowerCase())), ...names.filter((n) => !SPECIAL_ORDER.some((s) => s.toLowerCase() === n.toLowerCase()))];
     const realName = (h) => names.find((x) => x.toLowerCase() === h.toLowerCase()) || h;
-    const cells = header.map((h) => propertyValue(props[realName(h)]));
+    const header = [...baseHeader];
+    const cells = baseHeader.map((h) => propertyValue(props[realName(h)]));
+    // Synthesize `<date>End` column when a Notion date property also sets an end date distinct from start.
+    for (const h of baseHeader) {
+      const p = props[realName(h)];
+      if (p && p.type === 'date' && p.date && p.date.end && p.date.end !== p.date.start) {
+        header.push(`${h} End`);
+        cells.push(p.date.end);
+      }
+    }
     const editorLabel = resolveEditorLabel(row.last_edited_by, userNames);
-    const reqs = rowsToRequirements(header, [cells], {
-      source: 'notion',
-      sourceRef: row.id ? `notion:${row.id}` : null,
-      version: 1,
-      updatedAt: row.last_edited_time || null,
-      updatedBy: editorLabel,
-    });
+    const reqs = rowsToRequirements(
+      header,
+      [cells],
+      {
+        source: 'notion',
+        sourceRef: row.id ? `notion:${row.id}` : null,
+        version: 1,
+        updatedAt: row.last_edited_time || null,
+        updatedBy: editorLabel,
+      },
+      { reqIdPrefixes },
+    );
     const pageId = row.id ? compactId(row.id) : null;
     for (const r of reqs) {
       out.push({
@@ -253,7 +295,7 @@ function createNotionClient({ token, fetchImpl } = {}) {
  * service turns either into a warning so the scan runs with sourcesComplete=false (no false DANGLING_LINK).
  * @returns {Promise<{requirements:object[], hasMore:boolean, warnings:string[]}>}
  */
-async function fetchNotionRequirementsWithMeta(databaseId, { token, env = process.env, fetchImpl, maxPages = 10 } = {}) {
+async function fetchNotionRequirementsWithMeta(databaseId, { token, env = process.env, fetchImpl, maxPages = 10, reqIdPrefixes } = {}) {
   const t = token || (env && env.NOTION_TOKEN) || null;
   if (!t || !databaseId) return { requirements: [], hasMore: false, warnings: [] };
   const client = createNotionClient({ token: t, fetchImpl });
@@ -261,7 +303,7 @@ async function fetchNotionRequirementsWithMeta(databaseId, { token, env = proces
   const userNames = await client.resolveUserNames(rows);
   const out = [...(warnings || [])];
   if (hasMore) out.push(`Notion database has more rows than Drift Ledger reads (${maxPages} pages of 100); some requirements were not read.`);
-  return { requirements: parseNotionRows(rows, { userNames }), hasMore: Boolean(hasMore), warnings: out };
+  return { requirements: parseNotionRows(rows, { userNames, reqIdPrefixes }), hasMore: Boolean(hasMore), warnings: out };
 }
 
 /** Query a Notion database (all pages) and parse rows. Returns [] without a token. */
@@ -294,6 +336,7 @@ module.exports = {
   NOTION_VERSION,
   parseNotionRows,
   propertyValue,
+  normalizeFileRef,
   isEnabled,
   compactId,
   pageUrl,

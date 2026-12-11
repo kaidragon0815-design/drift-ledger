@@ -11,11 +11,18 @@ function isSet(v) {
 }
 
 function toCamelKey(raw) {
-  const cleaned = String(raw || '').replace(/%/g, ' pct ').replace(/[^A-Za-z0-9]+/g, ' ').trim();
+  const cleaned = String(raw || '')
+    .normalize('NFC')
+    .replace(/%/g, ' pct ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
   if (!cleaned) return '';
   const words = cleaned.split(/\s+/);
-  if (words.length === 1) return words[0][0].toLowerCase() + words[0].slice(1);
-  return words.map((w, i) => (i === 0 ? w.toLowerCase() : w[0].toUpperCase() + w.slice(1).toLowerCase())).join('');
+  if (words.every((w) => /^[A-Za-z0-9]+$/.test(w))) {
+    if (words.length === 1) return words[0][0].toLowerCase() + words[0].slice(1);
+    return words.map((w, i) => (i === 0 ? w.toLowerCase() : w[0].toUpperCase() + w.slice(1).toLowerCase())).join('');
+  }
+  return words.map((w, i) => (/^[A-Za-z]/.test(w) ? (i === 0 ? w.toLowerCase() : w[0].toUpperCase() + w.slice(1).toLowerCase()) : w)).join('');
 }
 
 function isFutureMoldEco(req, now) {

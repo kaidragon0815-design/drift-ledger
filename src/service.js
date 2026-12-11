@@ -11,7 +11,7 @@ const { PACKS_BY_KEY } = require('./engine/packs');
 const { createStore, createMemoKvs } = require('./storage');
 const { createTimings } = require('./timing');
 const { createJiraClient, assertProjectKey, assertIssueKey, projectKeyOf } = require('./adapters/jira');
-const { FORBIDDEN_FIELD_KEYS } = require('./adapters/text');
+const { FORBIDDEN_FIELD_KEYS, buildReqIdRegex, normalizeReqIdPrefixes } = require('./adapters/text');
 // Lazy requires: the Confluence / Notion adapters and the demo loader (with its fixtures) are only needed
 // by scans, config sources and demo loading. Requiring them on first use keeps module evaluation during a
 // cold start (e.g. the latency-critical issue panel) smaller. Node caches the module after the first call.
@@ -61,7 +61,6 @@ const AUTOSCAN_COOLDOWN_MS = 60000;
 const SCHEDULED_BUDGET_MS = 25000;
 const RELEVANT_CHANGELOG_FIELDS = new Set(['summary', 'status', 'assignee', 'duedate', 'labels', 'fixversions']);
 const INVALID_NOTION_ID = 'Invalid Notion database id (expected 32 hex characters, dashes optional)';
-const REQ_ID_KEY_RE = /^REQ-[A-Z0-9_-]{1,60}$/;
 
 /**
  * Replace every occurrence of a secret in a message (defence in depth; adapters never include it).
@@ -141,12 +140,52 @@ function normalizeConfig(input = {}) {
   // come back in an error shown in the UI).
   for (const id of confluencePageIds) if (!/^\d{1,20}$/.test(id)) throw new Error('Invalid Confluence page id (digits only)');
   if (confluencePageIds.length > 20) throw new Error('At most 20 Confluence pages are supported');
+  const notionDatabaseIds =
+    input.notionDatabaseIds !== undefined
+      ? [
+          ...new Set(
+            (Array.isArray(input.notionDatabaseIds)
+              ? input.notionDatabaseIds
+              : String(input.notionDatabaseIds || '').split(/[\s,]+/)
+            )
+              .map((x) => String(x).trim())
+              .filter(Boolean),
+          ),
+        ]
+      : null;
+  if (notionDatabaseIds !== null) {
+    if (notionDatabaseIds.length > 8) throw new Error('At most 8 Notion databases are supported');
+    for (let i = 0; i < notionDatabaseIds.length; i++) {
+      const c = compactId(notionDatabaseIds[i]);
+      if (!c) throw new Error(INVALID_NOTION_ID);
+      notionDatabaseIds[i] = c;
+    }
+  }
   const rawDb = input.notionDatabaseId ? String(input.notionDatabaseId).trim() : '';
-  const notionDatabaseId = rawDb ? compactId(rawDb) : null;
-  if (rawDb && !notionDatabaseId) throw new Error(INVALID_NOTION_ID);
+  const singleDb = rawDb ? compactId(rawDb) : null;
+  if (rawDb && !singleDb) throw new Error(INVALID_NOTION_ID);
+  const notionDatabaseId = notionDatabaseIds !== null ? singleDb || notionDatabaseIds[0] || null : singleDb;
   const packs = Array.isArray(input.packs) ? [...new Set(input.packs.map(String))] : [...ALL_PACK_KEYS];
   for (const p of packs) if (!PACKS_BY_KEY.has(p)) throw new Error(`Unknown pack (expected one of ${ALL_PACK_KEYS.join(', ')})`);
   const out = { confluencePageIds, notionDatabaseId, packs };
+  if (notionDatabaseIds !== null) {
+    out.notionDatabaseIds = [...new Set([...(notionDatabaseId ? [notionDatabaseId] : []), ...notionDatabaseIds])];
+  }
+  if (input.reqIdPrefixes !== undefined) {
+    const rawPrefixes = Array.isArray(input.reqIdPrefixes)
+      ? input.reqIdPrefixes
+      : String(input.reqIdPrefixes || '')
+          .split(/[\s,]+/)
+          .filter(Boolean);
+    const cleanedPrefixes = [...new Set(rawPrefixes.map((p) => String(p).trim().toUpperCase()).filter(Boolean))];
+    for (const p of cleanedPrefixes) {
+      if (!/^[A-Z0-9][A-Z0-9_-]{0,15}$/.test(p)) {
+        throw new Error('Invalid requirement ID prefix (letters, digits, _, - only; up to 16 chars)');
+      }
+    }
+    if (cleanedPrefixes.length > 10) throw new Error('At most 10 custom requirement ID prefixes are supported');
+    out.reqIdPrefixes = cleanedPrefixes.length ? cleanedPrefixes : ['REQ'];
+  }
   if (input.watchedFields !== undefined) {
     const rawWatched = Array.isArray(input.watchedFields)
       ? input.watchedFields
@@ -155,17 +194,66 @@ function normalizeConfig(input = {}) {
           .filter(Boolean);
     const watchedFields = [...new Set(rawWatched.map((f) => String(f).trim()).filter(Boolean))];
     for (const f of watchedFields) {
-      if (!/^[A-Za-z][A-Za-z0-9_.-]{0,49}$/.test(f) || FORBIDDEN_FIELD_KEYS.has(f)) {
+      if (!/^[\p{L}\p{N}][\p{L}\p{N}_.-]{0,49}$/u.test(f) || FORBIDDEN_FIELD_KEYS.has(f)) {
         throw new Error('Invalid custom watched field name (letters, digits, _, ., - only)');
       }
     }
     if (watchedFields.length > 20) throw new Error('At most 20 custom watched fields are supported');
     out.watchedFields = watchedFields;
   }
+  if (input.syncLabels !== undefined) {
+    out.syncLabels = Boolean(input.syncLabels);
+  }
   if (input.autoScan !== undefined) {
     out.autoScan = Boolean(input.autoScan);
   }
   return out;
+}
+
+function configNotionDbIds(config) {
+  const arr =
+    Array.isArray(config && config.notionDatabaseIds) && config.notionDatabaseIds.length
+      ? config.notionDatabaseIds
+      : config && config.notionDatabaseId
+        ? [config.notionDatabaseId]
+        : [];
+  return [...new Set(arr.filter(Boolean))];
+}
+
+function computeShipGate(findingsList) {
+  const list = Array.isArray(findingsList) ? findingsList : [];
+  let openHigh = 0;
+  let openMedium = 0;
+  let openLow = 0;
+  let acknowledged = 0;
+  let topRule = null;
+  for (const f of list) {
+    if (!f || f.status === 'resolved') continue;
+    if (f.status === 'acknowledged') {
+      acknowledged += 1;
+      continue;
+    }
+    if (f.severity === 'high') {
+      openHigh += 1;
+      if (!topRule) topRule = f.ruleId || null;
+    } else if (f.severity === 'medium') {
+      openMedium += 1;
+    } else {
+      openLow += 1;
+    }
+  }
+  return {
+    status: openHigh > 0 ? 'blocked' : openMedium > 0 ? 'strict_blocked' : 'ready',
+    blocked: openHigh > 0,
+    strictBlocked: openHigh > 0 || openMedium > 0,
+    openHigh,
+    openMedium,
+    openLow,
+    acknowledged,
+    total: openHigh + openMedium + openLow + acknowledged,
+    topRule,
+    propertyKey: 'drift-ledger.status',
+  };
 }
 
 function withState(s, extra = {}) {
@@ -176,6 +264,8 @@ function withState(s, extra = {}) {
     acknowledgedAt: s.acknowledgedAt,
     acknowledgedBy: s.acknowledgedBy,
     note: s.note,
+    ...(s.expiresAt ? { expiresAt: s.expiresAt } : {}),
+    ...(s.reasonCode ? { reasonCode: s.reasonCode } : {}),
     ...(s.fixIssueKey ? { fixIssueKey: s.fixIssueKey } : {}),
     ...extra,
   };
@@ -292,16 +382,20 @@ function createService(deps = {}) {
     const rawRequirements = [];
     const warnings = [];
     const pageIds = config.confluencePageIds || [];
-    const { allowlist, allowed: notionAllowed } = config.notionDatabaseId ? await getNotionAllowlistPolicy(projectKey) : { allowlist: [], allowed: true };
-    const token = config.notionDatabaseId && notionAllowed ? await notionAuth.resolveToken() : null;
-    const notionWanted = Boolean(config.notionDatabaseId) && notionAllowed && Boolean(token);
+    const dbIds = configNotionDbIds(config);
+    const reqIdPrefixes = normalizeReqIdPrefixes(config.reqIdPrefixes);
+    const { allowlist, allowed: notionAllowed } = dbIds.length ? await getNotionAllowlistPolicy(projectKey) : { allowlist: [], allowed: true };
+    const token = dbIds.length && notionAllowed ? await notionAuth.resolveToken() : null;
+    const notionWanted = dbIds.length > 0 && notionAllowed && Boolean(token);
     const settled = await timings.track(
       'sources',
       Promise.allSettled([
         ...pageIds.map((pageId) =>
-          Promise.resolve().then(() => confluence().fetchRequirementsFromPage(pageId, { asApp: Boolean(deps.asApp) })),
+          Promise.resolve().then(() => confluence().fetchRequirementsFromPage(pageId, { asApp: Boolean(deps.asApp), reqIdPrefixes })),
         ),
-        ...(notionWanted ? [Promise.resolve().then(() => fetchNotion(config.notionDatabaseId, token))] : []),
+        ...(notionWanted
+          ? dbIds.map((dbId) => Promise.resolve().then(() => fetchNotion(dbId, token, { reqIdPrefixes })))
+          : []),
       ]),
     );
     let sourceFailed = false;
@@ -319,26 +413,29 @@ function createService(deps = {}) {
         warnings.push(`Confluence page ${pageId}: ${sanitizeMessage(r.reason)}`);
       }
     });
-    if (config.notionDatabaseId) {
+    if (dbIds.length) {
       if (!notionAllowed) {
         sourceFailed = true;
         warnings.push(`Notion database: access is restricted to administrator allowlisted projects (${allowlist.join(', ')}).`);
       } else if (notionWanted) {
-        const r = settled[pageIds.length];
-        if (r.status === 'fulfilled') {
-          rawRequirements.push(...((r.value && r.value.requirements) || []));
-          for (const w of (r.value && r.value.warnings) || []) warnings.push(`Notion database: ${redact(w, token)}`);
-        } else {
-          sourceFailed = true;
-          warnings.push(`Notion database: ${notionErrorMessage(r.reason, token)}`);
-        }
+        dbIds.forEach((dbId, j) => {
+          const r = settled[pageIds.length + j];
+          const label = dbIds.length > 1 ? `Notion database ${dbId.slice(0, 8)}` : 'Notion database';
+          if (r && r.status === 'fulfilled') {
+            rawRequirements.push(...((r.value && r.value.requirements) || []));
+            for (const w of (r.value && r.value.warnings) || []) warnings.push(`${label}: ${redact(w, token)}`);
+          } else {
+            sourceFailed = true;
+            warnings.push(`${label}: ${notionErrorMessage(r && r.reason, token)}`);
+          }
+        });
       } else {
         sourceFailed = true;
         warnings.push('Notion database configured but no Notion token is set (Jira settings → Apps → Drift Ledger settings); skipped.');
       }
     }
     const histResult = rawRequirements.length
-      ? await applyNotionHistory(projectKey, rawRequirements, { persist, skipPrune: sourceFailed })
+      ? await applyNotionHistory(projectKey, rawRequirements, { persist, skipPrune: sourceFailed, reqIdPrefixes })
       : { requirements: [], warnings: [] };
     const requirements = histResult.requirements;
     warnings.push(...(histResult.warnings || []));
@@ -356,13 +453,13 @@ function createService(deps = {}) {
   }
 
   /** Notion rows with completeness metadata (older injected adapters only expose fetchNotionRequirements). */
-  async function fetchNotion(databaseId, token) {
+  async function fetchNotion(databaseId, token, { reqIdPrefixes } = {}) {
     const n = notion();
     if (typeof n.fetchNotionRequirementsWithMeta === 'function') {
-      const m = (await n.fetchNotionRequirementsWithMeta(databaseId, { token })) || {};
+      const m = (await n.fetchNotionRequirementsWithMeta(databaseId, { token, reqIdPrefixes })) || {};
       return { requirements: Array.isArray(m.requirements) ? m.requirements : [], warnings: Array.isArray(m.warnings) ? m.warnings : [] };
     }
-    return { requirements: (await n.fetchNotionRequirements(databaseId, { token })) || [], warnings: [] };
+    return { requirements: (await n.fetchNotionRequirements(databaseId, { token, reqIdPrefixes })) || [], warnings: [] };
   }
 
   /**
@@ -375,14 +472,15 @@ function createService(deps = {}) {
    * pruned values are deleted first (still indexed), then the index (incl. new ids), then new values.
    * @returns {Promise<{requirements:object[], warnings:string[]}>}
    */
-  async function applyNotionHistory(projectKey, reqs, { persist = true, skipPrune = false } = {}) {
+  async function applyNotionHistory(projectKey, reqs, { persist = true, skipPrune = false, reqIdPrefixes } = {}) {
+    const reqIdRe = buildReqIdRegex(reqIdPrefixes);
     const now = clock();
     const seen = new Set();
     const duplicates = [];
     const unique = [];
     for (const r of reqs || []) {
       const id = String(r?.id || '').trim().toUpperCase();
-      if (!REQ_ID_KEY_RE.test(id)) continue;
+      if (!reqIdRe.test(id)) continue;
       if (seen.has(id)) {
         duplicates.push(id);
         continue;
@@ -469,6 +567,57 @@ function createService(deps = {}) {
     return null;
   }
 
+  /**
+   * Sync per-issue drift summary to Jira Issue Property `drift-ledger.status` (and optionally `drift-high` label)
+   * on interactive mutations so Forge Workflow Validators & Jira Automation stay current with zero extra scopes.
+   * Strictly skipped on background auto-scans (`background === true`) so triggers stay 100% read-only on Jira.
+   */
+  async function syncIssueDriftStatuses(pk, targetKeys, ledgerEntries, config, { background = false, workItemsByKey } = {}) {
+    if (background) return;
+    const client = jira();
+    const hasSetProp = typeof client.setDriftStatus === 'function';
+    const hasSyncLabels = Boolean(config && config.syncLabels) && typeof client.syncDriftLabels === 'function';
+    if (!hasSetProp && !hasSyncLabels) return;
+    const keys = [...new Set((targetKeys || []).filter((k) => k && projectKeyOf(k) === pk))].slice(0, 50);
+    if (!keys.length) return;
+    const replayed = engine.replay(ledgerEntries);
+    const byItem = new Map();
+    for (const st of replayed.values()) {
+      if (!st || st.status === 'resolved' || !st.finding || !st.finding.workItemKey) continue;
+      const wk = st.finding.workItemKey;
+      if (!byItem.has(wk)) byItem.set(wk, []);
+      byItem.get(wk).push(withState(st));
+    }
+    const updatedAt = clock();
+    await mapLimit(keys, 5, async (k) => {
+      const gate = computeShipGate(byItem.get(k) || []);
+      if (hasSetProp) {
+        await client
+          .setDriftStatus(k, {
+            status: gate.status,
+            blocked: gate.blocked,
+            openHigh: gate.openHigh,
+            openMedium: gate.openMedium,
+            openLow: gate.openLow,
+            acknowledged: gate.acknowledged,
+            total: gate.total,
+            topRule: gate.topRule,
+            updatedAt,
+          })
+          .catch(() => {});
+      }
+      if (hasSyncLabels) {
+        const existingLabels = workItemsByKey && workItemsByKey.get(k) ? workItemsByKey.get(k).labels || [] : null;
+        const hasLabel = existingLabels ? existingLabels.some((l) => String(l).toLowerCase() === 'drift-high') : null;
+        if (gate.openHigh > 0 && hasLabel !== true) {
+          await client.syncDriftLabels(k, { add: ['drift-high'] }).catch(() => {});
+        } else if (gate.openHigh === 0 && hasLabel !== false) {
+          await client.syncDriftLabels(k, { remove: ['drift-high'] }).catch(() => {});
+        }
+      }
+    });
+  }
+
   async function getOverview({ projectKey }, extra = {}) {
     const pk = await authorize(projectKey);
     const [config, entries, demo, notionStatus, scanStatus, cache, permissions] = await Promise.all([
@@ -496,6 +645,7 @@ function createService(deps = {}) {
     const persistedWarnings = scanStatus && Array.isArray(scanStatus.warnings) ? scanStatus.warnings : [];
     const warnings = extra.warnings !== undefined ? extra.warnings : persistedWarnings;
     const configStale = Boolean(config.configChangedAt && (!lastScanAt || config.configChangedAt > lastScanAt));
+    const ledgerIntegrity = engine.verifyLedgerIntegrity(entries);
     return {
       config,
       summary: engine.summarize(findings),
@@ -504,10 +654,11 @@ function createService(deps = {}) {
       demoLoaded,
       score: scoreFindings(findings),
       trend: trend(entries),
+      ledgerIntegrity,
       onboarding: {
         demoLoaded,
         hasScan: Boolean(lastScanAt),
-        sourcesConfigured: Boolean((config.confluencePageIds && config.confluencePageIds.length) || config.notionDatabaseId),
+        sourcesConfigured: Boolean((config.confluencePageIds && config.confluencePageIds.length) || configNotionDbIds(config).length),
         notionConfigured: Boolean(notionStatus && notionStatus.configured),
       },
       warnings,
@@ -559,7 +710,19 @@ function createService(deps = {}) {
       skipNoopScan: background,
     });
     await store.appendLedger(pk, newEntries, entries);
+    const latestLedger = [...entries, ...newEntries];
     const workMeta = buildWorkMeta(workItems.filter((w) => findings.some((f) => f.workItemKey === w.key)).slice(0, 200));
+    if (!background) {
+      const workItemsByKey = new Map(workItems.filter((w) => w && w.key).map((w) => [w.key, w]));
+      const syncKeys = [
+        ...new Set([
+          ...workItems.filter((w) => w && w.requirementId).map((w) => w.key),
+          ...findings.map((f) => f.workItemKey).filter(Boolean),
+          ...newEntries.map((e) => e.finding && e.finding.workItemKey).filter(Boolean),
+        ]),
+      ];
+      await syncIssueDriftStatuses(pk, syncKeys, latestLedger, config, { background: false, workItemsByKey });
+    }
     if (typeof store.setScanStatus === 'function') {
       await store
         .setScanStatus(pk, {
@@ -577,7 +740,7 @@ function createService(deps = {}) {
       await store.setAutoScanCooldown(pk, { until: nowMs() + AUTOSCAN_COOLDOWN_MS, at: nowMs() }).catch(() => {});
     }
     if (!background) {
-      const hasSources = Boolean(config.notionDatabaseId || (config.confluencePageIds && config.confluencePageIds.length));
+      const hasSources = Boolean(configNotionDbIds(config).length || (config.confluencePageIds && config.confluencePageIds.length));
       if (config.autoScan === true && hasSources && typeof store.registerAutoScanProject === 'function') {
         await store.registerAutoScanProject(pk).catch(() => {});
       } else if ((config.autoScan !== true || !hasSources) && typeof store.unregisterAutoScanProject === 'function') {
@@ -739,12 +902,23 @@ function createService(deps = {}) {
     }
     const cfg = await getConfig(pk);
     if (cfg.autoScan !== true) return { skipped: true, reason: 'autoScan disabled' };
-    if (!cfg.notionDatabaseId && !(cfg.confluencePageIds && cfg.confluencePageIds.length)) {
+    if (!configNotionDbIds(cfg).length && !(cfg.confluencePageIds && cfg.confluencePageIds.length)) {
       return { skipped: true, reason: 'no requirement sources configured' };
     }
     const items = event && event.changelog && Array.isArray(event.changelog.items) ? event.changelog.items : null;
     if (items && items.length > 0) {
       const watchedSet = new Set((cfg.watchedFields || []).map((f) => String(f).toLowerCase()));
+      const isManagedLabelOnly =
+        items.every((it) => String((it && (it.fieldId || it.field)) || '').toLowerCase() === 'labels') &&
+        items.every((it) => {
+          const prev = new Set(String(it.fromString || '').toLowerCase().split(/[\s,]+/).filter(Boolean));
+          const next = new Set(String(it.toString || '').toLowerCase().split(/[\s,]+/).filter(Boolean));
+          const changed = [...prev, ...next].filter((x) => prev.has(x) !== next.has(x));
+          return changed.length > 0 && changed.every((x) => x === 'drift-high' || x === 'drift-ledger-demo' || x === 'drift-ledger-fix');
+        });
+      if (isManagedLabelOnly) {
+        return { skipped: true, reason: 'internal drift-ledger label update ignored' };
+      }
       const hasRelevantChange = items.some((it) => {
         const fid = String((it && (it.fieldId || it.field)) || '').toLowerCase();
         return RELEVANT_CHANGELOG_FIELDS.has(fid) || watchedSet.has(fid);
@@ -845,7 +1019,9 @@ function createService(deps = {}) {
       const requirement = t.requirement && raw ? { ...t.requirement, url: raw.url } : t.requirement;
       const isNoReq = Array.isArray(t.item && t.item.labels) && t.item.labels.some((l) => String(l).toLowerCase() === 'no-req');
       const linkStatus = !t.item?.requirementId ? (isNoReq ? 'exempt_no_req' : 'unlinked') : requirement ? 'linked' : 'dangling';
-      return { item: t.item, requirement, versionsBehind: t.versionsBehind, findings, linkStatus, availableRequirements };
+      const shipGate = computeShipGate(findings);
+      const ledgerIntegrity = engine.verifyLedgerIntegrity(entries);
+      return { item: t.item, requirement, versionsBehind: t.versionsBehind, findings, linkStatus, availableRequirements, shipGate, ledgerIntegrity };
     });
     return { ...result, ...(permissions ? { permissions } : {}), proofMode: 'deterministic', timings: timings.snapshot() };
   }
@@ -860,41 +1036,43 @@ function createService(deps = {}) {
     const traceRes = await getIssueTrace({ issueKey: key });
     const matched = (traceRes.findings || []).find((f) => f.id === fid);
     if (!matched) return { entries, state: null };
-    const openEntry = {
-      seq: (entries.reduce((m, e) => Math.max(m, e.seq || 0), 0)) + 1,
-      at: clock(),
-      type: 'FINDING_OPENED',
-      findingId: fid,
-      by: by || 'drift-ledger',
-      note: 'opened from issue trace',
-      finding: matched,
-    };
-    const updated = await store.appendLedger(pk, [openEntry], entries);
+    const openBatch = engine.openSingleFinding(entries, matched, { by: by || 'drift-ledger', note: 'opened from issue trace', now: clock() });
+    const updated = await store.appendLedger(pk, openBatch, entries);
     state = engine.replay(updated).get(fid);
     return { entries: updated, state: state && state.finding ? state : null };
   }
 
-  async function acknowledgeFinding({ projectKey, findingId, workItemKey, note }, { by } = {}) {
+  async function acknowledgeFinding({ projectKey, findingId, workItemKey, note, expiresAt, reasonCode }, { by } = {}) {
     const pk = await authorizeEditIssues(projectKey);
     const fid = assertFindingId(findingId);
+    if (expiresAt !== undefined && expiresAt !== null && String(expiresAt).trim() !== '' && Number.isNaN(Date.parse(expiresAt))) {
+      throw new Error('Invalid expiry date (expected YYYY-MM-DD or ISO date)');
+    }
     const { entries, state } = await ensureFindingInLedger(pk, fid, workItemKey, { by });
     if (!state) return { ok: false, error: 'Finding not found or already resolved' };
     const cleanNote = note === undefined ? undefined : note === null ? null : String(note).slice(0, 500);
-    const add = engine.acknowledge(entries, fid, { by, note: cleanNote, now: clock() });
+    const add = engine.acknowledge(entries, fid, { by, note: cleanNote, now: clock(), expiresAt, reasonCode });
     if (!add.length) return { ok: false, error: 'Finding not found or already resolved' };
-    await store.appendLedger(pk, add, entries);
+    const updated = await store.appendLedger(pk, add, entries);
+    const targetItemKey = state.finding && state.finding.workItemKey;
+    if (targetItemKey) {
+      const config = await getConfig(pk);
+      await syncIssueDriftStatuses(pk, [targetItemKey], updated, config, { background: false });
+    }
     return { ok: true };
   }
 
-  async function saveConfig({ projectKey, confluencePageIds, notionDatabaseId, packs, watchedFields, autoScan }, { by } = {}) {
+  async function saveConfig({ projectKey, confluencePageIds, notionDatabaseId, notionDatabaseIds, packs, watchedFields, reqIdPrefixes, syncLabels, autoScan }, { by } = {}) {
     const pk = await authorizeProjectAdmin(projectKey);
     const prev = await store.getConfig(pk);
-    const parsed = normalizeConfig({ confluencePageIds, notionDatabaseId, packs, watchedFields, autoScan });
+    const parsed = normalizeConfig({ confluencePageIds, notionDatabaseId, notionDatabaseIds, packs, watchedFields, reqIdPrefixes, syncLabels, autoScan });
     const now = clock();
     const policyChanged =
       !prev ||
       JSON.stringify(prev.confluencePageIds || []) !== JSON.stringify(parsed.confluencePageIds || []) ||
       (prev.notionDatabaseId || null) !== (parsed.notionDatabaseId || null) ||
+      JSON.stringify(configNotionDbIds(prev)) !== JSON.stringify(configNotionDbIds(parsed)) ||
+      JSON.stringify(normalizeReqIdPrefixes(prev.reqIdPrefixes)) !== JSON.stringify(normalizeReqIdPrefixes(parsed.reqIdPrefixes)) ||
       JSON.stringify(prev.packs || []) !== JSON.stringify(parsed.packs || []) ||
       JSON.stringify(prev.watchedFields || []) !== JSON.stringify(parsed.watchedFields || []);
     const config = {
@@ -904,7 +1082,7 @@ function createService(deps = {}) {
       ...(policyChanged ? { configChangedAt: now } : prev && prev.configChangedAt ? { configChangedAt: prev.configChangedAt } : {}),
     };
     await store.setConfig(pk, config);
-    const hasSources = Boolean(config.notionDatabaseId || (config.confluencePageIds && config.confluencePageIds.length));
+    const hasSources = Boolean(configNotionDbIds(config).length || (config.confluencePageIds && config.confluencePageIds.length));
     if (config.autoScan === true && hasSources && typeof store.registerAutoScanProject === 'function') {
       await store.registerAutoScanProject(pk).catch(() => {});
     } else if ((config.autoScan !== true || !hasSources) && typeof store.unregisterAutoScanProject === 'function') {
@@ -1000,8 +1178,9 @@ function createService(deps = {}) {
   async function previewLinkRequirement({ issueKey, requirementId }) {
     const key = assertIssueKey(issueKey);
     const pk = await authorizeEditIssues(projectKeyOf(key));
+    const config = await getConfig(pk);
     const reqId = String(requirementId || '').trim().toUpperCase();
-    if (!REQ_ID_KEY_RE.test(reqId)) throw new Error('Invalid requirement id (expected REQ-...)');
+    if (!buildReqIdRegex(config.reqIdPrefixes).test(reqId)) throw new Error('Invalid requirement id format for configured project prefixes');
     const req = (await cachedRequirements(pk)).requirements.filter((r) => r.id === reqId).sort((a, b) => b.version - a.version)[0];
     if (!req) throw new Error(`Requirement ${reqId} not found in configured sources`);
     return { issueKey: key, projectKey: pk, requirementId: reqId, requirementTitle: req.title || reqId, observedVersion: req.version, source: req.source || null };
@@ -1010,11 +1189,12 @@ function createService(deps = {}) {
   async function linkRequirement({ issueKey, requirementId }, { by } = {}) {
     const key = assertIssueKey(issueKey);
     const pk = await authorizeEditIssues(projectKeyOf(key));
+    const config = await getConfig(pk);
     const reqId = String(requirementId || '').trim().toUpperCase();
-    if (!REQ_ID_KEY_RE.test(reqId)) throw new Error('Invalid requirement id (expected REQ-...)');
+    if (!buildReqIdRegex(config.reqIdPrefixes).test(reqId)) throw new Error('Invalid requirement id format for configured project prefixes');
     let req = (await cachedRequirements(pk)).requirements.filter((r) => r.id === reqId).sort((a, b) => b.version - a.version)[0];
     if (!req) {
-      const fresh = await loadRequirements(pk, await getConfig(pk));
+      const fresh = await loadRequirements(pk, config);
       req = fresh.requirements.filter((r) => r.id === reqId).sort((a, b) => b.version - a.version)[0];
     }
     if (!req) throw new Error(`Requirement ${reqId} not found in configured sources`);
@@ -1027,6 +1207,11 @@ function createService(deps = {}) {
       linkedAt: now,
       linkedBy: by || null,
     });
+    if (typeof jira().setDriftStatus === 'function') {
+      await jira()
+        .setDriftStatus(key, { status: 'ready', blocked: false, openHigh: 0, openMedium: 0, openLow: 0, acknowledged: 0, total: 0, topRule: null, updatedAt: now })
+        .catch(() => {});
+    }
     return { ok: true, requirementId: reqId, requirementTitle: req.title || reqId, observedVersion: req.version, source: req.source || null };
   }
 
@@ -1098,7 +1283,13 @@ function createService(deps = {}) {
     const latestState = engine.replay(latestEntries).get(fid);
     if (latestState && latestState.status !== 'resolved') {
       const add = engine.recordFixTask(latestEntries, f.id, { fixIssueKey: issueKey, by, note: `Fix task ${issueKey} created`, now: clock() });
-      if (add.length) await store.appendLedger(pk, add, latestEntries);
+      if (add.length) {
+        const updatedLedger = await store.appendLedger(pk, add, latestEntries);
+        if (f.workItemKey) {
+          const config = await getConfig(pk);
+          await syncIssueDriftStatuses(pk, [f.workItemKey], updatedLedger, config, { background: false });
+        }
+      }
     }
     return { issueKey, linkedTo, linked, ...(linkWarning ? { linkWarning } : {}) };
   }
@@ -1144,6 +1335,7 @@ function createService(deps = {}) {
       lastScanAt: ov.lastScanAt,
       preview,
       configStale: Boolean(ov.configStale),
+      ...(ov.ledgerIntegrity ? { ledgerIntegrity: ov.ledgerIntegrity } : {}),
       ...(preview ? { message: 'No scan recorded yet: these findings were computed in memory and not saved. Run a scan from the Drift Ledger project page to record them.' } : {}),
       summary: ov.summary,
       total: filtered.length,
@@ -1387,6 +1579,7 @@ function createService(deps = {}) {
       const linkedKeys = workItems.filter((w) => w && w.requirementId).map((w) => w.key);
       await mapLimit(linkedKeys, RESET_CONCURRENCY, async (k) => {
         if (await jira().deleteLinkProperty(k).catch(() => false)) linksCleared.push(k);
+        if (typeof jira().deleteDriftStatus === 'function') await jira().deleteDriftStatus(k).catch(() => false);
       });
     }
     const kvsCleared =

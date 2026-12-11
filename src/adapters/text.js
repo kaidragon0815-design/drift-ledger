@@ -19,25 +19,50 @@ function decodeEntities(s) {
   });
 }
 
-/** "Offer Price" -> offerPrice, "discount_pct" -> discountPct, "Discount %" -> discountPct. */
+/** "Offer Price" -> offerPrice, "discount_pct" -> discountPct, "攤位 限高" -> 攤位限高. */
 function toFieldKey(header) {
-  const cleaned = String(header).replace(/%/g, ' pct ').replace(/[^A-Za-z0-9]+/g, ' ').trim();
+  const cleaned = String(header || '')
+    .normalize('NFC')
+    .replace(/%/g, ' pct ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
   if (!cleaned) return '';
   const words = cleaned.split(/\s+/);
-  if (words.length === 1) return words[0][0].toLowerCase() + words[0].slice(1);
+  if (words.every((w) => /^[A-Za-z0-9]+$/.test(w))) {
+    if (words.length === 1) return words[0][0].toLowerCase() + words[0].slice(1);
+    return words
+      .map((w, i) => (i === 0 ? w.toLowerCase() : w[0].toUpperCase() + w.slice(1).toLowerCase()))
+      .join('');
+  }
   return words
-    .map((w, i) => (i === 0 ? w.toLowerCase() : w[0].toUpperCase() + w.slice(1).toLowerCase()))
+    .map((w, i) =>
+      /^[A-Za-z]/.test(w) ? (i === 0 ? w.toLowerCase() : w[0].toUpperCase() + w.slice(1).toLowerCase()) : w,
+    )
     .join('');
+}
+
+const SAFE_PREFIX_RE = /^[A-Z0-9][A-Z0-9_-]{0,15}$/;
+function normalizeReqIdPrefixes(prefixes) {
+  if (!Array.isArray(prefixes) || !prefixes.length) return ['REQ'];
+  const clean = [...new Set(prefixes.map((p) => String(p || '').trim().toUpperCase()).filter((p) => SAFE_PREFIX_RE.test(p)))];
+  return clean.length ? clean : ['REQ'];
+}
+
+function buildReqIdRegex(prefixes) {
+  const list = normalizeReqIdPrefixes(prefixes);
+  const esc = list.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  return new RegExp(`^(?:${esc})-[A-Za-z0-9_-]+$`, 'i');
 }
 
 const LIST_FIELDS = new Set(['skuList', 'channels']);
 const SPECIAL = {
-  reqId: 'id', requirementId: 'id', id: 'id',
-  title: 'title', name: 'title',
+  reqId: 'id', requirementId: 'id', controlId: 'id', ecoId: 'id', sowId: 'id', specId: 'id', id: 'id',
+  需求編號: 'id', 規格編號: 'id',
+  title: 'title', name: 'title', 標題: 'title',
   pack: 'pack',
-  version: 'version', ver: 'version',
-  status: 'status',
-  acceptance: 'acceptance', acceptanceCriteria: 'acceptance',
+  version: 'version', ver: 'version', 版本: 'version',
+  status: 'status', 狀態: 'status',
+  acceptance: 'acceptance', acceptanceCriteria: 'acceptance', 驗收條件: 'acceptance',
 };
 
 /** Fields that hold versions / revisions / identifiers: always kept as strings. */
@@ -89,7 +114,8 @@ function boundFieldValue(val) {
  * Convert table rows ({header:[string], rows:[[cell]]}) into requirement objects.
  * Cells may be strings or string arrays (list items).
  */
-function rowsToRequirements(header, rows, base) {
+function rowsToRequirements(header, rows, base, opts = {}) {
+  const reqIdRe = buildReqIdRegex(opts && opts.reqIdPrefixes);
   const keys = header.map((h) => {
     const k = toFieldKey(Array.isArray(h) ? h.join(' ') : h);
     const mapped = SPECIAL[k] || k;
@@ -116,7 +142,7 @@ function rowsToRequirements(header, rows, base) {
         }
       }
     });
-    if (!rec.id || !/^REQ-[A-Za-z0-9_-]+$/i.test(rec.id)) continue;
+    if (!rec.id || !reqIdRe.test(rec.id)) continue;
     rec.id = rec.id.toUpperCase();
     const status = String(rec.status || '').toLowerCase();
     out.push({
@@ -136,4 +162,4 @@ function rowsToRequirements(header, rows, base) {
   return out;
 }
 
-module.exports = { decodeEntities, toFieldKey, coerceCell, rowsToRequirements, LIST_FIELDS, STRING_FIELDS, FORBIDDEN_FIELD_KEYS };
+module.exports = { decodeEntities, toFieldKey, coerceCell, rowsToRequirements, normalizeReqIdPrefixes, buildReqIdRegex, LIST_FIELDS, STRING_FIELDS, FORBIDDEN_FIELD_KEYS };

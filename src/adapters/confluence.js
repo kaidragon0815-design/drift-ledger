@@ -21,7 +21,8 @@ function cellValue(cellHtml) {
 }
 
 function isHeaderRow(cells) {
-  return cells.length >= 2 && ['reqId', 'requirementId'].includes(toFieldKey(Array.isArray(cells[0]) ? cells[0].join(' ') : cells[0]));
+  const headerIdKeys = new Set(['reqId', 'requirementId', 'controlId', 'ecoId', 'sowId', 'specId', '需求編號', '規格編號']);
+  return cells.length >= 2 && headerIdKeys.has(toFieldKey(Array.isArray(cells[0]) ? cells[0].join(' ') : cells[0]));
 }
 
 const MAX_XHTML_BYTES = 2 * 1024 * 1024;
@@ -85,7 +86,7 @@ function adfTables(doc) {
  * @param {string|object} body storage XHTML string, or ADF document (object or JSON string)
  * @param {{pageId?:string, version?:number, lastUpdated?:string, lastUpdatedBy?:string, title?:string}} pageMeta
  */
-function parseRequirementTable(body, pageMeta = {}) {
+function parseRequirementTable(body, pageMeta = {}, opts = {}) {
   let tables;
   if (body && typeof body === 'object') tables = adfTables(body);
   else {
@@ -109,13 +110,13 @@ function parseRequirementTable(body, pageMeta = {}) {
   for (const rows of tables) {
     const idx = rows.findIndex(isHeaderRow);
     if (idx === -1) continue;
-    out.push(...rowsToRequirements(rows[idx], rows.slice(idx + 1), base));
+    out.push(...rowsToRequirements(rows[idx], rows.slice(idx + 1), base, { reqIdPrefixes: opts.reqIdPrefixes }));
   }
   return out;
 }
 
 /** Fetch a page (as the current user or app in background triggers) and parse its requirement table. */
-async function fetchRequirementsFromPage(pageId, { asApp = false } = {}) {
+async function fetchRequirementsFromPage(pageId, { asApp = false, reqIdPrefixes } = {}) {
   if (!/^\d{1,20}$/.test(String(pageId))) throw new Error(`Invalid Confluence page id "${pageId}"`);
   const { api, route } = forgeApi();
   const actor = asApp ? api.asApp() : api.asUser();
@@ -141,7 +142,7 @@ async function fetchRequirementsFromPage(pageId, { asApp = false } = {}) {
     lastUpdated: (page.version && page.version.createdAt) || null,
     lastUpdatedBy: (page.version && page.version.authorId) || null,
   };
-  return parseRequirementTable(body, meta);
+  return parseRequirementTable(body, meta, { reqIdPrefixes });
 }
 
 module.exports = { parseRequirementTable, fetchRequirementsFromPage, storageTables, adfTables };

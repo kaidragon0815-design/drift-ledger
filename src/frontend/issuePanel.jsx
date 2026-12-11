@@ -2,7 +2,7 @@
  * Drift Ledger — Jira Issue Panel UI Kit v12 frontend.
  * Created 2026-12-06.
  */
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import ForgeReconciler, {
   Badge,
   Box,
@@ -82,6 +82,7 @@ function IssuePanelApp() {
   const [detailFinding, setDetailFinding] = useState(null);
   const [ackTarget, setAckTarget] = useState(null);
   const [ackNote, setAckNote] = useState('');
+  const [ackExpiresAt, setAckExpiresAt] = useState('');
   const [ackSubmitting, setAckSubmitting] = useState(false);
   const [ackError, setAckError] = useState(null);
   const [fixTarget, setFixTarget] = useState(null);
@@ -91,6 +92,7 @@ function IssuePanelApp() {
   // Link requirement form & confirm modal state
   const [reqIdInput, setReqIdInput] = useState('');
   const [manualReqMode, setManualReqMode] = useState(false);
+  const danglingInitRef = useRef(null);
   const [formError, setFormError] = useState(null);
   const [linkModalOpen, setLinkModalOpen] = useState(false);
   const [pendingReqId, setPendingReqId] = useState('');
@@ -99,15 +101,22 @@ function IssuePanelApp() {
 
   useEffect(() => {
     const linked = trace?.item?.requirementId;
-    if (linked) setReqIdInput((prev) => prev || linked);
+    if (linked) {
+      setReqIdInput((prev) => prev || linked);
+      const list = Array.isArray(trace?.availableRequirements) ? trace.availableRequirements : [];
+      if (list.length > 0 && !list.some((r) => r.id === linked) && danglingInitRef.current !== linked) {
+        danglingInitRef.current = linked;
+        setManualReqMode(true);
+      }
+    }
   }, [trace]);
 
   const toggleEvidence = (id) => setExpandedEvidence((prev) => toggleExpanded(prev, id));
 
   const openLinkConfirmFor = (rawId) => {
     const normalized = String(rawId || reqIdInput || '').trim().toUpperCase();
-    if (!/^REQ-[A-Z0-9_-]+$/.test(normalized)) {
-      setFormError('Enter or select a valid requirement ID starting with REQ- (e.g. REQ-C01).');
+    if (!/^[A-Z][A-Z0-9]{1,7}-[A-Z0-9_-]+$/.test(normalized)) {
+      setFormError('Enter or select a valid requirement ID (e.g. REQ-C01 or ECO-12).');
       return;
     }
     setFormError(null);
@@ -164,6 +173,7 @@ function IssuePanelApp() {
         findingId: ackTarget.id,
         workItemKey: ackTarget.workItemKey || issueKey,
         note: ackNote.trim(),
+        ...(ackExpiresAt.trim() ? { expiresAt: ackExpiresAt.trim() } : {}),
       });
       if (res && res.ok === false) {
         setAckError(res.error || 'Could not acknowledge finding.');
@@ -171,6 +181,7 @@ function IssuePanelApp() {
       }
       setAckTarget(null);
       setAckNote('');
+      setAckExpiresAt('');
       setBanner({ appearance: 'success', title: 'Finding acknowledged', body: `${ackTarget.title || formatRuleLabel(ackTarget.ruleId)} marked as acknowledged.` });
       await reload({ force: true, silent: true });
     } catch (err) {
@@ -243,7 +254,6 @@ function IssuePanelApp() {
     label: `${r.id} — ${r.title} (${packShortLabel(r.pack)} v${r.version}${r.status === 'deprecated' ? ', deprecated' : ''})`,
     value: r.id,
   }));
-  const isDanglingInput = Boolean(item?.requirementId && !reqSelectOptions.some((o) => o.value === item.requirementId));
   const selectedReqOption = reqSelectOptions.find((o) => o.value === reqIdInput.trim().toUpperCase()) || null;
   const isSameLinkedReq = Boolean(item?.requirementId && pendingReqId && item.requirementId === pendingReqId);
 
@@ -341,6 +351,7 @@ function IssuePanelApp() {
                   onClick={() => {
                     setAckTarget(f);
                     setAckNote(f.note || '');
+                    setAckExpiresAt(f.expiresAt ? String(f.expiresAt).slice(0, 10) : '');
                     setAckError(null);
                   }}
                 >
@@ -382,13 +393,13 @@ function IssuePanelApp() {
 
         <Form onSubmit={handleOpenLinkConfirm}>
           <Stack space="space.100">
-            {reqSelectOptions.length > 0 && !manualReqMode && !isDanglingInput ? (
+            {reqSelectOptions.length > 0 && !manualReqMode ? (
               <Stack space="space.050">
                 <Label labelFor="issue-req-select">Requirement from project sources</Label>
                 <Select
                   inputId="issue-req-select"
                   isSearchable
-                  placeholder="Search requirements (REQ-...)"
+                  placeholder="Search requirements..."
                   options={reqSelectOptions}
                   value={selectedReqOption}
                   isDisabled={!canEditIssues || linking}
@@ -405,7 +416,7 @@ function IssuePanelApp() {
                   id="issue-req-input"
                   name="requirementId"
                   value={reqIdInput}
-                  placeholder="e.g. REQ-C01"
+                  placeholder="e.g. REQ-C01 or ECO-12"
                   isDisabled={!canEditIssues || linking}
                   onChange={(e) => {
                     setReqIdInput(e.target.value);
@@ -435,10 +446,15 @@ function IssuePanelApp() {
       <Stack space="space.200">
         {/* Header */}
         <Inline spread="space-between" alignBlock="center" shouldWrap space="space.100">
-          <Inline space="space.100" alignBlock="center">
+          <Inline space="space.100" alignBlock="center" shouldWrap>
             <Heading size="small">Drift Ledger</Heading>
             <Lozenge appearance="inprogress">{issueKey}</Lozenge>
             {loading ? null : renderVersionsBehind()}
+            {loading || !trace?.shipGate ? null : trace.shipGate.blocked ? (
+              <Lozenge appearance="removed">Ship gate: Blocked</Lozenge>
+            ) : (
+              <Lozenge appearance="success">Ship gate: Ready</Lozenge>
+            )}
           </Inline>
           <Button appearance="subtle" isDisabled={loading} onClick={() => reload({ force: true })}>
             Refresh
@@ -605,6 +621,7 @@ function IssuePanelApp() {
             ? (f) => {
                 setAckTarget(f);
                 setAckNote(f.note || '');
+                setAckExpiresAt(f.expiresAt ? String(f.expiresAt).slice(0, 10) : '');
                 setAckError(null);
               }
             : null
@@ -622,7 +639,15 @@ function IssuePanelApp() {
       {/* Acknowledge Finding Modal */}
       <ModalTransition>
         {ackTarget ? (
-          <Modal onClose={() => !ackSubmitting && setAckTarget(null)} width="medium">
+          <Modal
+            onClose={() => {
+              if (!ackSubmitting) {
+                setAckTarget(null);
+                setAckExpiresAt('');
+              }
+            }}
+            width="medium"
+          >
             <ModalHeader>
               <ModalTitle>{ackTarget.note ? 'Edit acknowledgement note' : 'Acknowledge finding'}</ModalTitle>
             </ModalHeader>
@@ -652,14 +677,32 @@ function IssuePanelApp() {
                     onChange={(e) => setAckNote(e.target.value)}
                   />
                 </Stack>
+                <Stack space="space.050">
+                  <Label labelFor="issue-ack-expires">Review / expiry date (optional, YYYY-MM-DD)</Label>
+                  <Textfield
+                    id="issue-ack-expires"
+                    name="issueAckExpiresAt"
+                    value={ackExpiresAt}
+                    maxLength={32}
+                    placeholder="YYYY-MM-DD"
+                    onChange={(e) => setAckExpiresAt(e.target.value)}
+                  />
+                </Stack>
               </Stack>
             </ModalBody>
             <ModalFooter>
-              <Button appearance="subtle" isDisabled={ackSubmitting} onClick={() => setAckTarget(null)}>
+              <Button
+                appearance="subtle"
+                isDisabled={ackSubmitting}
+                onClick={() => {
+                  setAckTarget(null);
+                  setAckExpiresAt('');
+                }}
+              >
                 Cancel
               </Button>
               <Button appearance="primary" isDisabled={ackSubmitting} onClick={handleAcknowledge}>
-                {ackSubmitting ? 'Saving...' : 'Acknowledge'}
+                {ackSubmitting ? 'Saving...' : ackTarget.note ? 'Save note' : 'Acknowledge'}
               </Button>
             </ModalFooter>
           </Modal>

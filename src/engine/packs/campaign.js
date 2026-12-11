@@ -10,7 +10,7 @@ const { linkedPairs, severityFor, fieldChange, isCreativeItem } = require('../co
 const hasOwn = (obj, k) => Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, k);
 
 const RULE_ID = 'CAMPAIGN_CREATIVE_STALE';
-const OFFER_FIELDS = ['offerPrice', 'discountPct', 'claimCopy'];
+const OFFER_FIELDS = ['offerPrice', 'discountPct', 'claimCopy', 'launchDate'];
 
 /** Creative/asset item already done while the offer or claim copy changed under it. */
 function campaignCreativeStale(ctx) {

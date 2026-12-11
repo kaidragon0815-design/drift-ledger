@@ -8,7 +8,7 @@ const { makeFinding, normalizeValue, valuesEqual, displayValue } = require('../m
 const { linkedPairs, severityFor, fieldChange, isSet } = require('../context');
 
 const RULE_ID = 'UNAPPROVED_PROOF_IN_PRODUCTION';
-const UNAPPROVED_PROOF_RE = /^(none|n\/a|na|tbd|pending|draft|unapproved|-)$/i;
+const UNAPPROVED_PROOF_RE = /^(none|n\/a|na|tbd|pending|draft|unapproved|-|打樣中|待客戶回簽|待確認|未核准|草稿|送簽中)$/i;
 
 /** Item in production (in progress) or done references a proof version that is missing or not the approved one. */
 function unapprovedProofInProduction(ctx) {
@@ -46,7 +46,7 @@ function unapprovedProofInProduction(ctx) {
 module.exports = {
   key: 'print-proof',
   label: 'Print & packaging approved proof',
-  keyFields: ['approvedProofVersion', 'spotColor', 'dieline', 'quantity'],
+  keyFields: ['approvedProofVersion', 'spotColor', 'dieline', 'quantity', 'proofFile'],
   ownerField: null,
   severityOverrides: {
     DONE_BUT_DEPRECATED: 'high',

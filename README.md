@@ -3,7 +3,7 @@
 
 > **An append-only, evidence-backed ledger of where Jira work items have drifted from the requirement they were built against — 100% deterministic, zero AI guesswork.**
 
-Built on **Atlassian Forge** (`v3.0.1`, MIT License) for **Codegeist 2026** (Category: *Apps for Business Teams*).
+Built on **Atlassian Forge** (`v3.1.0`, MIT License) for **Codegeist 2026** (Category: *Apps for Business Teams*).
 
 ---
 
@@ -22,8 +22,9 @@ Business teams rarely fail because nobody wrote the requirement down. They fail 
 
 ## Features
 
-- **Append-Only Ledger with Replay:** Current finding state is derived deterministically by replaying immutable ledger entries stored in chunked Forge KVS (`200` entries per chunk, bounded concurrency). Scans are idempotent — re-scanning unchanged state opens no duplicates, updated evidence emits `FINDING_UPDATED`, and fixed drift automatically emits `FINDING_RESOLVED` (only when configured sources load cleanly).
-- **100% Deterministic Rule Engine (No Forge LLM):** Pure JavaScript engine (`src/engine/`) with zero `@forge/*` dependencies and zero external AI calls (`@forge/llm` is never used). Every finding is reproducible and verified by **`177` automated tests** via `node --test` (`0` ESLint errors, `0` `forge lint` warnings). See [docs/STATUS_LEDGER.md](docs/STATUS_LEDGER.md) for the complete verification & benchmark ledger.
+- **Tamper-Evident SHA-256 Hash-Chained Ledger:** Current finding state is derived deterministically by replaying immutable ledger entries linked via a verifiable SHA-256 hash chain (`prevHash` → `hash`) stored in chunked Forge KVS (`200` entries per chunk, bounded concurrency). Scans are idempotent, updated evidence emits `FINDING_UPDATED`, fixed drift emits `FINDING_RESOLVED`, and acknowledgements support optional `expiresAt` review dates that automatically re-open drift upon expiration.
+- **Native Jira Workflow Ship Gates & Jira Automation (`jira:workflowValidator`):** Pre-registers two zero-cold-start Jira Expression validators (`Drift Ledger — Block open high-risk drift` and `Strict compliance gate`) reading `issue.properties['drift-ledger.status']` to block releases with open drift — plus optional `drift-high` label syncing (`syncLabels`) for JQL filters and boards.
+- **100% Deterministic Rule Engine (No Forge LLM):** Pure JavaScript engine (`src/engine/`) with zero `@forge/*` dependencies and zero external AI calls (`@forge/llm` is never used). Every finding is reproducible and verified by **`185` automated tests** via `node --test` (`0` ESLint errors, `0` `forge lint` warnings). See [docs/STATUS_LEDGER.md](docs/STATUS_LEDGER.md) for the complete verification & benchmark ledger.
 - **7 Core Rules (`R1`–`R7`) + 4 Business Rule Packs (`11` rules total):** Out-of-the-box support for cosmetics e-commerce campaigns (`campaign`), precision mold ECOs (`mold-eco`), print & packaging proofs (`print-proof`), and insurance broker policy terms (`insurance`), plus custom project-level high-risk watched fields (`watchedFields`).
 - **One Engine, Three Doors:**
   1. **Jira UI Kit (`@forge/react`, 4 modules):**
@@ -33,7 +34,7 @@ Business teams rarely fail because nobody wrote the requirement down. They fail 
      - **Admin Settings (`jira:adminPage`):** Site-admin Notion token setup (`kvs.setSecret`, never echoed or returned), **Project access allowlist**, read-only **Test connection**, and **Background auto-scan health** diagnostics.
   2. **Rovo Agent (`Drift Ledger`, `drift-ledger-agent`):** Answers drift questions strictly from action results (never invents findings), attaches `proofMode: 'deterministic'` + structured `proofChain` evidence on `explain-drift`, and requires explicit user confirmation (`confirmed: true`) before executing write actions (`link-requirement`, `create-fix-task`).
   3. **Atlassian MCP (`Drift Ledger MCP`, `drift-ledger-mcp`):** Exposes **read-only (`GET`)** tools (`list-drift`, `explain-drift`, `trace-issue`) so external MCP-compatible agents can inspect drift safely.
-- **Zero-Setup Confluence Source + Optional Notion:** Reads standard requirement tables from Confluence pages via `api.asUser()` (or read-only `api.asApp()` when opt-in background auto-scan runs). Optionally queries a Notion database (Notion API `2025-09-03`, data sources + best-effort `/v1/users/{id}` display name resolution with `'Notion editor'` fallback), records observed version snapshots (`v1 → v2`) in Forge KVS, and links evidence directly to Notion pages.
+- **Multi-Source Confluence & Multi-DB Notion + Unicode/Attachments:** Reads standard or Unicode/CJK requirement tables from Confluence pages (`api.asUser()`, or read-only `api.asApp()` on opt-in background auto-scan) and up to `8` Notion databases per project (`2025-09-03` API, including `files`, `relation`, `rollup`, date end-ranges, normalized attachment fingerprints, and custom ID prefixes like `REQ`, `ECO`, `CTL`, `SOW`), recording observed version snapshots (`v1 → v2`) in Forge KVS with `Open in Notion` deep links.
 - **Opt-In Background Auto-Scan (`scheduledTrigger` + `avi:jira:updated:issue`):** When a project configures sources with `autoScan` enabled, an hourly scheduled trigger and an issue-update event trigger (ignoring internal `drift-ledger-demo` / `drift-ledger-fix` labels and enforcing a 60s per-project cooldown) keep the ledger fresh via read-only `api.asApp()`.
 - **Drift Score (0–100):** Each open finding adds weight (`high` 4, `medium` 1.5, `low` 0.5; acknowledged half). Score = `100 × e^(−weight ÷ 100)`, capped at `79` with any open `high` finding and `94` with open `medium` findings alone. Healthy `≥ 80`, Watch `≥ 50`, otherwise At risk.
 - **Judge-Friendly Dry-Run Demo Mode:** Built-in 4-scenario fictional dataset (`Lumina Skin`, `Kestrel Molds`, `Inkwell Print`, `Harbor Mutual`) defaults to **Preview only (`dryRun: true`)** — zero writes to Jira or KVS until explicitly confirmed with `CONFIRM`. Plus one-click **Notion live demo** (`createNotionDemoItems`).
@@ -46,12 +47,13 @@ Business teams rarely fail because nobody wrote the requirement down. They fail 
 +------------------------------------------------------------------------------+
 |                            Four Entry Mechanisms                             |
 +----------------------------+------------------------+------------------------+
-| Jira UI Kit (4 modules)    | Rovo Agent & MCP       | Background Triggers    |
+| Jira UI Kit (4 modules)    | Rovo Agent, MCP & Gates| Background Triggers    |
 | - jira:projectPage         | - drift-ledger-agent   | - scheduledTrigger     |
 | - jira:issuePanel          |   (5 actions, confirm  |   (hourly auto-scan)   |
 | - jira:issueContext        |    before writes)      | - issue-updated        |
 | - jira:adminPage           | - drift-ledger-mcp     |   (avi:jira:updated:   |
 |                            |   (3 GET-only tools)   |    issue, 60s cooldown)|
+|                            | - 2 workflowValidators |                        |
 +-------------+--------------+-----------+------------+-----------+------------+
               |                          |                        |
               v                          v                        v
@@ -238,7 +240,7 @@ Judges can evaluate Drift Ledger in under 3 minutes without creating Confluence 
 
 ## Limitations
 
-- **Project Scan Cap:** `searchProjectIssues` paginates up to `500` issues per scan (`maxIssues = 500`, `maxPages = 20`) and tracks up to `500` (`MAX_TRACKED_REQS`) observed Notion histories per project with bounded pruning concurrency.
+- **Project Scan Cap:** `searchProjectIssues` paginates up to `500` issues per scan (`maxIssues = 500`, `maxPages = 20`), caps Notion databases at `8` and custom ID prefixes at `10` per project, and tracks up to `500` (`MAX_TRACKED_REQS`) observed Notion histories per project with bounded pruning concurrency.
 - **KVS Concurrency:** Forge KVS is not transactional; background event triggers enforce a 60s project cooldown to minimize contention during bursts.
 - **Confluence Table Parser:** Supports Confluence storage XHTML and ADF flat tables starting with `REQ-ID`; nested HTML `<table>` elements are not supported.
 - **Shared Notion Integration Token:** Stored app-wide in `kvs.setSecret` (or encrypted `NOTION_TOKEN`); administrators should scope the Notion integration strictly to approved requirement databases.
