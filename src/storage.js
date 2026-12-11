@@ -177,7 +177,7 @@ function createStore(kvsArg) {
     // Keep every entry under 1150 bytes so 200 * 1150 = 230 KB always stays below Forge's 240 KiB KVS cap.
     const boundedNew = newEntries.map((e) => {
       if (!e || Buffer.byteLength(JSON.stringify(e), 'utf8') <= 1150) return e;
-      let copy = { ...e, note: clipStr(e.note, 160) };
+      let copy = { ...e, truncated: true, note: clipStr(e.note, 160) };
       if (!copy.finding) return copy;
       let ev = Array.isArray(copy.finding.evidence)
         ? copy.finding.evidence.slice(0, 4).map((item) => ({

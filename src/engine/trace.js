@@ -28,6 +28,7 @@ function trace(itemKey, ctx = {}) {
       workItems: ctx.workItems || [],
       packs: ctx.packs,
       watchedFields: ctx.watchedFields,
+      ignoreOrphans: Boolean(ctx.ignoreOrphans),
       now: ctx.now,
     }).findings;
   }

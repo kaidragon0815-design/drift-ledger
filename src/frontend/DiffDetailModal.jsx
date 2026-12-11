@@ -23,6 +23,7 @@ import {
   xcss,
 } from '@forge/react';
 import {
+  estimateReworkExposure,
   findingStatusAppearance,
   findingStatusLabel,
   formatRuleLabel,
@@ -73,6 +74,7 @@ function renderDiffValue(val) {
 
 export function DiffDetailModal({ finding, isPreviewMode = false, onClose, onAcknowledge, onCreateFix }) {
   const risk = finding ? reworkRiskHint(finding.pack, finding.severity) : null;
+  const exposure = finding ? estimateReworkExposure(finding) : null;
   const rows = finding ? structuredEvidenceRows(finding.evidence) : [];
   const ackButtonLabel = finding?.status === 'acknowledged' || finding?.note ? 'Edit note' : 'Acknowledge';
 
@@ -142,7 +144,14 @@ export function DiffDetailModal({ finding, isPreviewMode = false, onClose, onAck
 
               {risk ? (
                 <SectionMessage appearance={risk.appearance} title="Business impact">
-                  <Text>{risk.text}</Text>
+                  <Stack space="space.050">
+                    <Text>{risk.text}</Text>
+                    {exposure ? <Text weight="semibold">{exposure}</Text> : null}
+                  </Stack>
+                </SectionMessage>
+              ) : exposure ? (
+                <SectionMessage appearance="information" title="Quantitative impact">
+                  <Text>{exposure}</Text>
                 </SectionMessage>
               ) : null}
 
@@ -191,6 +200,16 @@ export function DiffDetailModal({ finding, isPreviewMode = false, onClose, onAck
                             </Stack>
                           </Box>
                         </Grid>
+                        {evRow.wordDiff ? (
+                          <Inline space="space.100" alignBlock="center" shouldWrap>
+                            {evRow.wordDiff.removed.length ? (
+                              <Lozenge appearance="removed">{`- ${evRow.wordDiff.removed.join(', ')}`}</Lozenge>
+                            ) : null}
+                            {evRow.wordDiff.added.length ? (
+                              <Lozenge appearance="success">{`+ ${evRow.wordDiff.added.join(', ')}`}</Lozenge>
+                            ) : null}
+                          </Inline>
+                        ) : null}
                       </Stack>
                     </Box>
                   ))

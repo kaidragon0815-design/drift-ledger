@@ -157,7 +157,26 @@ export function formatEvidenceLines(evidence) {
 }
 
 export function parseConfluenceIds(raw) {
-  return [...new Set(String(raw || '').split(/[\s,]+/).map((s) => s.trim()).filter(Boolean))];
+  const out = [];
+  for (const part of String(raw || '').split(/[\s,]+/).map((s) => s.trim()).filter(Boolean)) {
+    const m = /\/pages\/(\d{1,20})(?:[/?#]|$)/.exec(part);
+    out.push(m ? m[1] : part);
+  }
+  return [...new Set(out)];
+}
+
+/**
+ * Parse Notion database IDs from comma/newline-separated UUIDs, 32-hex IDs, or full Notion URLs
+ * (automatically stripping `?v=...` view queries and page-title slugs).
+ */
+export function parseNotionDatabaseIds(raw) {
+  const out = [];
+  for (const part of String(raw || '').split(/[\s,]+/).map((s) => s.trim()).filter(Boolean)) {
+    const noQuery = part.split('?')[0].split('#')[0];
+    const hexMatch = /([0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\/?$/.exec(noQuery);
+    out.push(hexMatch ? hexMatch[1] : part);
+  }
+  return [...new Set(out)].slice(0, 8);
 }
 
 const UNSAFE_WATCHED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -540,11 +559,12 @@ export function reworkRiskHint(packKey, severity) {
   }
 }
 
-/** Client-side filter for the Drift findings table (query, severity, status, pack, requirementId). */
-export function filterFindings(findings, { query = '', severity = 'all', status = 'all', pack = 'all', requirementId = '' } = {}) {
+/** Client-side filter for the Drift findings table (query, severity, status, pack, requirementId, assigneeAccountId). */
+export function filterFindings(findings, { query = '', severity = 'all', status = 'all', pack = 'all', requirementId = '', assigneeAccountId = '' } = {}) {
   const list = Array.isArray(findings) ? findings : [];
   const q = String(query || '').trim().toLowerCase();
   const reqFilter = String(requirementId || '').trim().toUpperCase();
+  const meFilter = String(assigneeAccountId || '').trim();
   return list.filter((f) => {
     if (!f) return false;
     if (severity && severity !== 'all' && f.severity !== severity) return false;
@@ -552,6 +572,7 @@ export function filterFindings(findings, { query = '', severity = 'all', status 
     if (status && status !== 'all' && st !== status) return false;
     if (pack && pack !== 'all' && (f.pack || 'core') !== pack) return false;
     if (reqFilter && String(f.requirementId || '').toUpperCase() !== reqFilter) return false;
+    if (meFilter && String(f.workItemAssigneeAccountId || '') !== meFilter) return false;
     if (q) {
       const hay = [
         f.workItemKey,
@@ -660,7 +681,52 @@ export function structuredEvidenceRows(evidence) {
     changedBy: formatAuthor(ev.changedBy),
     source: typeof ev.source === 'string' && ev.source ? ev.source : null,
     link: evidenceLink(ev),
+    wordDiff: extractWordDiff(displayValue(ev.actual), displayValue(ev.expected)),
   }));
+}
+
+/** Deterministic token diff highlighting for longer copy or comma-separated requirement strings. */
+export function extractWordDiff(oldVal, newVal) {
+  const a = String(oldVal == null ? '' : oldVal).trim();
+  const b = String(newVal == null ? '' : newVal).trim();
+  if (!a || !b || a === b || (a.length < 18 && b.length < 18)) return null;
+  const tok = (s) => s.split(/\s+|(?=[,.;:])|(?<=[,.;:])/).map((w) => w.trim()).filter(Boolean);
+  const aTokens = tok(a);
+  const bTokens = tok(b);
+  const bSet = new Set(bTokens);
+  const aSet = new Set(aTokens);
+  const removed = [...new Set(aTokens.filter((t) => !bSet.has(t)))].slice(0, 6);
+  const added = [...new Set(bTokens.filter((t) => !aSet.has(t)))].slice(0, 6);
+  if (!removed.length && !added.length) return null;
+  return { removed, added };
+}
+
+/**
+ * Deterministic quantitative variance readout for numeric business fields (price, discount, limit, quantity).
+ * Returns null when no comparable numeric delta exists.
+ */
+export function estimateReworkExposure(finding) {
+  const evList = Array.isArray(finding && finding.evidence) ? finding.evidence : [];
+  for (const ev of evList) {
+    if (!ev || typeof ev.field !== 'string') continue;
+    const oldN = Number(ev.actual);
+    const newN = Number(ev.expected);
+    if (!Number.isFinite(oldN) || !Number.isFinite(newN) || oldN === newN) continue;
+    const diff = Number((newN - oldN).toFixed(2));
+    const sign = diff > 0 ? '+' : '';
+    const pct = oldN !== 0 ? ` (${sign}${(((newN - oldN) / Math.abs(oldN)) * 100).toFixed(1)}%)` : '';
+    const label = formatFieldName(ev.field);
+    if (/discount|pct/i.test(ev.field)) {
+      return `${label} shifted by ${sign}${diff} percentage points (${oldN}% → ${newN}%) — check pricing & margin before ship.`;
+    }
+    if (/price|limit|deductible|budget|cost/i.test(ev.field)) {
+      return `${label} variance: ${sign}${diff}${pct} (${oldN} → ${newN}) — verify downstream financial / legal exposure.`;
+    }
+    if (/quantity|qty/i.test(ev.field)) {
+      return `${label} variance: ${sign}${diff}${pct} (${oldN} → ${newN} units) — confirm inventory & tooling capacity.`;
+    }
+  }
+  return null;
 }
 
 function csvCell(v) {

@@ -145,7 +145,8 @@ test('service end-to-end with memory KVS + fake Jira + fake Confluence', async (
 
   const empty = await svc.getOverview({ projectKey: 'DL' });
   assert.deepEqual(Object.keys(empty).sort(), ['config', 'configStale', 'demoLoaded', 'findings', 'lastScanAt', 'ledgerIntegrity', 'onboarding', 'permissions', 'reqTitles', 'score', 'summary', 'trend', 'warnings']);
-  assert.equal(empty.ledgerIntegrity.verified, true);
+  assert.equal(empty.ledgerIntegrity.verified, false);
+  assert.equal(empty.ledgerIntegrity.status, 'empty');
   assert.equal(empty.lastScanAt, null);
   assert.equal(empty.demoLoaded, false);
 
@@ -155,6 +156,7 @@ test('service end-to-end with memory KVS + fake Jira + fake Confluence', async (
 
   let ov = await svc.runScan({ projectKey: 'DL' }, { by: 'acc' });
   assert.equal(ov.summary.total, 0, 'no drift right after linking');
+  assert.equal(ov.ledgerIntegrity.verified, true);
   assert.ok(ov.lastScanAt);
 
   page.version = 2;

@@ -85,6 +85,7 @@ function buildHandlers(serviceFactory = () => createService()) {
           watchedFields: payload && payload.watchedFields,
           reqIdPrefixes: payload && payload.reqIdPrefixes,
           syncLabels: payload && payload.syncLabels,
+          ignoreOrphans: payload && payload.ignoreOrphans,
           autoScan: payload && payload.autoScan,
         },
         who(context),

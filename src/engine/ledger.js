@@ -85,29 +85,53 @@ function replay(entries) {
   return state;
 }
 
-/** Compute SHA-256 chain hash over an entry's immutable transition payload + prior hash. */
-function computeEntryHash(entry, prevHash = null) {
+function stableJson(v) {
+  if (v === null || v === undefined || typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${v.map(stableJson).join(',')}]`;
+  return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stableJson(v[k])}`).join(',')}}`;
+}
+
+/** Full 256-bit SHA-256 digest over pre-truncation evidence, work item, requirement, title and note. */
+function computeEvidenceDigest(entry) {
+  const f = (entry && entry.finding) || {};
   const payload = stableJson({
-    seq: entry.seq || 0,
-    at: entry.at || null,
-    type: entry.type || null,
-    findingId: entry.findingId || null,
-    by: entry.by || null,
-    note: entry.note ?? null,
-    fixIssueKey: entry.fixIssueKey || null,
-    expiresAt: entry.expiresAt || null,
-    reasonCode: entry.reasonCode || null,
-    severity: (entry.finding && entry.finding.severity) || null,
-    ruleId: (entry.finding && entry.finding.ruleId) || null,
+    workItemKey: f.workItemKey || null,
+    requirementId: f.requirementId || null,
+    title: f.title || null,
+    evidence: Array.isArray(f.evidence) ? f.evidence : [],
+    note: entry && entry.note !== undefined ? entry.note : null,
+  });
+  return crypto.createHash('sha256').update(payload).digest('hex');
+}
+
+/** Compute 256-bit SHA-256 chain hash over an entry's immutable transition payload, evidence digest & prior hash. */
+function computeEntryHash(entry, prevHash = null) {
+  const f = (entry && entry.finding) || {};
+  const evDigest = entry && entry.evidenceDigest ? entry.evidenceDigest : computeEvidenceDigest(entry);
+  const payload = stableJson({
+    seq: (entry && entry.seq) || 0,
+    at: (entry && entry.at) || null,
+    type: (entry && entry.type) || null,
+    findingId: (entry && entry.findingId) || null,
+    by: (entry && entry.by) || null,
+    fixIssueKey: (entry && entry.fixIssueKey) || null,
+    expiresAt: (entry && entry.expiresAt) || null,
+    reasonCode: (entry && entry.reasonCode) || null,
+    severity: f.severity || null,
+    ruleId: f.ruleId || null,
+    workItemKey: f.workItemKey || null,
+    requirementId: f.requirementId || null,
+    evidenceDigest: evDigest,
     prevHash: prevHash || null,
   });
-  return crypto.createHash('sha256').update(payload).digest('hex').slice(0, 16);
+  return crypto.createHash('sha256').update(payload).digest('hex');
 }
 
 function attachHashChain(newEntries, priorEntries) {
   const sortedPrior = sortedEntries(priorEntries);
   let prevHash = sortedPrior.length && sortedPrior[sortedPrior.length - 1].hash ? sortedPrior[sortedPrior.length - 1].hash : null;
   for (const e of newEntries) {
+    e.evidenceDigest = computeEvidenceDigest(e);
     if (prevHash) e.prevHash = prevHash;
     e.hash = computeEntryHash(e, prevHash);
     prevHash = e.hash;
@@ -115,12 +139,15 @@ function attachHashChain(newEntries, priorEntries) {
   return newEntries;
 }
 
-/** Verify tamper-evident SHA-256 hash chain integrity across ledger entries (legacy unhashed entries stay compatible). */
+/** Verify tamper-evident 256-bit SHA-256 hash chain and pre-truncation evidence integrity. */
 function verifyLedgerIntegrity(entries) {
   const list = sortedEntries(entries);
+  if (!list.length) {
+    return { verified: false, status: 'empty', totalEntries: 0, hashedEntries: 0, brokenAtSeq: null, reason: 'Ledger has no entries yet' };
+  }
   const hashed = list.filter((e) => typeof e.hash === 'string' && e.hash.length > 0);
   if (!hashed.length) {
-    return { verified: true, totalEntries: list.length, hashedEntries: 0, brokenAtSeq: null, reason: null };
+    return { verified: false, status: 'unverified_legacy', totalEntries: list.length, hashedEntries: 0, brokenAtSeq: null, reason: 'Legacy unhashed entries only' };
   }
   let started = false;
   let prevHash = null;
@@ -131,16 +158,28 @@ function verifyLedgerIntegrity(entries) {
     if ((e.prevHash || null) !== expectedPrev) {
       return {
         verified: false,
+        status: 'tampered',
         totalEntries: list.length,
         hashedEntries: hashed.length,
         brokenAtSeq: e.seq,
         reason: `Broken chain link before seq ${e.seq}`,
       };
     }
+    if (!e.truncated && e.evidenceDigest && computeEvidenceDigest(e) !== e.evidenceDigest) {
+      return {
+        verified: false,
+        status: 'tampered',
+        totalEntries: list.length,
+        hashedEntries: hashed.length,
+        brokenAtSeq: e.seq,
+        reason: `Evidence digest mismatch at seq ${e.seq}`,
+      };
+    }
     const expectedHash = computeEntryHash(e, expectedPrev);
     if (e.hash !== expectedHash) {
       return {
         verified: false,
+        status: 'tampered',
         totalEntries: list.length,
         hashedEntries: hashed.length,
         brokenAtSeq: e.seq,
@@ -149,7 +188,7 @@ function verifyLedgerIntegrity(entries) {
     }
     prevHash = e.hash;
   }
-  return { verified: true, totalEntries: list.length, hashedEntries: hashed.length, brokenAtSeq: null, reason: null };
+  return { verified: true, status: 'verified', totalEntries: list.length, hashedEntries: hashed.length, brokenAtSeq: null, reason: null };
 }
 
 /** Timestamp of the latest SCAN entry, or null. */
@@ -157,12 +196,6 @@ function lastScanAt(entries) {
   let at = null;
   for (const e of sortedEntries(entries)) if (e.type === ENTRY_TYPES.SCAN) at = e.at;
   return at;
-}
-
-function stableJson(v) {
-  if (v === null || v === undefined || typeof v !== 'object') return JSON.stringify(v);
-  if (Array.isArray(v)) return `[${v.map(stableJson).join(',')}]`;
-  return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stableJson(v[k])}`).join(',')}}`;
 }
 
 function findingNeedsUpdate(prev, next) {
@@ -303,6 +336,7 @@ module.exports = {
   recordFixTask,
   openSingleFinding,
   computeEntryHash,
+  computeEvidenceDigest,
   verifyLedgerIntegrity,
   lastScanAt,
   lastSeq,

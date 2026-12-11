@@ -378,6 +378,26 @@ function IssuePanelApp() {
             </Button>
           ) : null}
         </Inline>
+        {isUnlinked && trace?.suggestedRequirement ? (
+          <SectionMessage
+            appearance="discovery"
+            title={`Detected ${trace.suggestedRequirement.id} in this issue`}
+          >
+            <Stack space="space.100">
+              <Text>
+                {`Matched "${trace.suggestedRequirement.title}" via ${trace.suggestedRequirement.matchedBy === 'notion_url' ? 'Notion page link' : 'issue text'}. Lock a baseline snapshot in one click:`}
+              </Text>
+              <Button
+                appearance="primary"
+                spacing="compact"
+                isDisabled={!canEditIssues || linking}
+                onClick={() => openLinkConfirmFor(trace.suggestedRequirement.id)}
+              >
+                {`One-click link ${trace.suggestedRequirement.id}`}
+              </Button>
+            </Stack>
+          </SectionMessage>
+        ) : null}
         {isUnlinked ? (
           <SectionMessage appearance="information" title="Work item is not linked to a requirement">
             <Text>

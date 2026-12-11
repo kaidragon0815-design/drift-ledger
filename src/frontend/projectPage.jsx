@@ -65,6 +65,7 @@ import {
   groupFindingsByRequirement,
   packShortLabel,
   parseConfluenceIds,
+  parseNotionDatabaseIds,
   parseWatchedFields,
   resetResultView,
   scoreView,
@@ -230,6 +231,7 @@ function ProjectPageApp() {
   const [watchedFieldsInput, setWatchedFieldsInput] = useState('');
   const [reqPrefixesInput, setReqPrefixesInput] = useState('REQ');
   const [syncLabelsEnabled, setSyncLabelsEnabled] = useState(false);
+  const [ignoreOrphansEnabled, setIgnoreOrphansEnabled] = useState(false);
   const [autoScanEnabled, setAutoScanEnabled] = useState(false);
   const [selectedPacks, setSelectedPacks] = useState(PACK_OPTIONS.map((p) => p.key));
   const [savingConfig, setSavingConfig] = useState(false);
@@ -245,6 +247,7 @@ function ProjectPageApp() {
   const [statusFilter, setStatusFilter] = useState(STATUS_FILTER_OPTIONS[0]);
   const [packFilter, setPackFilter] = useState(PACK_FILTER_OPTIONS[0]);
   const [reqIdFilter, setReqIdFilter] = useState('');
+  const [myItemsOnly, setMyItemsOnly] = useState(false);
   const [auditModalOpen, setAuditModalOpen] = useState(false);
   const [auditFormat, setAuditFormat] = useState('markdown');
 
@@ -306,6 +309,7 @@ function ProjectPageApp() {
       Array.isArray(cfg.reqIdPrefixes) && cfg.reqIdPrefixes.length ? cfg.reqIdPrefixes.join(', ') : 'REQ',
     );
     setSyncLabelsEnabled(cfg.syncLabels === true);
+    setIgnoreOrphansEnabled(cfg.ignoreOrphans === true);
     setAutoScanEnabled(cfg.autoScan === true);
     setSelectedPacks(Array.isArray(cfg.packs) ? cfg.packs : PACK_OPTIONS.map((p) => p.key));
   }, []);
@@ -681,6 +685,7 @@ function ProjectPageApp() {
     setStatusFilter(STATUS_FILTER_OPTIONS[0]);
     setPackFilter(PACK_FILTER_OPTIONS[0]);
     setReqIdFilter('');
+    setMyItemsOnly(false);
   };
 
   const toggleKpiSeverity = (sev) => {
@@ -793,7 +798,7 @@ function ProjectPageApp() {
     setConfigMessage(null);
     try {
       const confluencePageIds = parseConfluenceIds(confluenceIdsInput);
-      const notionDatabaseIds = parseConfluenceIds(notionDbInput).slice(0, 8);
+      const notionDatabaseIds = parseNotionDatabaseIds(notionDbInput);
       const notionDatabaseId = notionDatabaseIds[0] || null;
       const parsedPrefixes = reqPrefixesInput
         .split(/[\s,;]+/)
@@ -811,6 +816,7 @@ function ProjectPageApp() {
         packs: selectedPacks,
         watchedFields,
         syncLabels: syncLabelsEnabled,
+        ignoreOrphans: ignoreOrphansEnabled,
         autoScan: autoScanEnabled,
       });
       if (res?.config) {
@@ -888,18 +894,21 @@ function ProjectPageApp() {
   const chartData = buildPackSeverityChartData(activeFindings);
   const chartPackCount = new Set(chartData.map((d) => d.pack)).size;
   const requirementGroups = groupFindingsByRequirement(activeFindings);
+  const currentAccountId = context?.accountId || '';
   const hasActiveFilters =
     Boolean(searchQuery.trim()) ||
     (severityFilter?.value || 'all') !== 'all' ||
     (statusFilter?.value || 'all') !== 'all' ||
     (packFilter?.value || 'all') !== 'all' ||
-    Boolean(reqIdFilter);
+    Boolean(reqIdFilter) ||
+    myItemsOnly;
   const filteredFindings = filterFindings(activeFindings, {
     query: searchQuery,
     severity: severityFilter?.value || 'all',
     status: statusFilter?.value || 'all',
     pack: packFilter?.value || 'all',
     requirementId: reqIdFilter,
+    assigneeAccountId: myItemsOnly && currentAccountId ? currentAccountId : '',
   });
 
   const severityCountsByStatus = activeFindings.reduce(
@@ -1283,23 +1292,23 @@ function ProjectPageApp() {
           <Form onSubmit={handleSaveConfig}>
             <Stack space="space.200">
               <Stack space="space.050">
-                <Label labelFor="settings-confluence-ids">Confluence page IDs (comma-separated)</Label>
+                <Label labelFor="settings-confluence-ids">Confluence page URLs or IDs (comma-separated)</Label>
                 <Textfield
                   id="settings-confluence-ids"
                   name="confluencePageIds"
                   value={confluenceIdsInput}
                   isDisabled={!canAdminister || savingConfig}
-                  placeholder="e.g. 12345678, 87654321"
+                  placeholder="e.g. 12345678 or https://.../wiki/.../pages/12345678"
                   onChange={(e) => setConfluenceIdsInput(e.target.value)}
                 />
                 <Text size="small" color="color.text.subtle">
-                  Numeric ID from the Confluence page URL containing a requirements table (up to 20 pages).
+                  Paste full Confluence page URLs or numeric IDs containing a requirements table (up to 20 pages).
                 </Text>
               </Stack>
 
               <Stack space="space.050">
                 <Inline space="space.100" alignBlock="center" shouldWrap>
-                  <Label labelFor="settings-notion-db">Notion database ID(s) (optional, comma-separated)</Label>
+                  <Label labelFor="settings-notion-db">Notion database URL(s) or ID(s) (optional, comma-separated)</Label>
                   {onboarding.notionConfigured ? (
                     <Lozenge appearance="success">Notion connected</Lozenge>
                   ) : null}
@@ -1309,11 +1318,11 @@ function ProjectPageApp() {
                   name="notionDatabaseId"
                   value={notionDbInput}
                   isDisabled={!canAdminister || savingConfig}
-                  placeholder="e.g. 12345678-1234-1234-1234-1234567890ab, ..."
+                  placeholder="e.g. https://www.notion.so/... or 12345678-1234-..."
                   onChange={(e) => setNotionDbInput(e.target.value)}
                 />
                 <Text size="small" color="color.text.subtle">
-                  Enter up to 8 Notion database IDs (32-character hex or UUID). Jira admins manage the integration token in{' '}
+                  Paste up to 8 Notion database URLs or 32-character IDs (query params stripped automatically). Jira admins manage the integration token in{' '}
                   <Link href="/jira/settings/apps" openNewTab>
                     Jira settings &gt; Apps &gt; Drift Ledger settings
                   </Link>
@@ -1380,6 +1389,13 @@ function ProjectPageApp() {
                   isChecked={syncLabelsEnabled}
                   isDisabled={!canAdminister || savingConfig}
                   onChange={(e) => setSyncLabelsEnabled(Boolean(e.target.checked))}
+                />
+                <Checkbox
+                  name="ignoreOrphans"
+                  label="Suppress unlinked routine work-item alerts (only check items linked to a requirement)"
+                  isChecked={ignoreOrphansEnabled}
+                  isDisabled={!canAdminister || savingConfig}
+                  onChange={(e) => setIgnoreOrphansEnabled(Boolean(e.target.checked))}
                 />
               </Stack>
 
@@ -1878,13 +1894,21 @@ function ProjectPageApp() {
                                   onChange={(opt) => setPackFilter(opt || PACK_FILTER_OPTIONS[0])}
                                 />
                               </Stack>
-                              {hasActiveFilters ? (
-                                <Button appearance="subtle" onClick={resetAllFilters}>
-                                  Reset filters
-                                </Button>
-                              ) : (
-                                <Box />
-                              )}
+                              <Inline space="space.075" alignBlock="center">
+                                {currentAccountId ? (
+                                  <Button
+                                    appearance={myItemsOnly ? 'primary' : 'default'}
+                                    onClick={() => setMyItemsOnly((v) => !v)}
+                                  >
+                                    {myItemsOnly ? 'Showing: My items' : 'My items'}
+                                  </Button>
+                                ) : null}
+                                {hasActiveFilters ? (
+                                  <Button appearance="subtle" onClick={resetAllFilters}>
+                                    Reset filters
+                                  </Button>
+                                ) : null}
+                              </Inline>
                             </Grid>
 
                             {reqIdFilter || hasActiveFilters ? (

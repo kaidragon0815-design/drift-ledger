@@ -208,6 +208,7 @@ test('v3.1 service integration: multi-DB Notion, Ship Gate sync, syncLabels loop
   const db1 = '11111111111111111111111111111111';
   const db2 = '22222222222222222222222222222222';
   let workItemOfferPrice = 100;
+  let mockNowMs = 1_700_000_000_000;
 
   const notion = {
     fetchNotionRequirements: async (dbId) => {
@@ -276,6 +277,7 @@ test('v3.1 service integration: multi-DB Notion, Ship Gate sync, syncLabels loop
     notion,
     notionAuth: { resolveToken: async () => 'ntn_test_token', status: async () => ({ configured: true }) },
     clock: () => '2026-12-11T00:00:00.000Z',
+    nowMs: () => mockNowMs,
   });
 
   const saved = await svc.saveConfig({
@@ -312,14 +314,16 @@ test('v3.1 service integration: multi-DB Notion, Ship Gate sync, syncLabels loop
   });
   assert.equal(loopSkip.skipped, true);
 
-  // Background event never calls setDriftStatus or syncDriftLabels
+  // Background event refreshes hidden drift-ledger.status for Ship Gate accuracy, while NEVER calling syncDriftLabels
+  mockNowMs += 70_000;
   const writesBeforeBg = statusWrites.length;
   const labelsBeforeBg = labelOps.length;
-  await svc.handleIssueUpdatedEvent({
+  const bgRes = await svc.handleIssueUpdatedEvent({
     issue: { key: 'DL-90', fields: { project: { key: 'DL' }, labels: [] } },
     changelog: { items: [{ field: 'summary', fromString: 'a', toString: 'b' }] },
   });
-  assert.equal(statusWrites.length, writesBeforeBg);
+  assert.equal(bgRes.ok, true);
+  assert.ok(statusWrites.length > writesBeforeBg);
   assert.equal(labelOps.length, labelsBeforeBg);
 
   // Fixing work item and re-scanning unblocks ship gate

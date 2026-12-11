@@ -139,10 +139,12 @@ function normalizeWorkItem(raw) {
   return {
     key: String(w.key || ''),
     summary: w.summary ? String(w.summary) : '',
+    ...(w.descriptionText ? { descriptionText: String(w.descriptionText) } : {}),
     status: w.status ? String(w.status) : '',
     statusCategory: cat,
     statusChangedAt: w.statusChangedAt || null,
     assignee: w.assignee || null,
+    ...(w.assigneeAccountId ? { assigneeAccountId: String(w.assigneeAccountId) } : {}),
     dueDate: w.dueDate || null,
     requirementId: w.requirementId ? String(w.requirementId).trim().toUpperCase() || null : null,
     snapshot: snap
@@ -155,6 +157,7 @@ function normalizeWorkItem(raw) {
         }
       : null,
     labels: Array.isArray(w.labels) ? w.labels.map(String) : [],
+    ...(Array.isArray(w.attachments) ? { attachments: w.attachments } : {}),
   };
 }
 

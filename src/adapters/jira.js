@@ -9,7 +9,7 @@ const { forgeApi, ensureOk } = require('./forge');
 
 const LINK_PROPERTY = 'drift-ledger.link';
 const STATUS_PROPERTY = 'drift-ledger.status';
-const SEARCH_FIELDS = ['summary', 'status', 'assignee', 'duedate', 'labels', 'statuscategorychangedate', 'created', 'security', 'attachment'];
+const SEARCH_FIELDS = ['summary', 'description', 'status', 'assignee', 'duedate', 'labels', 'statuscategorychangedate', 'created', 'security', 'attachment'];
 const PROJECT_KEY_RE = /^[A-Z][A-Z0-9_]{1,9}$/;
 const ISSUE_KEY_RE = /^[A-Z][A-Z0-9_]+-\d+$/;
 
@@ -36,6 +36,23 @@ function projectKeyOf(issueKey) {
   return m ? m[1] : null;
 }
 
+/** Bounded plain-text extractor for Jira ADF or raw string descriptions (max 1500 chars). */
+function extractDescriptionText(desc) {
+  if (!desc) return '';
+  if (typeof desc === 'string') return desc.replace(/\s+/g, ' ').trim().slice(0, 1500);
+  const parts = [];
+  const walk = (node) => {
+    if (!node || parts.length > 200) return;
+    if (typeof node.text === 'string') parts.push(node.text);
+    if (typeof node.attrs?.url === 'string') parts.push(node.attrs.url);
+    if (Array.isArray(node.content)) {
+      for (const child of node.content) walk(child);
+    }
+  };
+  walk(desc);
+  return parts.join(' ').replace(/\s+/g, ' ').trim().slice(0, 1500);
+}
+
 /** Pure mapper: Jira issue JSON (with properties) → WorkItem. */
 function issueToWorkItem(issue) {
   const f = (issue && issue.fields) || {};
@@ -44,10 +61,12 @@ function issueToWorkItem(issue) {
   return {
     key: issue.key,
     summary: f.summary || '',
+    descriptionText: extractDescriptionText(f.description),
     status: f.status ? f.status.name : '',
     statusCategory: ['new', 'indeterminate', 'done'].includes(cat) ? cat : 'new',
     statusChangedAt: f.statuscategorychangedate || f.created || null,
     assignee: f.assignee ? f.assignee.displayName || f.assignee.accountId : null,
+    assigneeAccountId: (f.assignee && f.assignee.accountId) || null,
     dueDate: f.duedate || null,
     requirementId: link && link.requirementId ? link.requirementId : null,
     snapshot: link && link.snapshot ? link.snapshot : null,
@@ -111,7 +130,7 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
       }
       page += 1;
       const body = {
-        jql: `project = "${key}" ORDER BY key ASC`,
+        jql: `project = "${key}" ORDER BY updated DESC`,
         fields: SEARCH_FIELDS,
         properties: [LINK_PROPERTY],
         maxResults: 100,

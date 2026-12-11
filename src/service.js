@@ -204,6 +204,9 @@ function normalizeConfig(input = {}) {
   if (input.syncLabels !== undefined) {
     out.syncLabels = Boolean(input.syncLabels);
   }
+  if (input.ignoreOrphans !== undefined) {
+    out.ignoreOrphans = Boolean(input.ignoreOrphans);
+  }
   if (input.autoScan !== undefined) {
     out.autoScan = Boolean(input.autoScan);
   }
@@ -537,6 +540,7 @@ function createService(deps = {}) {
         status: w.status ? String(w.status).slice(0, 40) : '',
         statusCategory: w.statusCategory || 'new',
         assignee: w.assignee ? String(w.assignee).slice(0, 80) : null,
+        ...(w.assigneeAccountId ? { assigneeAccountId: String(w.assigneeAccountId).slice(0, 80) } : {}),
       };
     }
     return out;
@@ -549,7 +553,15 @@ function createService(deps = {}) {
       return {
         ...f,
         ...(reqTitle ? { requirementTitle: reqTitle } : {}),
-        ...(wm ? { workItemSummary: wm.summary, workItemStatus: wm.status, workItemStatusCategory: wm.statusCategory, workItemAssignee: wm.assignee } : {}),
+        ...(wm
+          ? {
+              workItemSummary: wm.summary,
+              workItemStatus: wm.status,
+              workItemStatusCategory: wm.statusCategory,
+              workItemAssignee: wm.assignee,
+              ...(wm.assigneeAccountId ? { workItemAssigneeAccountId: wm.assigneeAccountId } : {}),
+            }
+          : {}),
       };
     });
   }
@@ -568,17 +580,16 @@ function createService(deps = {}) {
   }
 
   /**
-   * Sync per-issue drift summary to Jira Issue Property `drift-ledger.status` (and optionally `drift-high` label)
-   * on interactive mutations so Forge Workflow Validators & Jira Automation stay current with zero extra scopes.
-   * Strictly skipped on background auto-scans (`background === true`) so triggers stay 100% read-only on Jira.
+   * Sync per-issue drift summary to Jira Issue Property `drift-ledger.status` on both interactive and background scans
+   * so Forge Workflow Validators & Jira Automation stay current in real time with zero extra scopes.
+   * Visible Jira labels (`drift-high`) are only synced during interactive user scans (`!background`).
    */
   async function syncIssueDriftStatuses(pk, targetKeys, ledgerEntries, config, { background = false, workItemsByKey } = {}) {
-    if (background) return;
     const client = jira();
     const hasSetProp = typeof client.setDriftStatus === 'function';
-    const hasSyncLabels = Boolean(config && config.syncLabels) && typeof client.syncDriftLabels === 'function';
+    const hasSyncLabels = !background && Boolean(config && config.syncLabels) && typeof client.syncDriftLabels === 'function';
     if (!hasSetProp && !hasSyncLabels) return;
-    const keys = [...new Set((targetKeys || []).filter((k) => k && projectKeyOf(k) === pk))].slice(0, 50);
+    const keys = [...new Set((targetKeys || []).filter((k) => k && projectKeyOf(k) === pk))].slice(0, 100);
     if (!keys.length) return;
     const replayed = engine.replay(ledgerEntries);
     const byItem = new Map();
@@ -699,7 +710,15 @@ function createService(deps = {}) {
     const allowResolve = reqSourcesComplete && securitySkipped === 0;
     const now = clock();
     const { findings } = timings.sync('engine', () =>
-      engine.scan({ requirements, workItems, packs: config.packs, watchedFields: config.watchedFields || [], now, sourcesComplete }),
+      engine.scan({
+        requirements,
+        workItems,
+        packs: config.packs,
+        watchedFields: config.watchedFields || [],
+        ignoreOrphans: Boolean(config.ignoreOrphans),
+        now,
+        sourcesComplete,
+      }),
     );
     const entries = await store.readLedger(pk);
     const newEntries = engine.applyScan(entries, findings, {
@@ -712,17 +731,15 @@ function createService(deps = {}) {
     await store.appendLedger(pk, newEntries, entries);
     const latestLedger = [...entries, ...newEntries];
     const workMeta = buildWorkMeta(workItems.filter((w) => findings.some((f) => f.workItemKey === w.key)).slice(0, 200));
-    if (!background) {
-      const workItemsByKey = new Map(workItems.filter((w) => w && w.key).map((w) => [w.key, w]));
-      const syncKeys = [
-        ...new Set([
-          ...workItems.filter((w) => w && w.requirementId).map((w) => w.key),
-          ...findings.map((f) => f.workItemKey).filter(Boolean),
-          ...newEntries.map((e) => e.finding && e.finding.workItemKey).filter(Boolean),
-        ]),
-      ];
-      await syncIssueDriftStatuses(pk, syncKeys, latestLedger, config, { background: false, workItemsByKey });
-    }
+    const workItemsByKey = new Map(workItems.filter((w) => w && w.key).map((w) => [w.key, w]));
+    const syncKeys = [
+      ...new Set([
+        ...findings.map((f) => f.workItemKey).filter(Boolean),
+        ...newEntries.map((e) => e.finding && e.finding.workItemKey).filter(Boolean),
+        ...workItems.filter((w) => w && w.requirementId).map((w) => w.key),
+      ]),
+    ];
+    await syncIssueDriftStatuses(pk, syncKeys, latestLedger, config, { background, workItemsByKey });
     if (typeof store.setScanStatus === 'function') {
       await store
         .setScanStatus(pk, {
@@ -990,8 +1007,22 @@ function createService(deps = {}) {
     const [item, [config, entries, cache, demo], permissions] = await Promise.all([itemP, kvsP, permsP]);
     const { requirements, warnings } = cache ? requirementsFrom(cache, demo) : await loadRequirements(pk, config, { persist: false });
     const result = timings.sync('engine', () => {
-      const scanFn = (input) => engine.scan({ ...input, watchedFields: config.watchedFields || [], sourcesComplete: warnings.length === 0 });
-      const t = engine.trace(key, { workItems: [item], requirements, packs: config.packs, watchedFields: config.watchedFields || [], now: clock(), scanFn });
+      const scanFn = (input) =>
+        engine.scan({
+          ...input,
+          watchedFields: config.watchedFields || [],
+          ignoreOrphans: Boolean(config.ignoreOrphans),
+          sourcesComplete: warnings.length === 0,
+        });
+      const t = engine.trace(key, {
+        workItems: [item],
+        requirements,
+        packs: config.packs,
+        watchedFields: config.watchedFields || [],
+        ignoreOrphans: Boolean(config.ignoreOrphans),
+        now: clock(),
+        scanFn,
+      });
       const state = engine.replay(entries);
       const reqTitles = {};
       const availableMap = new Map();
@@ -1000,7 +1031,7 @@ function createService(deps = {}) {
         const normId = String(r.id).trim().toUpperCase();
         if (r.title) reqTitles[normId] = r.title;
         if (!availableMap.has(normId) || (Number(r.version) || 1) >= (availableMap.get(normId).version || 1)) {
-          availableMap.set(normId, { id: normId, title: r.title || normId, pack: r.pack || 'core', version: r.version || 1, status: r.status || 'active' });
+          availableMap.set(normId, { id: normId, title: r.title || normId, pack: r.pack || 'core', version: r.version || 1, status: r.status || 'active', pageId: r.pageId || null });
         }
       }
       const availableRequirements = [...availableMap.values()].sort((a, b) => a.id.localeCompare(b.id));
@@ -1019,9 +1050,37 @@ function createService(deps = {}) {
       const requirement = t.requirement && raw ? { ...t.requirement, url: raw.url } : t.requirement;
       const isNoReq = Array.isArray(t.item && t.item.labels) && t.item.labels.some((l) => String(l).toLowerCase() === 'no-req');
       const linkStatus = !t.item?.requirementId ? (isNoReq ? 'exempt_no_req' : 'unlinked') : requirement ? 'linked' : 'dangling';
+      let suggestedRequirement = null;
+      if (!t.item?.requirementId && !isNoReq) {
+        const hay = `${t.item?.summary || ''} ${t.item?.descriptionText || ''}`;
+        const hayUpper = hay.toUpperCase();
+        const hayCompact = hay.toLowerCase().replace(/-/g, '');
+        for (const r of availableRequirements) {
+          const escId = r.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          if (new RegExp(`(^|[^A-Z0-9])${escId}([^A-Z0-9]|$)`).test(hayUpper)) {
+            suggestedRequirement = { id: r.id, title: r.title, matchedBy: 'id' };
+            break;
+          }
+          if (r.pageId && hayCompact.includes(String(r.pageId).toLowerCase())) {
+            suggestedRequirement = { id: r.id, title: r.title, matchedBy: 'notion_url' };
+            break;
+          }
+        }
+      }
+      const cleanAvailable = availableRequirements.map(({ pageId: _p, ...rest }) => rest);
       const shipGate = computeShipGate(findings);
       const ledgerIntegrity = engine.verifyLedgerIntegrity(entries);
-      return { item: t.item, requirement, versionsBehind: t.versionsBehind, findings, linkStatus, availableRequirements, shipGate, ledgerIntegrity };
+      return {
+        item: t.item,
+        requirement,
+        versionsBehind: t.versionsBehind,
+        findings,
+        linkStatus,
+        availableRequirements: cleanAvailable,
+        ...(suggestedRequirement ? { suggestedRequirement } : {}),
+        shipGate,
+        ledgerIntegrity,
+      };
     });
     return { ...result, ...(permissions ? { permissions } : {}), proofMode: 'deterministic', timings: timings.snapshot() };
   }
@@ -1062,10 +1121,10 @@ function createService(deps = {}) {
     return { ok: true };
   }
 
-  async function saveConfig({ projectKey, confluencePageIds, notionDatabaseId, notionDatabaseIds, packs, watchedFields, reqIdPrefixes, syncLabels, autoScan }, { by } = {}) {
+  async function saveConfig({ projectKey, confluencePageIds, notionDatabaseId, notionDatabaseIds, packs, watchedFields, reqIdPrefixes, syncLabels, ignoreOrphans, autoScan }, { by } = {}) {
     const pk = await authorizeProjectAdmin(projectKey);
     const prev = await store.getConfig(pk);
-    const parsed = normalizeConfig({ confluencePageIds, notionDatabaseId, notionDatabaseIds, packs, watchedFields, reqIdPrefixes, syncLabels, autoScan });
+    const parsed = normalizeConfig({ confluencePageIds, notionDatabaseId, notionDatabaseIds, packs, watchedFields, reqIdPrefixes, syncLabels, ignoreOrphans, autoScan });
     const now = clock();
     const policyChanged =
       !prev ||
@@ -1318,6 +1377,7 @@ function createService(deps = {}) {
         workItems,
         packs: config.packs,
         watchedFields: config.watchedFields || [],
+        ignoreOrphans: Boolean(config.ignoreOrphans),
         now: clock(),
         sourcesComplete: warnings.length === 0 && !(workItems && workItems.hasMore),
       });

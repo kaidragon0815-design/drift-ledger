@@ -152,6 +152,38 @@ function keyFieldMismatch(ctx) {
     if (pack.ownerField && !skipFields.has(pack.ownerField) && isSet(req.fields[pack.ownerField]) && !valuesEqual(req.fields[pack.ownerField], item.assignee)) {
       checks.push({ field: 'assignee', expected: req.fields[pack.ownerField], actual: item.assignee || null, source: 'jira', watched: isWatched(pack.ownerField), ...fieldChange(req, pack.ownerField) });
     }
+    // Cross-check Jira work-item attachments against required file references (`proofFile`, `drawingFile`).
+    const itemAttachments = Array.isArray(item.attachments) ? item.attachments.filter((a) => a && a.filename) : [];
+    if (itemAttachments.length > 0) {
+      const normFileBase = (val) =>
+        String(val || '')
+          .split('?')[0]
+          .split('/')
+          .pop()
+          .trim()
+          .toLowerCase();
+      for (const fileField of ['proofFile', 'drawingFile']) {
+        if (skipFields.has(fileField) || !isSet(req.fields[fileField])) continue;
+        if (checks.some((c) => c.field === fileField)) continue;
+        const expectedRaw = Array.isArray(req.fields[fileField]) ? req.fields[fileField][0] : req.fields[fileField];
+        const expectedBase = normFileBase(expectedRaw);
+        if (!expectedBase) continue;
+        const matched = itemAttachments.some((a) => {
+          const attBase = normFileBase(a.filename);
+          return attBase === expectedBase || attBase.includes(expectedBase) || expectedBase.includes(attBase);
+        });
+        if (!matched) {
+          checks.push({
+            field: fileField,
+            expected: expectedRaw,
+            actual: itemAttachments.map((a) => a.filename).slice(0, 5).join(', '),
+            source: 'jira',
+            watched: true,
+            ...fieldChange(req, fileField),
+          });
+        }
+      }
+    }
     for (const c of checks) {
       const elevated = c.watched || isWatched(c.field) || (c.field === 'assignee' && isWatched(pack.ownerField));
       const sev = elevated ? 'high' : severityFor(pack, ruleId, c.field, 'medium');
@@ -206,6 +238,7 @@ function doneButDeprecated(ctx) {
 
 /** R4 ORPHAN_WORK_ITEM: item with no requirement link (label `no-req` opts out). */
 function orphanWorkItem(ctx) {
+  if (ctx && ctx.ignoreOrphans) return [];
   const ruleId = RULE_IDS.R4;
   const out = [];
   for (const item of ctx.workItems) {
