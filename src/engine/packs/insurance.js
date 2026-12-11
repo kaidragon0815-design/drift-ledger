@@ -5,7 +5,7 @@
 'use strict';
 
 const { makeFinding, normalizeValue, valuesEqual, toTime, displayValue } = require('../model');
-const { linkedPairs, severityFor, fieldChange, isSet } = require('../context');
+const { linkedPairs, severityFor, fieldChange, isSet, insuranceCaseDate } = require('../context');
 
 const RULE_ID = 'TERMS_NOT_EFFECTIVE';
 
@@ -24,16 +24,15 @@ function termsNotEffective(ctx) {
     const current = req.fields.termsVersion;
     const used = snap.termsVersion;
     if (!isSet(current) || !isSet(used)) continue;
-    const effT = toTime(req.fields.effectiveDate);
-    if (Number.isNaN(effT)) continue;
-    const caseDate = item.dueDate || (item.statusCategory === 'done' ? item.statusChangedAt : ctx.now) || ctx.now;
+    const effT = isSet(req.fields.effectiveDate) ? toTime(req.fields.effectiveDate) : NaN;
+    const caseDate = insuranceCaseDate(item, ctx.now);
     const caseT = toTime(caseDate);
     if (Number.isNaN(caseT)) continue;
     const expT = isSet(req.fields.expiryDate) ? toTime(req.fields.expiryDate) : NaN;
     let kind = null;
     if (!Number.isNaN(expT) && caseT > expT) kind = 'expired';
-    else if (!valuesEqual(current, used) && effT <= caseT) kind = 'superseded';
-    else if (item.statusCategory !== 'new' && valuesEqual(current, used) && effT > caseT) kind = 'premature';
+    else if (!Number.isNaN(effT) && !valuesEqual(current, used) && effT <= caseT) kind = 'superseded';
+    else if (!Number.isNaN(effT) && item.statusCategory !== 'new' && valuesEqual(current, used) && effT > caseT) kind = 'premature';
     if (!kind) continue;
     const change = fieldChange(req, 'termsVersion');
     const title =

@@ -17,6 +17,7 @@ module.exports = [
       globals: { ...globals.node },
     },
     rules: {
+      'no-use-before-define': ['error', { functions: false, classes: true, variables: true }],
       'no-unused-vars': ['error', { argsIgnorePattern: '^_', caughtErrors: 'none' }],
       eqeqeq: ['error', 'smart'],
       'no-var': 'error',
@@ -32,6 +33,7 @@ module.exports = [
       globals: { ...globals.browser },
     },
     rules: {
+      'no-use-before-define': ['error', { functions: false, classes: true, variables: true }],
       'no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^(React|_)' }],
       eqeqeq: ['error', 'smart'],
       'no-var': 'error',

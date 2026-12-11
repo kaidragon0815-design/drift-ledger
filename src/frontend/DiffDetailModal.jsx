@@ -91,6 +91,7 @@ export function DiffDetailModal({ finding, isPreviewMode = false, onClose, onAck
                   {findingStatusLabel(finding.status || 'open')}
                 </Lozenge>
                 <Lozenge appearance="default">{packShortLabel(finding.pack)}</Lozenge>
+                {finding.watched ? <Lozenge appearance="moved">Watched field</Lozenge> : null}
                 <Text size="small" color="color.text.subtle">
                   {`${formatRuleLabel(finding.ruleId)} · ${finding.requirementId || 'Unlinked'}`}
                 </Text>
@@ -147,7 +148,7 @@ export function DiffDetailModal({ finding, isPreviewMode = false, onClose, onAck
                 {rows.length === 0 ? (
                   <Box xcss={cardBoxStyle}>
                     <Text size="small" color="color.text.subtle">
-                      No field-level snapshot comparison is attached to this finding. Check the requirement link or Jira item status directly.
+                      No field-level brief comparison is attached to this finding. Check the requirement link or Jira item status directly.
                     </Text>
                   </Box>
                 ) : (
@@ -210,7 +211,7 @@ export function DiffDetailModal({ finding, isPreviewMode = false, onClose, onAck
                 {ackButtonLabel}
               </Button>
             ) : null}
-            {!isPreviewMode && onCreateFix ? (
+            {!isPreviewMode && onCreateFix && !finding.fixIssueKey ? (
               <Button
                 appearance="primary"
                 onClick={() => {

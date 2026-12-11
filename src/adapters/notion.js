@@ -15,7 +15,7 @@ const { rowsToRequirements } = require('./text');
 const { forgeApi, ensureOk } = require('./forge');
 const { compactId } = require('../notionId');
 const { mapLimit } = require('../concurrency');
-const { PACK_KEYS } = require('../engine/model');
+const { PACK_KEYS, stableHash } = require('../engine/model');
 
 const NOTION_VERSION = '2025-09-03';
 const NOTION_API = 'https://api.notion.com/v1';
@@ -202,7 +202,9 @@ function createNotionClient({ token, fetchImpl } = {}) {
     return { title: db ? db.title : null, rows, hasMore, warnings };
   }
 
-  /** Best-effort lookup for a Notion user's display name (5-minute cache, fails silently if scope missing). */
+  const tokenScope = stableHash(token || '', 8);
+
+  /** Best-effort lookup for a Notion user's display name (5-minute cache scoped by token hash). */
   async function resolveUserNames(rows, { limit = 10 } = {}) {
     const map = {};
     const now = Date.now();
@@ -211,7 +213,8 @@ function createNotionClient({ token, fetchImpl } = {}) {
       .map((r) => (r && r.last_edited_by && !r.last_edited_by.name ? r.last_edited_by.id : null))
       .filter((id) => typeof id === 'string' && UUID_RE.test(id)))];
     for (const id of allIds) {
-      const cached = USER_NAME_CACHE.get(id);
+      const cacheKey = `${tokenScope}:${id}`;
+      const cached = USER_NAME_CACHE.get(cacheKey);
       if (cached && cached.expiresAt > now) map[id] = cached.name;
       else if (toFetch.length < limit) toFetch.push(id);
     }
@@ -225,7 +228,7 @@ function createNotionClient({ token, fetchImpl } = {}) {
           const name = json.name.trim();
           map[id] = name;
           if (USER_NAME_CACHE.size > 200) USER_NAME_CACHE.clear();
-          USER_NAME_CACHE.set(id, { name, expiresAt: now + USER_CACHE_TTL_MS });
+          USER_NAME_CACHE.set(`${tokenScope}:${id}`, { name, expiresAt: now + USER_CACHE_TTL_MS });
         }
       } catch {
         // Integration may be read-content-only; gracefully fall back to 'Notion editor'.

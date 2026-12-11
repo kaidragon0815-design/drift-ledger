@@ -64,7 +64,9 @@ function normalizeValue(value) {
     const n = Number(pct[1]);
     if (Number.isFinite(n)) return Object.is(n, -0) ? '0' : String(n);
   }
-  // ISO timestamps aligned to UTC midnight (including Z, +00:00, +08:00, etc.) compare equal to YYYY-MM-DD.
+  // ISO midnight timestamps (UTC midnight OR local midnight T00:00:00+HH:MM) compare equal to YYYY-MM-DD.
+  const localMidnight = /^(\d{4}-\d{2}-\d{2})T00:00:00(?:\.0+)?(?:Z|[+-]\d{2}:?\d{2})$/.exec(s);
+  if (localMidnight) return localMidnight[1];
   if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/.test(s)) {
     const ms = Date.parse(s);
     if (!Number.isNaN(ms) && ms % 86400000 === 0) return new Date(ms).toISOString().slice(0, 10);
@@ -205,6 +207,48 @@ function compareFindings(a, b) {
   );
 }
 
+const FIELD_LABELS = Object.freeze({
+  offerPrice: 'Offer price',
+  discountPct: 'Discount (%)',
+  launchDate: 'Launch date',
+  skuList: 'SKU list',
+  channels: 'Channels',
+  claimCopy: 'Claim copy',
+  drawingRev: 'Drawing revision',
+  ecoNumber: 'ECO number',
+  revEffectiveDate: 'Revision effective date',
+  material: 'Material spec',
+  tolerance: 'Tolerance',
+  approvedProofVersion: 'Approved proof version',
+  spotColor: 'Spot color',
+  dieline: 'Dieline',
+  quantity: 'Quantity',
+  termsVersion: 'Policy terms version',
+  effectiveDate: 'Effective date',
+  expiryDate: 'Expiry date',
+  coverageLimit: 'Coverage limit',
+  deductible: 'Deductible',
+  requirementVersion: 'Requirement version',
+  statusChangedAt: 'Work status changed',
+  snapshotCapturedAt: 'Baseline captured',
+  dueDate: 'Due date',
+  assignee: 'Assignee',
+  requirementId: 'Linked requirement',
+  requirementStatus: 'Requirement status',
+  linkedWorkItems: 'Linked work items',
+  acceptance: 'Acceptance criteria',
+});
+
+/** Human-readable business label for an engine field key. */
+function labelForField(field) {
+  if (!field || typeof field !== 'string') return '';
+  if (FIELD_LABELS[field]) return FIELD_LABELS[field];
+  return field
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[_-]+/g, ' ')
+    .replace(/^./, (c) => c.toUpperCase());
+}
+
 module.exports = {
   SEVERITIES,
   SEVERITY_RANK,
@@ -214,6 +258,8 @@ module.exports = {
   PACK_KEYS,
   FINDING_STATUSES,
   RULE_IDS,
+  FIELD_LABELS,
+  labelForField,
   stableHash,
   normalizeValue,
   isCanonicalNumber,

@@ -4,47 +4,7 @@
  */
 'use strict';
 
-const { displayValue } = require('./model');
-
-const FIELD_LABELS = {
-  offerPrice: 'Offer price',
-  discountPct: 'Discount (%)',
-  launchDate: 'Launch date',
-  skuList: 'SKU list',
-  channels: 'Channels',
-  claimCopy: 'Claim copy',
-  drawingRev: 'Drawing revision',
-  ecoNumber: 'ECO number',
-  material: 'Material spec',
-  tolerance: 'Tolerance',
-  approvedProofVersion: 'Approved proof version',
-  spotColor: 'Spot color',
-  dieline: 'Dieline',
-  quantity: 'Quantity',
-  termsVersion: 'Policy terms version',
-  effectiveDate: 'Effective date',
-  expiryDate: 'Expiry date',
-  coverageLimit: 'Coverage limit',
-  deductible: 'Deductible',
-  requirementVersion: 'Requirement version',
-  statusChangedAt: 'Work status changed',
-  snapshotCapturedAt: 'Baseline captured',
-  dueDate: 'Due date',
-  assignee: 'Assignee',
-  requirementId: 'Linked requirement',
-  requirementStatus: 'Requirement status',
-  linkedWorkItems: 'Linked work items',
-  acceptance: 'Acceptance criteria',
-};
-
-function labelForField(field) {
-  if (!field || typeof field !== 'string') return '';
-  if (FIELD_LABELS[field]) return FIELD_LABELS[field];
-  return field
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/[_-]+/g, ' ')
-    .replace(/^./, (c) => c.toUpperCase());
-}
+const { displayValue, labelForField } = require('./model');
 
 function fmtWhen(e) {
   const parts = [];

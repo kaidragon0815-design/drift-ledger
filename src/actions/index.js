@@ -152,6 +152,10 @@ async function traceIssue(payload) {
         history: h.slice(-3).map((v) => ({ version: v.version, at: v.at || null, by: v.by || null })),
       };
     }
+    if (Array.isArray(out.availableRequirements)) {
+      out.availableRequirementsCount = out.availableRequirements.length;
+      delete out.availableRequirements;
+    }
     if (Array.isArray(out.findings)) {
       out.findings = out.findings.map((f) => ({
         ...f,
@@ -195,12 +199,14 @@ async function createFixTask(payload, runtimeContext) {
     if (!findingId) return { ok: false, errorCode: 'MISSING_FINDING_ID', error: 'findingId is required.' };
     const projectKey = resolveProjectKey(payload);
     if (!projectKey) return NEED_PROJECT;
+    const rawItemKey = payload && typeof payload.workItemKey === 'string' && payload.workItemKey.trim() ? payload.workItemKey.trim().toUpperCase() : undefined;
+    const args = rawItemKey ? { projectKey, findingId, workItemKey: rawItemKey } : { projectKey, findingId };
     if (!isConfirmed(payload)) {
       const s = svc();
-      const preview = typeof s.previewFixTask === 'function' ? await s.previewFixTask({ projectKey, findingId }) : { findingId, projectKey };
+      const preview = typeof s.previewFixTask === 'function' ? await s.previewFixTask(args) : args;
       return confirmationRequest('create-fix-task', preview);
     }
-    return svc().createFixTask({ projectKey, findingId }, { by: accountId(payload, runtimeContext) });
+    return svc().createFixTask(args, { by: accountId(payload, runtimeContext) });
   });
 }
 

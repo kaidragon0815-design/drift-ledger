@@ -94,6 +94,7 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
     const seenTokens = new Set();
     let page = 0;
     let truncated = false;
+    let skippedSecurity = 0;
     do {
       if (page >= maxPages) {
         truncated = true;
@@ -110,7 +111,10 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
       const json = await requestJson(route`/rest/api/3/search/jql`, { method: 'POST', body: JSON.stringify(body) }, 'Jira search');
       for (const issue of (json && json.issues) || []) {
         // Background app scans skip issues guarded by Jira Issue Security Levels to prevent cross-level leakage into shared KVS.
-        if (asApp && issue && issue.fields && issue.fields.security) continue;
+        if (asApp && issue && issue.fields && issue.fields.security) {
+          skippedSecurity += 1;
+          continue;
+        }
         items.push(issueToWorkItem(issue));
       }
       const next = json && !json.isLast ? json.nextPageToken : undefined;
@@ -125,6 +129,7 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
       if (nextPageToken && items.length >= maxIssues) truncated = true;
     } while (nextPageToken && items.length < maxIssues);
     Object.defineProperty(items, 'hasMore', { value: Boolean(truncated), enumerable: false });
+    Object.defineProperty(items, 'securitySkippedCount', { value: skippedSecurity, enumerable: false });
     return items;
   }
 

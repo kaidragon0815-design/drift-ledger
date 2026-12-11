@@ -347,7 +347,7 @@ test('Paired boundary regression: 0% cosmetic false positives & 100% real drift 
     updatedAt: '2026-12-01T10:00:00Z',
     status: 'active',
     source: 'notion',
-    fields: { discountPct: '20%', offerPrice: '1280.00', launchDate: '2026-12-12T00:00:00.000Z', skuList: ['SKU-A', 'SKU-B'] },
+    fields: { discountPct: '20%', offerPrice: 1280, launchDate: '2026-12-12T00:00:00.000Z', skuList: ['SKU-A', 'SKU-B'] },
     acceptance: ['Hero shows 20% off', 'Claim approved'],
   };
   const baseSnap = {
@@ -367,10 +367,10 @@ test('Paired boundary regression: 0% cosmetic false positives & 100% real drift 
     labels: [],
   };
 
-  // Condition A: cosmetic formatting changes only (spacing, array order, ISO midnight, decimal trailing zeros)
+  // Condition A: cosmetic formatting changes only (spacing, array order, ISO midnight, percentage trailing zeros)
   const cosmeticReq = {
     ...baselineReq,
-    fields: { discountPct: ' 20 % ', offerPrice: 1280, launchDate: '2026-12-12', skuList: ['SKU-B', 'SKU-A'] },
+    fields: { discountPct: ' 20.0 % ', offerPrice: 1280, launchDate: '2026-12-12', skuList: ['SKU-B', 'SKU-A'] },
     acceptance: ['  Claim   approved ', 'hero shows 20% off'],
   };
   const cleanScan = engine.scan({ requirements: [cosmeticReq], workItems: [workItem], packs: ['campaign'], now: '2026-12-11T00:00:00Z' });
@@ -467,7 +467,11 @@ test('v3.0 engine rules & packs: watchedFields case-insensitivity, future mold E
   });
   const watchedKfm = watchedScan.findings.find((f) => f.ruleId === 'KEY_FIELD_MISMATCH');
   assert.ok(watchedKfm && watchedKfm.severity === 'high' && watchedKfm.watched === true, 'case-insensitive watchedField raises high finding');
-  assert.equal(watchedKfm.evidence.some((e) => e.field === 'launchDate'), false, 'same calendar day with +08:00 timezone matches without false positive');
+  assert.equal(
+    watchedScan.findings.some((f) => f.evidence.some((e) => e.field === 'launchDate')),
+    false,
+    'same calendar day with +08:00 timezone matches without false positive',
+  );
 
   // 2. mold-eco future revEffectiveDate suppresses drift; invalid date does not; deprecated done is high
   const futureMold = engine.scan({
@@ -635,4 +639,210 @@ test('v3.0 history, storage cap with Notion URL preservation, fresh read, RBAC f
   } finally {
     actions.setServiceFactory(null);
   }
+});
+
+test('v3.0.1 hardening: pack edge cases, allowlist, multi-source reqhistindex, asApp security skip, token cache & frontend RBAC/TDZ', async () => {
+  const notionReal = require('../src/adapters/notion');
+  const { createStore, createMemoKvs } = require('../src/storage');
+
+  // 1a. mold-eco invalid revEffectiveDate ('TBD') does NOT suppress drift
+  const invalidMold = engine.scan({
+    requirements: [{ id: 'REQ-M3', pack: 'mold-eco', version: 2, status: 'active', updatedAt: '2026-12-05T00:00:00Z', fields: { drawingRev: 'Rev E', revEffectiveDate: 'TBD' } }],
+    workItems: [{ key: 'DL-M3', summary: 'Cavity', statusCategory: 'indeterminate', statusChangedAt: '2026-12-01T00:00:00Z', requirementId: 'REQ-M3', snapshot: { requirementVersion: 1, fields: { drawingRev: 'Rev D' }, capturedAt: '2026-12-01T00:00:00Z' } }],
+    packs: ['mold-eco'],
+    now: '2026-12-10T00:00:00Z',
+  });
+  assert.ok(invalidMold.findings.some((f) => f.ruleId === 'SUPERSEDED_REVISION'), 'invalid revEffectiveDate should not suppress drift');
+
+  // 1b. mold-eco future revEffectiveDate also suppresses custom watchedFields on that requirement
+  const futureWatchedMold = engine.scan({
+    requirements: [{ id: 'REQ-M4', pack: 'mold-eco', version: 2, status: 'active', updatedAt: '2026-12-05T00:00:00Z', fields: { drawingRev: 'Rev E', revEffectiveDate: '2026-12-20', steelGrade: 'H13' } }],
+    workItems: [{ key: 'DL-M4', summary: 'Cavity', statusCategory: 'indeterminate', statusChangedAt: '2026-12-01T00:00:00Z', requirementId: 'REQ-M4', snapshot: { requirementVersion: 1, fields: { drawingRev: 'Rev D', steelGrade: 'P20' }, capturedAt: '2026-12-01T00:00:00Z' } }],
+    packs: ['mold-eco'],
+    watchedFields: ['steelGrade'],
+    now: '2026-12-10T00:00:00Z',
+  });
+  assert.equal(futureWatchedMold.findings.length, 0, 'future ECO suppresses watchedFields drift until effectiveDate');
+
+  // 2a. insurance premature done work item already using future termsVersion is NOT exempted from R1/R6
+  const prematureIns = engine.scan({
+    requirements: [{ id: 'REQ-IP', pack: 'insurance', version: 2, status: 'active', updatedAt: '2026-12-05T00:00:00Z', fields: { termsVersion: '2027.1', effectiveDate: '2027-01-01' }, acceptance: ['New clause'] }],
+    workItems: [{ key: 'DL-IP', summary: 'Premature policy bind', statusCategory: 'done', dueDate: '2026-12-15', statusChangedAt: '2026-12-01T00:00:00Z', requirementId: 'REQ-IP', snapshot: { requirementVersion: 1, fields: { termsVersion: '2027.1' }, acceptanceHash: engine.model.hashAcceptance(['Old clause']), capturedAt: '2026-12-01T00:00:00Z' } }],
+    packs: ['insurance'],
+    now: '2026-12-10T00:00:00Z',
+  });
+  assert.ok(prematureIns.findings.some((f) => f.ruleId === 'TERMS_NOT_EFFECTIVE'), 'premature terms flagged');
+  assert.ok(prematureIns.findings.some((f) => f.ruleId === 'REQ_CHANGED_AFTER_START'), 'premature done item not exempted from R1');
+  assert.ok(prematureIns.findings.some((f) => f.ruleId === 'ACCEPTANCE_CHANGED'), 'premature done item not exempted from R6');
+
+  // 2b. insurance indeterminate work item on old valid terms before future effectiveDate stays clean of R1
+  const validOngoingIns = engine.scan({
+    requirements: [{ id: 'REQ-IO', pack: 'insurance', version: 2, status: 'active', updatedAt: '2026-12-05T00:00:00Z', fields: { termsVersion: '2027.1', effectiveDate: '2027-01-01' } }],
+    workItems: [{ key: 'DL-IO', summary: 'In progress policy', statusCategory: 'indeterminate', statusChangedAt: '2026-12-01T00:00:00Z', requirementId: 'REQ-IO', snapshot: { requirementVersion: 1, fields: { termsVersion: '2026.2' }, capturedAt: '2026-12-01T00:00:00Z' } }],
+    packs: ['insurance'],
+    now: '2026-12-10T00:00:00Z',
+  });
+  assert.equal(validOngoingIns.findings.some((f) => f.ruleId === 'REQ_CHANGED_AFTER_START'), false, 'ongoing item on valid prior terms before effectiveDate stays clean of R1');
+
+  // 2c. insurance expiryDate checked even when effectiveDate is absent
+  const expiryOnlyIns = engine.scan({
+    requirements: [{ id: 'REQ-IX', pack: 'insurance', version: 1, status: 'active', fields: { termsVersion: '2026.1', expiryDate: '2026-11-30' } }],
+    workItems: [{ key: 'DL-IX', summary: 'Policy', statusCategory: 'indeterminate', requirementId: 'REQ-IX', snapshot: { requirementVersion: 1, fields: { termsVersion: '2026.1' } } }],
+    packs: ['insurance'],
+    now: '2026-12-10T00:00:00Z',
+  });
+  assert.ok(expiryOnlyIns.findings.some((f) => f.ruleId === 'TERMS_NOT_EFFECTIVE'), 'expiryDate enforced without effectiveDate');
+
+  // 3. createNotionDemoItems obeys allowedProjects (including dryRun: true)
+  const kvsAllow = createMemoryKvs();
+  const allowReqs = [{ id: 'REQ-N1', title: 'N1', pack: 'campaign', version: 1, status: 'active', source: 'notion', fields: {}, acceptance: [] }];
+  const svcAllow = createService({
+    kvs: kvsAllow,
+    jira: {
+      isJiraAdmin: async () => true,
+      canBrowseProject: async () => true,
+      canAdministerProject: async () => true,
+      canEditIssues: async () => true,
+      canCreateIssues: async () => true,
+      searchProjectIssues: async () => [],
+    },
+    confluence: { fetchRequirementsFromPage: async () => [] },
+    env: { NOTION_TOKEN: 'ntn_allow_test_token_1234567890' },
+    notion: {
+      ...notionReal,
+      fetchNotionRequirements: async () => allowReqs,
+      fetchNotionRequirementsWithMeta: async () => ({ requirements: allowReqs, hasMore: false }),
+    },
+    clock: () => '2026-12-10T00:00:00Z',
+  });
+  await svcAllow.saveConfig({ projectKey: 'DL', packs: ['campaign'], notionDatabaseId: '12345678901234567890123456789012' });
+  await svcAllow.saveAdminPolicy({ allowedProjects: ['OPS'] });
+  await assert.rejects(
+    () => svcAllow.createNotionDemoItems({ projectKey: 'DL', dryRun: true }),
+    (err) => err && err.code === 'FORBIDDEN',
+  );
+
+  // 4. Multi-source loadRequirements preserves reqhistindex + asApp securitySkippedCount disables resolve
+  const kvsMulti = createMemoryKvs();
+  let skipSec = false;
+  let returnActiveReq = true;
+  const jiraMulti = {
+    canBrowseProject: async () => true,
+    canAdministerProject: async () => true,
+    canEditIssues: async () => true,
+    canCreateIssues: async () => true,
+    searchProjectIssues: async () => {
+      const items = returnActiveReq
+        ? [
+            {
+              key: 'DL-99',
+              summary: 'Orphan or linked',
+              status: 'Done',
+              statusCategory: 'done',
+              requirementId: 'REQ-C-101',
+              snapshot: { requirementVersion: 1, fields: { color: 'blue' }, capturedAt: '2026-12-01T00:00:00Z' },
+              labels: [],
+            },
+          ]
+        : [];
+      if (skipSec) Object.defineProperty(items, 'securitySkippedCount', { value: 2, enumerable: false });
+      return items;
+    },
+  };
+  const multiNotionReqs = [
+    { id: 'REQ-N1', title: 'Notion 1', pack: 'campaign', version: 1, status: 'active', source: 'notion', fields: { discountPct: 20 }, acceptance: ['A'], lastEditedTime: '2026-12-05T00:00:00Z', lastEditedBy: 'Mei' },
+  ];
+  const svcMulti = createService({
+    kvs: kvsMulti,
+    jira: jiraMulti,
+    confluence: {
+      fetchRequirementsFromPage: async (pageId) =>
+        returnActiveReq
+          ? [{ id: `REQ-C-${pageId}`, title: `Conf ${pageId}`, pack: 'core', version: 1, status: 'active', source: 'confluence', fields: { color: 'red' }, acceptance: [] }]
+          : [],
+    },
+    env: { NOTION_TOKEN: 'ntn_multi_token_1234567890' },
+    notion: {
+      ...notionReal,
+      fetchNotionRequirements: async () => multiNotionReqs,
+      fetchNotionRequirementsWithMeta: async () => ({ requirements: multiNotionReqs, hasMore: false }),
+    },
+    clock: () => '2026-12-10T00:00:00Z',
+  });
+  await svcMulti.saveConfig({ projectKey: 'DL', confluencePageIds: ['101', '102'], notionDatabaseId: '12345678901234567890123456789012', packs: ['campaign'] });
+  const s1 = await svcMulti.runScan({ projectKey: 'DL' });
+  assert.ok(s1.findings.length >= 1, 'initial scan opens finding');
+  const histAfter = await svcMulti.getRequirementHistory({ projectKey: 'DL' });
+  assert.ok(histAfter.items.some((h) => h.reqId === 'REQ-N1'), 'Notion history survives concurrent Confluence pages without clobbering reqhistindex');
+
+  // Simulate background scan skipping restricted issues -> existing finding must NOT be resolved
+  skipSec = true;
+  returnActiveReq = false;
+  const bgScan = await svcMulti.runScan({ projectKey: 'DL' }, { background: true });
+  assert.ok(bgScan.warnings.some((w) => /security/i.test(w)), 'security skipped warning emitted');
+  const ovAfterBg = await svcMulti.getOverview({ projectKey: 'DL' });
+  assert.ok(ovAfterBg.findings.length >= 1, 'security-skipped background scan must keep existing open findings');
+
+  // 5. getAutoScanCooldown({ fresh: true }) bypasses memo cache
+  const rawBacking = createMemoryKvs();
+  const memoBacking = createMemoKvs(rawBacking);
+  const store = createStore(memoBacking);
+  await store.setAutoScanCooldown('DL', '2026-12-10T00:00:00Z');
+  assert.equal(await store.getAutoScanCooldown('DL'), '2026-12-10T00:00:00Z');
+  await rawBacking.set('autoscan:cooldown:DL', '2026-12-10T01:00:00Z');
+  assert.equal(await store.getAutoScanCooldown('DL'), '2026-12-10T00:00:00Z');
+  assert.equal(await store.getAutoScanCooldown('DL', { fresh: true }), '2026-12-10T01:00:00Z');
+
+  // 6. Notion USER_NAME_CACHE isolates users per token hash
+  let userFetchCalls = 0;
+  const dsHex = 'fedcba9876543210fedcba9876543210';
+  const sharedUserUuid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const mockFetch = async (url) => {
+    if (String(url).includes('/v1/databases/')) {
+      return new Response(JSON.stringify({ data_sources: [{ id: dsHex }], parent: {} }), { status: 200 });
+    }
+    if (String(url).includes(`/v1/data_sources/${dsHex}/query`)) {
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              id: '11111111222233334444555566667777',
+              last_edited_time: '2026-12-05T00:00:00.000Z',
+              last_edited_by: { id: sharedUserUuid },
+              properties: {
+                'REQ-ID': { type: 'rich_text', rich_text: [{ plain_text: 'REQ-U1' }] },
+                Name: { type: 'title', title: [{ plain_text: 'Token Cache Test' }] },
+              },
+            },
+          ],
+          has_more: false,
+        }),
+        { status: 200 },
+      );
+    }
+    if (String(url).includes(`/v1/users/${sharedUserUuid}`)) {
+      userFetchCalls += 1;
+      return new Response(JSON.stringify({ name: `Editor-${userFetchCalls}` }), { status: 200 });
+    }
+    return new Response('{}', { status: 404 });
+  };
+  const rowsA = await notionReal.fetchNotionRequirements('12345678901234567890123456789012', { token: 'ntn_alpha_isolation_token_1111', fetchImpl: mockFetch });
+  const rowsB = await notionReal.fetchNotionRequirements('12345678901234567890123456789012', { token: 'ntn_beta_isolation_token_2222', fetchImpl: mockFetch });
+  assert.equal(userFetchCalls, 2, 'distinct Notion tokens must not share USER_NAME_CACHE entries');
+  assert.equal(rowsA[0].lastEditedBy, 'Editor-1');
+  assert.equal(rowsB[0].lastEditedBy, 'Editor-2');
+
+  // 7. Static guard for frontend RBAC keys & onboarding TDZ ordering
+  const projectPageSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'frontend', 'projectPage.jsx'), 'utf8');
+  const issuePanelSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'frontend', 'issuePanel.jsx'), 'utf8');
+  for (const [label, src] of [['projectPage.jsx', projectPageSrc], ['issuePanel.jsx', issuePanelSrc]]) {
+    assert.ok(!/permissions\??\.can(Administer|EditIssues|CreateIssues)/.test(src), `${label} must not read stale permissions.can* keys`);
+    assert.ok(/\.editIssues/.test(src) && /\.createIssues/.test(src), `${label} reads canonical editIssues/createIssues keys`);
+  }
+  assert.ok(/\.administerProject/.test(projectPageSrc), 'projectPage reads canonical administerProject key');
+  assert.ok(
+    projectPageSrc.indexOf('const onboarding =') !== -1 &&
+      projectPageSrc.indexOf('const onboarding =') < projectPageSrc.indexOf('const hasProjectData ='),
+    'onboarding must be declared before hasProjectData to prevent TDZ ReferenceError',
+  );
 });

@@ -190,6 +190,12 @@ modules:
           required: false
           description: Jira project key to create the task in. Defaults to the project in
             context.
+        workItemKey:
+          title: Work item key
+          type: string
+          required: false
+          description: Optional drifted Jira issue key so findings on unscanned projects
+            can be recorded automatically.
         confirmed:
           title: Confirmed by user
           type: boolean

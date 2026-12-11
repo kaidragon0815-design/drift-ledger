@@ -27,12 +27,24 @@ function isFutureMoldEco(req, now) {
   return { isFuture: effT > toTime(now), isInvalidDate: false };
 }
 
+function insuranceCaseDate(item, now) {
+  if (!item) return now || null;
+  return item.dueDate || (item.statusCategory === 'done' ? item.statusChangedAt : now) || now;
+}
+
+/**
+ * True when an insurance item uses an older policy termsVersion whose case date is legitimately BEFORE
+ * the newly effective termsVersion's effectiveDate (so R1/R2/R6 stay silent while premature misuse stays flagged).
+ */
 function isHistoricalValidInsurance(req, item, now) {
-  if (!req || req.pack !== 'insurance' || !item || item.statusCategory !== 'done') return false;
+  if (!req || req.pack !== 'insurance' || !item || !item.snapshot) return false;
+  if (item.statusCategory !== 'done' && item.statusCategory !== 'indeterminate') return false;
   const f = req.fields || {};
-  if (!isSet(f.effectiveDate)) return false;
+  const snap = item.snapshot.fields || {};
+  if (!isSet(f.effectiveDate) || !isSet(f.termsVersion) || !isSet(snap.termsVersion)) return false;
+  if (valuesEqual(f.termsVersion, snap.termsVersion)) return false;
   const effT = toTime(f.effectiveDate);
-  const caseT = toTime(item.dueDate || item.statusChangedAt || now);
+  const caseT = toTime(insuranceCaseDate(item, now));
   return !Number.isNaN(effT) && !Number.isNaN(caseT) && effT > caseT;
 }
 
@@ -153,4 +165,5 @@ module.exports = {
   toCamelKey,
   isFutureMoldEco,
   isHistoricalValidInsurance,
+  insuranceCaseDate,
 };

@@ -255,15 +255,23 @@ function createService(deps = {}) {
   async function authorizeCreateIssues(projectKey) {
     const pk = await authorizeEditIssues(projectKey);
     const client = jira();
-    if (typeof client.canCreateIssues === 'function') {
-      const ok = (await timings.track('authorize', Promise.resolve().then(() => client.canCreateIssues(pk)))) === true;
-      if (!ok) {
-        const err = new Error(`You need Create issues permission in ${pk} to create a fix task.`);
-        err.code = 'FORBIDDEN';
-        throw err;
-      }
+    if (typeof client.canCreateIssues !== 'function') {
+      throw new Error('Create issues permission check unavailable');
+    }
+    const ok = (await timings.track('authorize', Promise.resolve().then(() => client.canCreateIssues(pk)))) === true;
+    if (!ok) {
+      const err = new Error(`You need Create issues permission in ${pk} to create a fix task.`);
+      err.code = 'FORBIDDEN';
+      throw err;
     }
     return pk;
+  }
+
+  async function getNotionAllowlistPolicy(projectKey) {
+    const defaults = await store.getAdminDefaults();
+    const allowlist = defaults && Array.isArray(defaults.allowedProjects) ? defaults.allowedProjects.map((x) => String(x).toUpperCase()) : [];
+    const allowed = !allowlist.length || allowlist.includes(projectKey);
+    return { allowlist, allowed };
   }
 
   async function getConfig(projectKey) {
@@ -281,35 +289,19 @@ function createService(deps = {}) {
    * persist=false keeps the call read-only (used by GET actions); warnings are sanitised either way.
    */
   async function loadRequirements(projectKey, config, { persist = true } = {}) {
-    const requirements = [];
+    const rawRequirements = [];
     const warnings = [];
     const pageIds = config.confluencePageIds || [];
-    const defaults = config.notionDatabaseId ? await store.getAdminDefaults() : null;
-    const allowlist = defaults && Array.isArray(defaults.allowedProjects) ? defaults.allowedProjects.map((x) => String(x).toUpperCase()) : [];
-    const notionAllowed = !allowlist.length || allowlist.includes(projectKey);
+    const { allowlist, allowed: notionAllowed } = config.notionDatabaseId ? await getNotionAllowlistPolicy(projectKey) : { allowlist: [], allowed: true };
     const token = config.notionDatabaseId && notionAllowed ? await notionAuth.resolveToken() : null;
     const notionWanted = Boolean(config.notionDatabaseId) && notionAllowed && Boolean(token);
     const settled = await timings.track(
       'sources',
       Promise.allSettled([
         ...pageIds.map((pageId) =>
-          Promise.resolve()
-            .then(() => confluence().fetchRequirementsFromPage(pageId, { asApp: Boolean(deps.asApp) }))
-            .then(async (list) => {
-              const h = await applyNotionHistory(projectKey, list, { persist });
-              return h;
-            }),
+          Promise.resolve().then(() => confluence().fetchRequirementsFromPage(pageId, { asApp: Boolean(deps.asApp) })),
         ),
-        ...(notionWanted
-          ? [
-              Promise.resolve()
-                .then(() => fetchNotion(config.notionDatabaseId, token))
-                .then(async (meta) => {
-                  const h = await applyNotionHistory(projectKey, meta.requirements, { persist });
-                  return { requirements: h.requirements, warnings: [...meta.warnings, ...h.warnings] };
-                }),
-            ]
-          : []),
+        ...(notionWanted ? [Promise.resolve().then(() => fetchNotion(config.notionDatabaseId, token))] : []),
       ]),
     );
     let sourceFailed = false;
@@ -318,7 +310,7 @@ function createService(deps = {}) {
       if (r.status === 'fulfilled') {
         const val = r.value;
         const reqList = Array.isArray(val) ? val : (val && val.requirements) || [];
-        requirements.push(...reqList);
+        rawRequirements.push(...reqList);
         if (val && Array.isArray(val.warnings)) {
           for (const w of val.warnings) warnings.push(`Confluence page ${pageId}: ${sanitizeMessage(w)}`);
         }
@@ -334,8 +326,8 @@ function createService(deps = {}) {
       } else if (notionWanted) {
         const r = settled[pageIds.length];
         if (r.status === 'fulfilled') {
-          requirements.push(...r.value.requirements);
-          for (const w of r.value.warnings) warnings.push(`Notion database: ${redact(w, token)}`);
+          rawRequirements.push(...((r.value && r.value.requirements) || []));
+          for (const w of (r.value && r.value.warnings) || []) warnings.push(`Notion database: ${redact(w, token)}`);
         } else {
           sourceFailed = true;
           warnings.push(`Notion database: ${notionErrorMessage(r.reason, token)}`);
@@ -345,6 +337,11 @@ function createService(deps = {}) {
         warnings.push('Notion database configured but no Notion token is set (Jira settings → Apps → Drift Ledger settings); skipped.');
       }
     }
+    const histResult = rawRequirements.length
+      ? await applyNotionHistory(projectKey, rawRequirements, { persist, skipPrune: sourceFailed })
+      : { requirements: [], warnings: [] };
+    const requirements = histResult.requirements;
+    warnings.push(...(histResult.warnings || []));
     if (persist) {
       const existingCache = sourceFailed ? await store.getReqCache(projectKey) : null;
       if (!sourceFailed || !existingCache || !(existingCache.requirements || []).length) {
@@ -378,7 +375,7 @@ function createService(deps = {}) {
    * pruned values are deleted first (still indexed), then the index (incl. new ids), then new values.
    * @returns {Promise<{requirements:object[], warnings:string[]}>}
    */
-  async function applyNotionHistory(projectKey, reqs, { persist = true } = {}) {
+  async function applyNotionHistory(projectKey, reqs, { persist = true, skipPrune = false } = {}) {
     const now = clock();
     const seen = new Set();
     const duplicates = [];
@@ -402,7 +399,7 @@ function createService(deps = {}) {
     if (unique.length > MAX_TRACKED_REQS) {
       warnings.push(`${unique.length} requirements found; observed versions are tracked for the first ${MAX_TRACKED_REQS} only.`);
     }
-    if (persist) {
+    if (persist && !skipPrune) {
       const index = await store.getReqHistIndex(projectKey);
       const scan = index.scan + 1;
       const current = new Set(tracked.map((r) => r.id));
@@ -528,7 +525,7 @@ function createService(deps = {}) {
       if (!accessible) {
         const msg = 'Background app lacks project browse access (add Drift Ledger to this project permission scheme).';
         if (typeof store.setScanStatus === 'function') {
-          await store.setScanStatus(pk, { ok: false, at: clock(), mode: 'background', error: msg, warnings: [msg] }).catch(() => {});
+          await store.setScanStatus(pk, { ok: false, at: clock(), mode: 'background', error: msg, warnings: [] }).catch(() => {});
         }
         return { ok: false, projectKey: pk, error: msg };
       }
@@ -537,11 +534,18 @@ function createService(deps = {}) {
     const { requirements, warnings } = await loadRequirements(pk, config);
     const workItems = await timings.track('jira', jira().searchProjectIssues(pk));
     const jiraTruncated = Boolean(workItems && workItems.hasMore);
+    const securitySkipped = background ? Number(workItems && workItems.securitySkippedCount) || 0 : 0;
     if (jiraTruncated) {
       warnings.push('Jira project has more than 500 issues; scan truncated at 500 items so uncovered/dangling checks stay guarded.');
     }
-    const reqSourcesComplete = warnings.every((w) => w.startsWith('Jira project has more than 500'));
-    const sourcesComplete = reqSourcesComplete && !jiraTruncated;
+    if (securitySkipped > 0) {
+      warnings.push(`Background scan skipped ${securitySkipped} security-restricted Jira issue(s); existing findings stay open until a manual scan.`);
+    }
+    const reqSourcesComplete = warnings.every(
+      (w) => w.startsWith('Jira project has more than 500') || w.startsWith('Background scan skipped '),
+    );
+    const sourcesComplete = reqSourcesComplete && !jiraTruncated && securitySkipped === 0;
+    const allowResolve = reqSourcesComplete && securitySkipped === 0;
     const now = clock();
     const { findings } = timings.sync('engine', () =>
       engine.scan({ requirements, workItems, packs: config.packs, watchedFields: config.watchedFields || [], now, sourcesComplete }),
@@ -550,7 +554,7 @@ function createService(deps = {}) {
     const newEntries = engine.applyScan(entries, findings, {
       by: by || (background ? 'drift-ledger:auto' : 'drift-ledger'),
       now,
-      allowResolve: reqSourcesComplete,
+      allowResolve,
       scopeWorkItemKeys: jiraTruncated ? workItems.map((w) => w.key) : null,
       skipNoopScan: background,
     });
@@ -698,7 +702,7 @@ function createService(deps = {}) {
       } catch (e) {
         const msg = sanitizeMessage(e);
         if (typeof store.setScanStatus === 'function') {
-          await store.setScanStatus(pk, { ok: false, at: clock(), mode: 'scheduled', error: msg, warnings: [msg] }).catch(() => {});
+          await store.setScanStatus(pk, { ok: false, at: clock(), mode: 'scheduled', error: msg, warnings: [] }).catch(() => {});
         }
         results.push({ ok: false, projectKey: pk, error: msg });
       }
@@ -760,7 +764,7 @@ function createService(deps = {}) {
       if (typeof store.setAutoScanCooldown === 'function') {
         const leaseId = `${now}-${Math.random().toString(36).slice(2, 8)}`;
         await store.setAutoScanCooldown(pk, { until: now + AUTOSCAN_COOLDOWN_MS, at: now, leaseId });
-        const check = await store.getAutoScanCooldown(pk);
+        const check = await store.getAutoScanCooldown(pk, { fresh: true });
         if (check && typeof check === 'object' && check.leaseId && check.leaseId !== leaseId) {
           return { skipped: true, reason: 'cooldown lease contended' };
         }
@@ -796,10 +800,12 @@ function createService(deps = {}) {
     const pk = assertProjectKey(projectKeyOf(key));
     const authP = authorize(pk);
     const itemP = timings.track('workItem', Promise.resolve().then(() => jira().getWorkItem(key)));
+    const permsP = currentPermissions(pk);
     const cancel = new AbortController();
     const kvsP = Promise.all([getConfig(pk), store.readLedger(pk, { signal: cancel.signal }), store.getReqCache(pk), store.getDemo(pk)]);
     // Speculative reads must never surface as unhandled rejections when authorization fails first.
     itemP.catch(() => {});
+    permsP.catch(() => {});
     kvsP.catch(() => {});
     try {
       await authP;
@@ -807,19 +813,23 @@ function createService(deps = {}) {
       cancel.abort(); // stop starting further ledger chunk reads; the error drops all speculative results
       throw e;
     }
-    const [item, [config, entries, cache, demo]] = await Promise.all([itemP, kvsP]);
+    const [item, [config, entries, cache, demo], permissions] = await Promise.all([itemP, kvsP, permsP]);
     const { requirements, warnings } = cache ? requirementsFrom(cache, demo) : await loadRequirements(pk, config, { persist: false });
     const result = timings.sync('engine', () => {
       const scanFn = (input) => engine.scan({ ...input, watchedFields: config.watchedFields || [], sourcesComplete: warnings.length === 0 });
       const t = engine.trace(key, { workItems: [item], requirements, packs: config.packs, watchedFields: config.watchedFields || [], now: clock(), scanFn });
       const state = engine.replay(entries);
       const reqTitles = {};
-      const availableRequirements = [];
+      const availableMap = new Map();
       for (const r of requirements || []) {
         if (!r || !r.id) continue;
-        if (r.title) reqTitles[r.id] = r.title;
-        availableRequirements.push({ id: r.id, title: r.title || r.id, pack: r.pack || 'core', version: r.version || 1, status: r.status || 'active' });
+        const normId = String(r.id).trim().toUpperCase();
+        if (r.title) reqTitles[normId] = r.title;
+        if (!availableMap.has(normId) || (Number(r.version) || 1) >= (availableMap.get(normId).version || 1)) {
+          availableMap.set(normId, { id: normId, title: r.title || normId, pack: r.pack || 'core', version: r.version || 1, status: r.status || 'active' });
+        }
       }
+      const availableRequirements = [...availableMap.values()].sort((a, b) => a.id.localeCompare(b.id));
       const rawFindings = t.findings
         .filter((f) => f.ruleId !== 'UNCOVERED_REQUIREMENT')
         .map((f) => {
@@ -837,7 +847,6 @@ function createService(deps = {}) {
       const linkStatus = !t.item?.requirementId ? (isNoReq ? 'exempt_no_req' : 'unlinked') : requirement ? 'linked' : 'dangling';
       return { item: t.item, requirement, versionsBehind: t.versionsBehind, findings, linkStatus, availableRequirements };
     });
-    const permissions = await currentPermissions(pk);
     return { ...result, ...(permissions ? { permissions } : {}), proofMode: 'deterministic', timings: timings.snapshot() };
   }
 
@@ -884,6 +893,8 @@ function createService(deps = {}) {
     const now = clock();
     const policyChanged =
       !prev ||
+      JSON.stringify(prev.confluencePageIds || []) !== JSON.stringify(parsed.confluencePageIds || []) ||
+      (prev.notionDatabaseId || null) !== (parsed.notionDatabaseId || null) ||
       JSON.stringify(prev.packs || []) !== JSON.stringify(parsed.packs || []) ||
       JSON.stringify(prev.watchedFields || []) !== JSON.stringify(parsed.watchedFields || []);
     const config = {
@@ -943,6 +954,12 @@ function createService(deps = {}) {
     const { buildNotionDemoPlan, createNotionItemsInJira, NOTION_DEMO_PLAN } = notionDemo();
     const [config, demo] = await Promise.all([getConfig(pk), store.getDemo(pk)]);
     if (!config.notionDatabaseId) throw new Error('No Notion database is configured for this project: add its id in the project configuration first.');
+    const { allowlist, allowed: notionAllowed } = await getNotionAllowlistPolicy(pk);
+    if (!notionAllowed) {
+      const err = new Error(`Notion access is restricted to administrator allowlisted projects (${allowlist.join(', ')}).`);
+      err.code = 'FORBIDDEN';
+      throw err;
+    }
     const now = clock();
     const base = { ok: true, dryRun: isDry, created: [], skipped: [], noop: false, partial: false, warnings: [], plan: [], overview: null };
 
@@ -1126,6 +1143,7 @@ function createService(deps = {}) {
       proofMode: 'deterministic',
       lastScanAt: ov.lastScanAt,
       preview,
+      configStale: Boolean(ov.configStale),
       ...(preview ? { message: 'No scan recorded yet: these findings were computed in memory and not saved. Run a scan from the Drift Ledger project page to record them.' } : {}),
       summary: ov.summary,
       total: filtered.length,

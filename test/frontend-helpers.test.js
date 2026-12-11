@@ -567,3 +567,39 @@ test('v3.0 frontend helpers: formatRuleLabel, parseWatchedFields, strict 32-hex 
   assert.ok(csv.includes('WorkItemSummary,WorkItemStatus,WorkItemAssignee') && csv.includes('RecommendedAction'), csv);
   assert.ok(csv.includes('Mei Chen') && csv.includes('Offer price'), csv);
 });
+
+test('v3.0.1 filterFindings matches workItemSummary, workItemAssignee, requirementTitle & rule label', async () => {
+  const { filterFindings } = await helpers();
+  const list = [
+    {
+      id: 'F-1',
+      severity: 'high',
+      status: 'open',
+      pack: 'campaign',
+      ruleId: 'REQ_CHANGED_AFTER_START',
+      requirementId: 'REQ-N01',
+      requirementTitle: 'Double 12 Serum Bundle',
+      workItemKey: 'DL-14',
+      workItemSummary: 'Hero Banner Refresh',
+      workItemAssignee: 'Mei Chen',
+      evidence: [{ field: 'offerPrice', actual: 1280, expected: 1200 }],
+    },
+    {
+      id: 'F-2',
+      severity: 'low',
+      status: 'open',
+      pack: 'core',
+      ruleId: 'ORPHAN_WORK_ITEM',
+      requirementId: null,
+      requirementTitle: '',
+      workItemKey: 'DL-22',
+      workItemSummary: 'Unlinked Spike',
+      workItemAssignee: 'Alex Wu',
+      evidence: [],
+    },
+  ];
+  assert.deepEqual(filterFindings(list, { query: 'Hero Banner' }).map((f) => f.id), ['F-1']);
+  assert.deepEqual(filterFindings(list, { query: 'mei chen' }).map((f) => f.id), ['F-1']);
+  assert.deepEqual(filterFindings(list, { query: 'Serum Bundle' }).map((f) => f.id), ['F-1']);
+  assert.deepEqual(filterFindings(list, { query: 'Brief updated after start' }).map((f) => f.id), ['F-1']);
+});

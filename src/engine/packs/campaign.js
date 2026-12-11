@@ -4,7 +4,7 @@
  */
 'use strict';
 
-const { makeFinding, normalizeValue, valuesEqual, displayValue } = require('../model');
+const { makeFinding, normalizeValue, valuesEqual, displayValue, labelForField } = require('../model');
 const { linkedPairs, severityFor, fieldChange, isCreativeItem } = require('../context');
 
 const hasOwn = (obj, k) => Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, k);
@@ -37,7 +37,7 @@ function campaignCreativeStale(ctx) {
         requirementId: req.id,
         workItemKey: item.key,
         pack: 'campaign',
-        title: `Finished creative ${item.key} shows stale ${evidence.map((e) => `${e.field} ${displayValue(e.actual)}`).join(', ')}`,
+        title: `Finished creative ${item.key} shows stale ${evidence.map((e) => `${labelForField(e.field) || e.field} ${displayValue(e.actual)}`).join(', ')}`,
         evidenceKey: evidence.map((e) => `${e.field}=${normalizeValue(e.expected)}`).join(';'),
         detectedAt: ctx.now,
         evidence,

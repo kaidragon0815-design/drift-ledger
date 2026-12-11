@@ -3,7 +3,7 @@
 
 > **An append-only, evidence-backed ledger of where Jira work items have drifted from the requirement they were built against — 100% deterministic, zero AI guesswork.**
 
-Built on **Atlassian Forge** (`v3.0.0`, MIT License) for **Codegeist 2026** (Category: *Apps for Business Teams*).
+Built on **Atlassian Forge** (`v3.0.1`, MIT License) for **Codegeist 2026** (Category: *Apps for Business Teams*).
 
 ---
 
@@ -23,11 +23,11 @@ Business teams rarely fail because nobody wrote the requirement down. They fail 
 ## Features
 
 - **Append-Only Ledger with Replay:** Current finding state is derived deterministically by replaying immutable ledger entries stored in chunked Forge KVS (`200` entries per chunk, bounded concurrency). Scans are idempotent — re-scanning unchanged state opens no duplicates, updated evidence emits `FINDING_UPDATED`, and fixed drift automatically emits `FINDING_RESOLVED` (only when configured sources load cleanly).
-- **100% Deterministic Rule Engine (No Forge LLM):** Pure JavaScript engine (`src/engine/`) with zero `@forge/*` dependencies and zero external AI calls (`@forge/llm` is never used). Every finding is reproducible and verified by **`174` automated tests** via `node --test` (`0` ESLint errors, `0` `forge lint` warnings). See [docs/STATUS_LEDGER.md](docs/STATUS_LEDGER.md) for the complete verification & benchmark ledger.
+- **100% Deterministic Rule Engine (No Forge LLM):** Pure JavaScript engine (`src/engine/`) with zero `@forge/*` dependencies and zero external AI calls (`@forge/llm` is never used). Every finding is reproducible and verified by **`177` automated tests** via `node --test` (`0` ESLint errors, `0` `forge lint` warnings). See [docs/STATUS_LEDGER.md](docs/STATUS_LEDGER.md) for the complete verification & benchmark ledger.
 - **7 Core Rules (`R1`–`R7`) + 4 Business Rule Packs (`11` rules total):** Out-of-the-box support for cosmetics e-commerce campaigns (`campaign`), precision mold ECOs (`mold-eco`), print & packaging proofs (`print-proof`), and insurance broker policy terms (`insurance`), plus custom project-level high-risk watched fields (`watchedFields`).
 - **One Engine, Three Doors:**
   1. **Jira UI Kit (`@forge/react`, 4 modules):**
-     - **Project Page (`jira:projectPage`):** Drift Score (0–100) with UI Kit `ProgressBar`, clickable KPI filter cards, semantic `#DE350B / #FF991F / #6B778C` pack severity chart, accessible `<Grid>` **Filter Toolbar** (text search, Severity, Status, Pack, Reset), clean **5-column zero-horizontal-scroll table**, shared red/green **Inspect diff** modal (`DiffDetailModal`) with rework risk hints and existing notes, **Impact radar** tab grouping affected Jira keys with expand/collapse drill-down, **Version timeline** tab (`v1 → v2 → vN` observed diffs), CWE-1236-safe **CSV** and **Executive Summary Markdown** audit exports, and **Settings & Demo** tab (including admin-only `Clear all project data`).
+     - **Project Page (`jira:projectPage`):** Drift Score (0–100) with 3-color semantic `xcss` health bar, clickable `<Grid>` KPI filter cards, semantic `#DE350B / #FF991F / #6B778C` pack severity chart, accessible `<Grid>` **Filter Toolbar** (text search, Severity, Status, Pack, Reset), clean **5-column zero-horizontal-scroll table**, shared red/green **Inspect diff** modal (`DiffDetailModal`) with rework risk hints and existing notes, **Impact radar** tab grouping affected Jira keys with expand/collapse drill-down, **Version timeline** tab (`v1 → v2 → vN` observed diffs), CWE-1236-safe **CSV** and **Executive Summary Markdown** audit exports, and **Settings & Demo** tab (including admin-only `Clear all project data`).
      - **Issue Panel (`jira:issuePanel`):** Linked requirement details, versions behind, compact 4-column per-issue table, searchable `Select` requirement linker + `Re-baseline snapshot`, inline `Inspect diff`, `Create fix` (automatically links `Relates` back to the issue), and `Acknowledge` modals.
      - **Issue Context (`jira:issueContext`):** Compact always-visible summary in the issue view's right-hand context area showing `In sync` (green) only when 0 findings & 0 versions behind, neutral `Not linked` / `Requirement not found` states, or severity badges + versions behind + `Open in Notion`.
      - **Admin Settings (`jira:adminPage`):** Site-admin Notion token setup (`kvs.setSecret`, never echoed or returned), **Project access allowlist**, read-only **Test connection**, and **Background auto-scan health** diagnostics.
@@ -58,7 +58,7 @@ Business teams rarely fail because nobody wrote the requirement down. They fail 
 +----------------------------+   +---------------------------------------------+
 | UI Resolver (17 handlers)  |   | Rovo Actions & Trigger Handlers             |
 | (src/resolvers/index.js)   |   | (src/actions/index.js, src/index.js)        |
-| 16 resolver handlers       |   | 8 Forge functions declared in manifest.yml  |
+| 17 resolver handlers       |   | 8 Forge functions declared in manifest.yml  |
 +-------------+--------------+   +----------------------+----------------------+
               |                                         |
               +--------------------+--------------------+
@@ -204,9 +204,10 @@ Judges can evaluate Drift Ledger in under 3 minutes without creating Confluence 
 
 - **Interactive User Context (`api.asUser()`) + Opt-In Read-Only Auto-Scan (`api.asApp()`):** Every interactive resolver and Rovo action executes strictly as the signed-in Atlassian user (`api.asUser()`). Only opt-in background triggers (`scheduledTrigger` hourly and `avi:jira:updated:issue` with self-label loop filtering + 60s project cooldown) use `api.asApp()` for read-only Jira/Confluence reads to refresh the project ledger without modifying Jira issues or Notion.
 - **3-Tier Role-Based Access Control (RBAC, fail-closed):**
-  - `ADMINISTER` (Jira site admin): `getAdminSettings`, `saveNotionToken`, `clearNotionToken`, `testNotionConnection`.
+  - `ADMINISTER` (Jira site admin): `getAdminSettings`, `saveNotionToken`, `clearNotionToken`, `testNotionConnection`, `saveAdminPolicy`.
   - `ADMINISTER_PROJECTS` (Project admin): `saveConfig`, `clearProjectData`.
-  - `EDIT_ISSUES` (Project editor): `acknowledgeFinding`, `linkRequirement`, `createFixTask`.
+  - `EDIT_ISSUES` (Project editor): `acknowledgeFinding`, `linkRequirement`.
+  - `CREATE_ISSUES` (Jira create-issue permission): `createFixTask`.
   - `BROWSE_PROJECTS` (Project viewer): read/scan operations (`getOverview`, `runScan`, `getRequirementHistory`, `getIssueTrace`, `loadDemo` dry-run).
 - **Minimal Forge Scopes & Single Egress:** `manifest.yml` requests only `read:jira-work`, `write:jira-work`, `storage:app`, and `read:page:confluence`. Outbound fetch is restricted to `https://api.notion.com` (read-only).
 - **Zero External LLMs:** All drift detection and explanations are deterministic JavaScript; customer issue and requirement text are never sent to external LLM APIs.
@@ -237,7 +238,7 @@ Judges can evaluate Drift Ledger in under 3 minutes without creating Confluence 
 
 ## Limitations
 
-- **Project Scan Cap:** `searchProjectIssues` paginates up to `500` issues per scan (`maxIssues = 500`, `maxPages = 20`) and tracks up to `MAX_TRACKED_REQS` observed Notion histories per project with bounded pruning concurrency.
+- **Project Scan Cap:** `searchProjectIssues` paginates up to `500` issues per scan (`maxIssues = 500`, `maxPages = 20`) and tracks up to `500` (`MAX_TRACKED_REQS`) observed Notion histories per project with bounded pruning concurrency.
 - **KVS Concurrency:** Forge KVS is not transactional; background event triggers enforce a 60s project cooldown to minimize contention during bursts.
 - **Confluence Table Parser:** Supports Confluence storage XHTML and ADF flat tables starting with `REQ-ID`; nested HTML `<table>` elements are not supported.
 - **Shared Notion Integration Token:** Stored app-wide in `kvs.setSecret` (or encrypted `NOTION_TOKEN`); administrators should scope the Notion integration strictly to approved requirement databases.

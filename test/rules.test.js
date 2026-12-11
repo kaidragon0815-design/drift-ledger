@@ -1,5 +1,5 @@
 /**
- * Drift Ledger tests — core rules R1–R6 (positive + negative). Created 2026-12-06.
+ * Drift Ledger tests — core rules R1–R7 (positive + negative). Created 2026-12-06.
  */
 'use strict';
 
@@ -116,4 +116,17 @@ test('scan: stable ids, sorted, summary counts, duplicates removed', () => {
   }
   const ranks = { high: 0, medium: 1, low: 2 };
   for (let i = 1; i < a.findings.length; i++) assert.ok(ranks[a.findings[i - 1].severity] <= ranks[a.findings[i].severity]);
+});
+
+test('R7 DANGLING_LINK positive and negative', () => {
+  const dangling = item({ key: 'DL-404', requirementId: 'REQ-MISSING', snapshot: null }, null);
+  const out = run(rules.danglingLink, [req()], [dangling]);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].ruleId, 'DANGLING_LINK');
+  assert.equal(out[0].workItemKey, 'DL-404');
+  assert.equal(out[0].requirementId, 'REQ-MISSING');
+  assert.equal(out[0].severity, 'medium');
+
+  assert.equal(run(rules.danglingLink, [req()], [item()]).length, 0);
+  assert.equal(run(rules.danglingLink, [req()], [item({ key: 'DL-0', requirementId: null, snapshot: null }, null)]).length, 0);
 });

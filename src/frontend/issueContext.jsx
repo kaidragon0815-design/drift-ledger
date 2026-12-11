@@ -69,8 +69,8 @@ function IssueContextApp() {
             {counts.openHigh > 0 ? <Lozenge appearance="removed">{`HIGH ${counts.openHigh}`}</Lozenge> : null}
             {counts.openMedium > 0 ? <Lozenge appearance="moved">{`MEDIUM ${counts.openMedium}`}</Lozenge> : null}
             {counts.openLow > 0 ? <Lozenge appearance="default">{`LOW ${counts.openLow}`}</Lozenge> : null}
-            {acknowledgedCount > 0 ? <Lozenge appearance="inprogress">{`${acknowledgedCount} ack`}</Lozenge> : null}
-            <Lozenge appearance={behind.appearance}>{behind.text}</Lozenge>
+            {acknowledgedCount > 0 ? <Lozenge appearance="inprogress">{`${acknowledgedCount} acknowledged`}</Lozenge> : null}
+            {versionsBehind !== 0 ? <Lozenge appearance={behind.appearance}>{behind.text}</Lozenge> : null}
           </>
         )}
       </Inline>

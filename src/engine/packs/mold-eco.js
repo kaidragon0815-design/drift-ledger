@@ -24,7 +24,7 @@ function supersededRevision(ctx) {
     if (!hasSnapRev && item.statusCategory === 'new') continue;
     if (hasSnapRev && valuesEqual(effective, snap.drawingRev)) continue;
     const ecoDate = isFutureMoldEco(req, ctx.now);
-    if (ecoDate.isFuture || ecoDate.isInvalidDate) continue;
+    if (ecoDate.isFuture) continue;
     const change = fieldChange(req, 'drawingRev');
     const evidence = [
       { field: 'drawingRev', expected: effective, actual: hasSnapRev ? snap.drawingRev : null, source: req.source, ...change },

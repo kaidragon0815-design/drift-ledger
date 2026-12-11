@@ -6,7 +6,7 @@
  */
 'use strict';
 
-const { RULE_IDS, makeFinding, normalizeValue, valuesEqual, hashAcceptance, toTime, displayValue } = require('./model');
+const { RULE_IDS, makeFinding, normalizeValue, valuesEqual, hashAcceptance, toTime, displayValue, labelForField } = require('./model');
 const { linkedPairs, packFor, severityFor, fieldChange, isSet, toCamelKey, isFutureMoldEco, isHistoricalValidInsurance } = require('./context');
 
 const hasOwn = (obj, k) => Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, k);
@@ -112,7 +112,7 @@ function keyFieldMismatch(ctx) {
       : [...new Set([...Object.keys(req.fields), ...Object.keys(snapFields)])];
     const keyFields = [...new Set([...baseFields, ...matchedWatchedKeys])];
 
-    // Effective-date suppression for mold-eco (future/invalid revEffectiveDate) & insurance (case before effectiveDate).
+    // Effective-date suppression for mold-eco (future revEffectiveDate) & insurance (case before effectiveDate).
     const skipFields = new Set();
     const ecoDate = isFutureMoldEco(req, ctx.now);
     if (ecoDate.isFuture) {
@@ -121,20 +121,17 @@ function keyFieldMismatch(ctx) {
       skipFields.add('material');
       skipFields.add('tolerance');
       skipFields.add('revEffectiveDate');
+      for (const wk of matchedWatchedKeys) skipFields.add(wk);
     } else if (ecoDate.isInvalidDate) {
       // Align with mold-eco pack: unparseable effective date suppresses revision/ECO mismatch rather than firing inconsistently.
       skipFields.add('drawingRev');
       skipFields.add('ecoNumber');
     }
-    if (req.pack === 'insurance' && isSet(req.fields.effectiveDate) && isSet(req.fields.termsVersion) && isSet(snapFields.termsVersion)) {
-      const effT = toTime(req.fields.effectiveDate);
-      const caseT = toTime(item.dueDate || item.statusChangedAt || ctx.now);
-      if (!Number.isNaN(effT) && !Number.isNaN(caseT) && !valuesEqual(req.fields.termsVersion, snapFields.termsVersion) && effT > caseT) {
-        skipFields.add('termsVersion');
-        skipFields.add('effectiveDate');
-        skipFields.add('coverageLimit');
-        skipFields.add('deductible');
-      }
+    if (isHistoricalValidInsurance(req, item, ctx.now)) {
+      skipFields.add('termsVersion');
+      skipFields.add('effectiveDate');
+      skipFields.add('coverageLimit');
+      skipFields.add('deductible');
     }
 
     const checks = [];
@@ -165,7 +162,7 @@ function keyFieldMismatch(ctx) {
           requirementId: req.id,
           workItemKey: item.key,
           pack: req.pack,
-          title: `${item.key} ${c.field} is ${displayValue(c.actual)} but ${req.id} now says ${displayValue(c.expected)}`,
+          title: `${item.key} ${labelForField(c.field) || c.field} is ${displayValue(c.actual)} but ${req.id} now says ${displayValue(c.expected)}`,
           evidenceKey: `${c.field}=${normalizeValue(c.expected)}`,
           detectedAt: ctx.now,
           evidence: [c],

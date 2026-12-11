@@ -56,6 +56,7 @@ function metaKey(projectKey) {
 }
 
 const MAX_CHUNKS = 10000;
+const DELETE_CONCURRENCY = 8;
 
 /** Rejection of a ledger read cancelled through its signal (e.g. after a failed permission check). */
 class LedgerReadCancelled extends Error {
@@ -77,9 +78,12 @@ function createMemoKvs(getBase, { track } = {}) {
   const clone = (v) => (v === undefined || v === null ? v : structuredClone(v));
   return {
     memo,
+    invalidateKey(key) {
+      memo.delete(key);
+    },
     invalidatePrefix(prefix) {
       for (const k of [...memo.keys()]) {
-        if (k === prefix || k.startsWith(prefix)) memo.delete(k);
+        if (k === prefix || k.startsWith(`${prefix}:`)) memo.delete(k);
       }
     },
     get(key) {
@@ -127,9 +131,9 @@ function createStore(kvsArg) {
    * reads are started and the read rejects with a LedgerReadCancelled error. Gets already in flight finish.
    */
   async function readLedger(projectKey, { signal, fresh = false } = {}) {
-    if (fresh && typeof kvs().invalidatePrefix === 'function') {
-      kvs().invalidatePrefix(metaKey(projectKey));
-      kvs().invalidatePrefix(`ledger:${projectKey}`);
+    if (fresh) {
+      if (typeof kvs().invalidateKey === 'function') kvs().invalidateKey(metaKey(projectKey));
+      if (typeof kvs().invalidatePrefix === 'function') kvs().invalidatePrefix(`ledger:${projectKey}`);
     }
     const checkCancelled = () => {
       if (signal && (signal.aborted || signal.cancelled)) throw new LedgerReadCancelled();
@@ -195,6 +199,21 @@ function createStore(kvsArg) {
           ev = ev.slice(0, ev.length - 1);
         }
         copy = { ...copy, finding: { ...copy.finding, title: clipStr(copy.finding.title, 120), evidence: ev } };
+      }
+      // Final UTF-8 byte guard (handles dense multi-byte CJK strings so 200 entries strictly stay < 240 KiB).
+      if (Buffer.byteLength(JSON.stringify(copy), 'utf8') > 1150) {
+        ev = ev.slice(0, 1).map((item) => ({
+          field: item.field,
+          expected: shrinkVal(item.expected, 25),
+          actual: shrinkVal(item.actual, 25),
+          ...(item.source ? { source: item.source } : {}),
+          ...(item.url ? { url: item.url } : {}),
+        }));
+        copy = {
+          ...copy,
+          note: clipStr(copy.note, 50),
+          finding: { ...copy.finding, title: clipStr(copy.finding.title, 50), evidence: ev },
+        };
       }
       return copy;
     });
@@ -282,7 +301,10 @@ function createStore(kvsArg) {
       await kvs().set('projects:autoscan', next);
       return next;
     },
-    async getAutoScanCooldown(projectKey) {
+    async getAutoScanCooldown(projectKey, { fresh = false } = {}) {
+      if (fresh && typeof kvs().invalidateKey === 'function') {
+        kvs().invalidateKey(`autoscan:cooldown:${projectKey}`);
+      }
       return (await kvs().get(`autoscan:cooldown:${projectKey}`)) || null;
     },
     async setAutoScanCooldown(projectKey, value) {
@@ -341,8 +363,6 @@ function createStore(kvsArg) {
     },
   };
 }
-
-const DELETE_CONCURRENCY = 8;
 
 function normalizeReqHistIndex(v) {
   if (Array.isArray(v)) return { v: 2, scan: 0, seen: Object.fromEntries(v.filter((x) => typeof x === 'string').map((id) => [id, 0])) };

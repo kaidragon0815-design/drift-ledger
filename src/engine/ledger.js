@@ -86,10 +86,16 @@ function lastScanAt(entries) {
   return at;
 }
 
+function stableJson(v) {
+  if (v === null || v === undefined || typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${v.map(stableJson).join(',')}]`;
+  return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stableJson(v[k])}`).join(',')}}`;
+}
+
 function findingNeedsUpdate(prev, next) {
   if (!prev || !next) return false;
   if (prev.severity !== next.severity || prev.title !== next.title) return true;
-  return JSON.stringify(prev.evidence || []) !== JSON.stringify(next.evidence || []);
+  return stableJson(prev.evidence || []) !== stableJson(next.evidence || []);
 }
 
 /**

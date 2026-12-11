@@ -26,7 +26,6 @@ import ForgeReconciler, {
   ModalTitle,
   ModalTransition,
   Pressable,
-  ProgressBar,
   SectionMessage,
   Select,
   Spinner,
@@ -126,8 +125,7 @@ const summaryCardStyle = xcss({
   borderWidth: 'border.width.selected',
   borderRadius: 'radius.medium',
   padding: 'space.200',
-  minWidth: '150px',
-  flexGrow: 1,
+  textAlign: 'left',
 });
 
 const summaryCardActiveStyle = xcss({
@@ -137,8 +135,15 @@ const summaryCardActiveStyle = xcss({
   borderWidth: 'border.width.selected',
   borderRadius: 'radius.medium',
   padding: 'space.200',
-  minWidth: '150px',
-  flexGrow: 1,
+  textAlign: 'left',
+});
+
+const scoreTrackStyle = xcss({
+  backgroundColor: 'color.background.neutral',
+  borderRadius: 'radius.small',
+  height: '8px',
+  width: '100%',
+  overflow: 'hidden',
 });
 
 const dangerCardStyle = xcss({
@@ -244,6 +249,7 @@ function ProjectPageApp() {
   // Clear all project data modal (admin)
   const [clearAllOpen, setClearAllOpen] = useState(false);
   const [clearAllConfirm, setClearAllConfirm] = useState('');
+  const [clearAllLinks, setClearAllLinks] = useState(true);
   const [clearAllSubmitting, setClearAllSubmitting] = useState(false);
   const [clearAllError, setClearAllError] = useState(null);
 
@@ -629,15 +635,23 @@ function ProjectPageApp() {
     setClearAllSubmitting(true);
     setClearAllError(null);
     try {
-      await invoke('clearProjectData', { projectKey, confirm: CLEAR_DATA_CONFIRM_PHRASE });
+      const res = await invoke('clearProjectData', {
+        projectKey,
+        confirm: CLEAR_DATA_CONFIRM_PHRASE,
+        clearLinks: clearAllLinks,
+      });
       setClearAllOpen(false);
       setClearAllConfirm('');
       setPreviewData(null);
       setHistoryItems([]);
+      const linkSummary = res?.linksCleared
+        ? ` Cleared ${res.linksCleared} issue link propert${res.linksCleared === 1 ? 'y' : 'ies'}.`
+        : '';
+      const demoNote = res?.demoWarning ? ` ${res.demoWarning}` : '';
       setBanner({
         appearance: 'information',
         title: `Cleared all Drift Ledger data in ${projectKey}`,
-        body: 'Findings, observed requirement history, cache, and project source settings have been removed.',
+        body: `Findings, observed requirement history, cache, and project source settings have been removed.${linkSummary}${demoNote}`,
       });
       await loadOverview({ silent: true });
     } catch (err) {
@@ -657,7 +671,7 @@ function ProjectPageApp() {
 
   const toggleKpiSeverity = (sev) => {
     if (!sev) {
-      setSeverityFilter(SEVERITY_FILTER_OPTIONS[0]);
+      resetAllFilters();
       setSelectedTab(0);
       return;
     }
@@ -805,10 +819,21 @@ function ProjectPageApp() {
   }
 
   const isPreviewMode = Boolean(previewData);
-  const canAdminister = overview?.permissions?.canAdminister !== false;
-  const canEditIssues = overview?.permissions?.canEditIssues !== false;
-  const canCreateIssues = overview?.permissions?.canCreateIssues !== false;
+  const perms = overview?.permissions || null;
+  const canAdminister = perms ? Boolean(perms.administerProject) : false;
+  const canEditIssues = perms ? Boolean(perms.editIssues) : false;
+  const canCreateIssues = perms ? Boolean(perms.createIssues) : false;
   const reqTitles = (overview && overview.reqTitles) || {};
+  const onboarding = {
+    demoLoaded: Boolean(overview?.onboarding?.demoLoaded ?? overview?.demoLoaded),
+    hasScan: Boolean(overview?.onboarding?.hasScan ?? overview?.lastScanAt),
+    sourcesConfigured: Boolean(
+      overview?.onboarding?.sourcesConfigured ??
+        ((Array.isArray(overview?.config?.confluencePageIds) && overview.config.confluencePageIds.length > 0) ||
+          Boolean(overview?.config?.notionDatabaseId)),
+    ),
+    notionConfigured: Boolean(overview?.onboarding?.notionConfigured),
+  };
   const hasProjectData =
     onboarding.demoLoaded ||
     onboarding.hasScan ||
@@ -822,17 +847,6 @@ function ProjectPageApp() {
     : Array.isArray(overview?.findings)
       ? overview.findings
       : [];
-
-  const onboarding = {
-    demoLoaded: Boolean(overview?.onboarding?.demoLoaded ?? overview?.demoLoaded),
-    hasScan: Boolean(overview?.onboarding?.hasScan ?? overview?.lastScanAt),
-    sourcesConfigured: Boolean(
-      overview?.onboarding?.sourcesConfigured ??
-        ((Array.isArray(overview?.config?.confluencePageIds) && overview.config.confluencePageIds.length > 0) ||
-          Boolean(overview?.config?.notionDatabaseId)),
-    ),
-    notionConfigured: Boolean(overview?.onboarding?.notionConfigured),
-  };
 
   // The onboarding hero is only shown for a successfully loaded, never-scanned project (not after a load error).
   const isEmptyState = !loading && Boolean(overview) && !isPreviewMode && activeFindings.length === 0 && !onboarding.hasScan;
@@ -974,21 +988,23 @@ function ProjectPageApp() {
                 Inspect diff
               </Button>
               <ButtonGroup>
-                <Button
-                  appearance="default"
-                  spacing="compact"
-                  isDisabled={isPreviewMode || !canCreateIssues}
-                  onClick={() => openFixModal(finding)}
-                >
-                  {finding.fixIssueKey ? `Fix task: ${finding.fixIssueKey}` : 'Create fix'}
-                </Button>
+                {!finding.fixIssueKey ? (
+                  <Button
+                    appearance="default"
+                    spacing="compact"
+                    isDisabled={isPreviewMode || !canCreateIssues}
+                    onClick={() => openFixModal(finding)}
+                  >
+                    Create fix
+                  </Button>
+                ) : null}
                 <Button
                   appearance="subtle"
                   spacing="compact"
                   isDisabled={isPreviewMode || !canEditIssues}
                   onClick={() => openAckModal(finding)}
                 >
-                  Acknowledge
+                  {finding.note ? 'Edit note' : 'Acknowledge'}
                 </Button>
               </ButtonGroup>
             </Stack>
@@ -1097,29 +1113,31 @@ function ProjectPageApp() {
         {
           key: `${group.requirementId}-action`,
           content: (
-            <ButtonGroup>
-              {group.findings.length > 0 ? (
+            <Stack space="space.050">
+              {group.workItems.length > 0 ? (
                 <Button appearance="subtle" spacing="compact" onClick={() => toggleRadarGroup(group.requirementId)}>
                   {isExpanded ? 'Collapse details' : 'Expand details'}
                 </Button>
               ) : null}
-              <Button
-                appearance="default"
-                spacing="compact"
-                onClick={() => {
-                  resetAllFilters();
-                  setReqIdFilter(group.requirementId === '(Unlinked work)' ? '' : group.requirementId);
-                  setSelectedTab(0);
-                }}
-              >
-                {`View ${group.total} finding${group.total === 1 ? '' : 's'}`}
-              </Button>
-              {group.findings[0] ? (
-                <Button appearance="subtle" spacing="compact" onClick={() => setDetailFinding(group.findings[0])}>
-                  Inspect top risk
+              <ButtonGroup>
+                <Button
+                  appearance="default"
+                  spacing="compact"
+                  onClick={() => {
+                    resetAllFilters();
+                    setReqIdFilter(group.requirementId === '(Unlinked work)' ? '' : group.requirementId);
+                    setSelectedTab(0);
+                  }}
+                >
+                  {`View ${group.total} finding${group.total === 1 ? '' : 's'}`}
                 </Button>
-              ) : null}
-            </ButtonGroup>
+                {group.findings[0] ? (
+                  <Button appearance="subtle" spacing="compact" onClick={() => setDetailFinding(group.findings[0])}>
+                    Inspect top risk
+                  </Button>
+                ) : null}
+              </ButtonGroup>
+            </Stack>
           ),
         },
       ],
@@ -1136,12 +1154,19 @@ function ProjectPageApp() {
   const scoreNextActionHint = !scoreInfo.available
     ? ''
     : scoreInfo.label === 'Healthy'
-      ? 'Healthy: no open high or medium drift findings.'
+      ? severityCountsByStatus.medium.open > 0
+        ? `Healthy — resolve ${severityCountsByStatus.medium.open} open medium finding(s) to reach 100.`
+        : severityCountsByStatus.low.open > 0
+          ? `Healthy — resolve ${severityCountsByStatus.low.open} open low finding(s) to reach 100.`
+          : 'Healthy: no open drift findings.'
       : severityCountsByStatus.high.open > 0
         ? `Resolve ${severityCountsByStatus.high.open} open high-risk finding(s) to lift score above 79.`
         : severityCountsByStatus.medium.open > 0
           ? `Resolve ${severityCountsByStatus.medium.open} open medium finding(s) to reach Healthy (≥ 80).`
-          : 'All high and medium risks resolved.';
+          : severityCountsByStatus.low.open > 0
+            ? `Resolve ${severityCountsByStatus.low.open} open low finding(s) to lift score to 100.`
+            : 'All drift findings resolved.';
+  const scorePercent = scoreInfo.available ? Math.max(0, Math.min(100, Number(scoreInfo.value) || 0)) : 0;
 
   const liveSourcesActive = onboarding.sourcesConfigured && onboarding.hasScan && !onboarding.demoLoaded;
   const renderDemoSection = () => (
@@ -1230,8 +1255,9 @@ function ProjectPageApp() {
           <Form onSubmit={handleSaveConfig}>
             <Stack space="space.200">
               <Stack space="space.050">
-                <Text weight="semibold">Confluence page IDs (comma-separated)</Text>
+                <Label labelFor="settings-confluence-ids">Confluence page IDs (comma-separated)</Label>
                 <Textfield
+                  id="settings-confluence-ids"
                   name="confluencePageIds"
                   value={confluenceIdsInput}
                   isDisabled={!canAdminister || savingConfig}
@@ -1245,12 +1271,13 @@ function ProjectPageApp() {
 
               <Stack space="space.050">
                 <Inline space="space.100" alignBlock="center" shouldWrap>
-                  <Text weight="semibold">Notion database ID (optional)</Text>
+                  <Label labelFor="settings-notion-db">Notion database ID (optional)</Label>
                   {onboarding.notionConfigured ? (
                     <Lozenge appearance="success">Notion connected</Lozenge>
                   ) : null}
                 </Inline>
                 <Textfield
+                  id="settings-notion-db"
                   name="notionDatabaseId"
                   value={notionDbInput}
                   isDisabled={!canAdminister || savingConfig}
@@ -1281,8 +1308,9 @@ function ProjectPageApp() {
               </Stack>
 
               <Stack space="space.050">
-                <Text weight="semibold">Custom high-risk fields (optional, comma or newline-separated)</Text>
+                <Label labelFor="settings-watched-fields">Custom high-risk fields (optional, comma or newline-separated)</Label>
                 <Textfield
+                  id="settings-watched-fields"
                   name="watchedFields"
                   value={watchedFieldsInput}
                   isDisabled={!canAdminister || savingConfig}
@@ -1331,6 +1359,7 @@ function ProjectPageApp() {
                 isDisabled={loading || scanning}
                 onClick={() => {
                   setClearAllConfirm('');
+                  setClearAllLinks(true);
                   setClearAllError(null);
                   setClearAllOpen(true);
                 }}
@@ -1351,7 +1380,7 @@ function ProjectPageApp() {
         <Inline spread="space-between" alignBlock="center" shouldWrap space="space.200">
           <Stack space="space.050">
             <Inline space="space.100" alignBlock="center" shouldWrap>
-              <Heading size="large">Drift Ledger</Heading>
+              <Heading size="large">Drift Overview</Heading>
               <Lozenge appearance="inprogress">{projectKey}</Lozenge>
               {onboarding.demoLoaded ? <Lozenge appearance="new">Demo loaded</Lozenge> : null}
               {isPreviewMode ? <Lozenge appearance="moved">Preview mode</Lozenge> : null}
@@ -1365,14 +1394,16 @@ function ProjectPageApp() {
           <ButtonGroup>
             <Button
               appearance="primary"
-              isDisabled={scanning || loading}
+              isDisabled={scanning || loading || !canEditIssues}
               onClick={handleRunScan}
             >
               {scanning ? 'Scanning...' : 'Run scan'}
             </Button>
-            <Button appearance="default" isDisabled={loading || scanning} onClick={openDemoModal}>
-              Load demo
-            </Button>
+            {canAdminister && !liveSourcesActive ? (
+              <Button appearance="default" isDisabled={loading || scanning} onClick={openDemoModal}>
+                Load demo
+              </Button>
+            ) : null}
             <Button
               appearance="subtle"
               isDisabled={loading || scanning}
@@ -1616,16 +1647,26 @@ function ProjectPageApp() {
                         </Stack>
                       </Inline>
                       {scoreInfo.available ? (
-                        <ProgressBar
-                          appearance={scoreInfo.label === 'Healthy' ? 'success' : 'default'}
-                          ariaLabel={`Drift Score ${scoreInfo.value} out of 100 (${scoreInfo.label})`}
-                          value={Math.max(0, Math.min(1, scoreInfo.value / 100))}
-                        />
+                        <Box xcss={scoreTrackStyle}>
+                          <Box
+                            xcss={xcss({
+                              backgroundColor:
+                                scorePercent >= 80
+                                  ? 'color.background.success.bold'
+                                  : scorePercent >= 50
+                                    ? 'color.background.warning.bold'
+                                    : 'color.background.danger.bold',
+                              borderRadius: 'radius.small',
+                              height: '8px',
+                              width: `${scorePercent}%`,
+                            })}
+                          />
+                        </Box>
                       ) : null}
                     </Stack>
                   </Box>
 
-                  <Inline space="space.200" shouldWrap>
+                  <Grid templateColumns="repeat(4, 1fr)" columnGap="space.200">
                     <Pressable
                       xcss={(severityFilter?.value || 'all') === 'all' ? summaryCardActiveStyle : summaryCardStyle}
                       onClick={() => toggleKpiSeverity(null)}
@@ -1685,7 +1726,7 @@ function ProjectPageApp() {
                         </Text>
                       </Stack>
                     </Pressable>
-                  </Inline>
+                  </Grid>
 
                   {chartData.length > 0 ? (
                     <Box xcss={cardStyle}>
@@ -1712,7 +1753,7 @@ function ProjectPageApp() {
                       <Heading size="medium">
                         {isPreviewMode
                           ? `Demo preview findings (${previewData.scenario === 'all' ? 'all scenarios' : previewData.scenario}, phase ${previewData.phase})`
-                          : 'Drift Overview'}
+                          : 'Findings & impact radar'}
                       </Heading>
                       <Inline space="space.100" alignBlock="center">
                         {scanning ? (
@@ -1975,9 +2016,18 @@ function ProjectPageApp() {
 
                 <Checkbox
                   name="demoDryRun"
-                  label="Preview only (no Jira writes)"
+                  label={
+                    canAdminister
+                      ? 'Preview only (no Jira writes)'
+                      : 'Preview only (project admin required to write demo items)'
+                  }
                   isChecked={demoDryRun}
+                  isDisabled={!canAdminister}
                   onChange={(e) => {
+                    if (!canAdminister) {
+                      setDemoDryRun(true);
+                      return;
+                    }
                     const checked = Boolean(e.target.checked);
                     setDemoDryRun(checked);
                     if (checked) {
@@ -2129,7 +2179,7 @@ function ProjectPageApp() {
         {ackTarget ? (
           <Modal onClose={closeAckModal} width="medium">
             <ModalHeader>
-              <ModalTitle>Acknowledge drift finding</ModalTitle>
+              <ModalTitle>{ackTarget.note ? 'Edit acknowledgement note' : 'Acknowledge drift finding'}</ModalTitle>
             </ModalHeader>
             <ModalBody>
               <Stack space="space.150">
@@ -2152,8 +2202,9 @@ function ProjectPageApp() {
                 <Text>{ackTarget.title}</Text>
 
                 <Stack space="space.050">
-                  <Text weight="semibold">Acknowledgement note</Text>
+                  <Label labelFor="project-ack-note">Acknowledgement note</Label>
                   <Textfield
+                    id="project-ack-note"
                     name="ackNote"
                     value={ackNote}
                     maxLength={500}
@@ -2334,9 +2385,24 @@ function ProjectPageApp() {
                     This permanently removes this project&apos;s Drift Ledger findings, observed Notion history, cache, and source settings. Jira issues themselves are untouched.
                   </Text>
                 </SectionMessage>
+                {onboarding.demoLoaded ? (
+                  <SectionMessage appearance="warning" title="Demo work items still loaded">
+                    <Text>
+                      Demo work items remain in Jira unless you run Reset demo first (under Settings &amp; Demo).
+                    </Text>
+                  </SectionMessage>
+                ) : null}
+                <Checkbox
+                  name="clearAllLinks"
+                  label="Also remove Drift Ledger link properties from Jira issues"
+                  isChecked={clearAllLinks}
+                  isDisabled={clearAllSubmitting}
+                  onChange={(e) => setClearAllLinks(Boolean(e.target.checked))}
+                />
                 <Stack space="space.050">
-                  <Text weight="semibold">{`Type ${CLEAR_DATA_CONFIRM_PHRASE} to confirm:`}</Text>
+                  <Label labelFor="clear-all-confirm">{`Type ${CLEAR_DATA_CONFIRM_PHRASE} to confirm:`}</Label>
                   <Textfield
+                    id="clear-all-confirm"
                     name="clearAllConfirmText"
                     value={clearAllConfirm}
                     placeholder={CLEAR_DATA_CONFIRM_PHRASE}

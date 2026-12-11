@@ -516,7 +516,7 @@ export function formatFieldName(field) {
 export function reworkRiskHint(packKey, severity) {
   const appearance = severity === 'high' ? 'error' : severity === 'medium' ? 'warning' : 'information';
   if (severity === 'low') {
-    return { appearance, text: 'Low-severity hygiene check — review during regular backlog grooming.' };
+    return { appearance, text: 'Low-severity hygiene check — review during regular review.' };
   }
   switch (packKey) {
     case 'campaign':
@@ -547,9 +547,13 @@ export function filterFindings(findings, { query = '', severity = 'all', status 
     if (q) {
       const hay = [
         f.workItemKey,
+        f.workItemSummary,
+        f.workItemAssignee,
         f.requirementId,
+        f.requirementTitle,
         f.title,
         f.ruleId,
+        formatRuleLabel(f.ruleId),
         packShortLabel(f.pack),
         ...(Array.isArray(f.evidence) ? f.evidence.map((e) => `${e?.field || ''} ${formatFieldName(e?.field)} ${displayValue(e?.expected)} ${displayValue(e?.actual)}`) : []),
       ]

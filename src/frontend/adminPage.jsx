@@ -10,6 +10,7 @@ import ForgeReconciler, {
   Form,
   Heading,
   Inline,
+  Label,
   Lozenge,
   Modal,
   ModalBody,
@@ -348,9 +349,10 @@ function AdminPageApp() {
                     ) : null}
 
                     <Stack space="space.050">
-                      <Text weight="semibold">Notion internal integration token</Text>
+                      <Label labelFor="notion-token-input">Notion internal integration token</Label>
                       <Textfield
                         name="notionToken"
+                        id="notion-token-input"
                         type="password"
                         value={tokenInput}
                         maxLength={200}
@@ -400,18 +402,22 @@ function AdminPageApp() {
                       </SectionMessage>
                     ) : null}
                     <Form onSubmit={handleSavePolicy}>
-                      <Inline space="space.100" alignBlock="center">
-                        <Textfield
-                          name="allowedProjects"
-                          value={allowedProjectsInput}
-                          placeholder="All projects (or e.g. DL, MKT)"
-                          isDisabled={savingPolicy}
-                          onChange={(e) => setAllowedProjectsInput(e.target.value)}
-                        />
-                        <Button type="submit" appearance="default" isDisabled={savingPolicy}>
-                          {savingPolicy ? 'Saving...' : 'Save allowlist'}
-                        </Button>
-                      </Inline>
+                      <Stack space="space.075">
+                        <Label labelFor="allowed-projects-input">Allowed project keys</Label>
+                        <Inline space="space.100" alignBlock="center">
+                          <Textfield
+                            id="allowed-projects-input"
+                            name="allowedProjects"
+                            value={allowedProjectsInput}
+                            placeholder="All projects (or e.g. DL, MKT)"
+                            isDisabled={savingPolicy}
+                            onChange={(e) => setAllowedProjectsInput(e.target.value)}
+                          />
+                          <Button type="submit" appearance="default" isDisabled={savingPolicy}>
+                            {savingPolicy ? 'Saving...' : 'Save allowlist'}
+                          </Button>
+                        </Inline>
+                      </Stack>
                     </Form>
                   </Stack>
                 </Box>
@@ -435,9 +441,10 @@ function AdminPageApp() {
 
                   <Form onSubmit={handleTestConnection}>
                     <Stack space="space.100">
-                      <Text weight="semibold">Notion database ID</Text>
+                      <Label labelFor="test-notion-db-input">Notion database ID</Label>
                       <Inline space="space.100" alignBlock="center">
                         <Textfield
+                          id="test-notion-db-input"
                           name="testNotionDatabaseId"
                           value={databaseIdInput}
                           placeholder="e.g. 12345678-1234-1234-1234-1234567890ab"
@@ -560,7 +567,7 @@ function AdminPageApp() {
                 <SectionMessage appearance="warning" title="Confirm token removal">
                   <Text>
                     This removes the saved Notion token. Drift Ledger scans will skip Notion databases until a new
-                    token is saved.
+                    token is saved{autoscanHealth?.registeredCount ? ` (${autoscanHealth.registeredCount} project(s) currently have background auto-scan enabled)` : ''}.
                   </Text>
                 </SectionMessage>
               </Stack>

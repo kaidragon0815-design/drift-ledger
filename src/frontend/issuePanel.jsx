@@ -159,7 +159,12 @@ function IssuePanelApp() {
     setAckSubmitting(true);
     setAckError(null);
     try {
-      const res = await invoke('acknowledgeFinding', { projectKey, findingId: ackTarget.id, note: ackNote.trim() });
+      const res = await invoke('acknowledgeFinding', {
+        projectKey,
+        findingId: ackTarget.id,
+        workItemKey: ackTarget.workItemKey || issueKey,
+        note: ackNote.trim(),
+      });
       if (res && res.ok === false) {
         setAckError(res.error || 'Could not acknowledge finding.');
         return;
@@ -180,14 +185,20 @@ function IssuePanelApp() {
     setFixSubmitting(true);
     setFixError(null);
     try {
-      const res = await invoke('createFixTask', { projectKey, findingId: fixTarget.id });
+      const res = await invoke('createFixTask', {
+        projectKey,
+        findingId: fixTarget.id,
+        workItemKey: fixTarget.workItemKey || issueKey,
+      });
       const createdKey = res?.issueKey || null;
       const linkWarn = res?.linkWarning ? ` (${res.linkWarning})` : '';
       setFixTarget(null);
       setBanner({
-        appearance: res?.linkWarning ? 'warning' : 'success',
-        title: createdKey ? `Fix task ${createdKey} created` : 'Fix task created',
-        body: `Created ${createdKey || 'a new issue'}${res?.linkedTo ? ` (linked to ${res.linkedTo})` : ''} with requirement evidence.${linkWarn}`,
+        appearance: res?.linkWarning ? 'warning' : res?.alreadyExisted ? 'information' : 'success',
+        title: res?.alreadyExisted && createdKey ? `Fix task ${createdKey} already exists` : createdKey ? `Fix task ${createdKey} created` : 'Fix task created',
+        body: res?.alreadyExisted
+          ? `Drift Ledger already recorded fix task ${createdKey || ''} for this finding.${linkWarn}`
+          : `Created ${createdKey || 'a new issue'}${res?.linkedTo ? ` (linked to ${res.linkedTo})` : ''} with requirement evidence.${linkWarn}`,
         issueKey: createdKey,
       });
       await reload({ force: true, silent: true });
@@ -223,14 +234,16 @@ function IssuePanelApp() {
   const linkStatus = trace?.linkStatus || (!item?.requirementId ? 'unlinked' : requirement ? 'linked' : 'dangling');
   const findings = Array.isArray(trace?.findings) ? trace.findings : [];
   const availableRequirements = Array.isArray(trace?.availableRequirements) ? trace.availableRequirements : [];
-  const canEditIssues = trace?.permissions?.canEditIssues !== false;
-  const canCreateIssues = trace?.permissions?.canCreateIssues !== false;
+  const tracePerms = trace?.permissions || null;
+  const canEditIssues = tracePerms ? Boolean(tracePerms.editIssues) : false;
+  const canCreateIssues = tracePerms ? Boolean(tracePerms.createIssues) : false;
   const snapshotVersion = item?.snapshot?.requirementVersion ?? null;
   const isUnlinked = !item?.requirementId && linkStatus !== 'exempt_no_req';
   const reqSelectOptions = availableRequirements.map((r) => ({
     label: `${r.id} — ${r.title} (${packShortLabel(r.pack)} v${r.version}${r.status === 'deprecated' ? ', deprecated' : ''})`,
     value: r.id,
   }));
+  const isDanglingInput = Boolean(item?.requirementId && !reqSelectOptions.some((o) => o.value === item.requirementId));
   const selectedReqOption = reqSelectOptions.find((o) => o.value === reqIdInput.trim().toUpperCase()) || null;
   const isSameLinkedReq = Boolean(item?.requirementId && pendingReqId && item.requirementId === pendingReqId);
 
@@ -298,13 +311,17 @@ function IssuePanelApp() {
                     spacing="compact"
                     isDisabled={!canEditIssues}
                     onClick={() => {
-                      const candidate = reqIdInput || (availableRequirements[0] && availableRequirements[0].id) || '';
-                      if (candidate) openLinkConfirmFor(candidate);
+                      const typed = reqIdInput.trim();
+                      if (!typed) {
+                        setFormError('Select a requirement from the list above (or switch to manual entry) first.');
+                        return;
+                      }
+                      openLinkConfirmFor(typed);
                     }}
                   >
                     Link requirement
                   </Button>
-                ) : (
+                ) : !f.fixIssueKey ? (
                   <Button
                     appearance="default"
                     spacing="compact"
@@ -314,9 +331,9 @@ function IssuePanelApp() {
                       setFixError(null);
                     }}
                   >
-                    {f.fixIssueKey ? `Fix task: ${f.fixIssueKey}` : 'Create fix'}
+                    Create fix
                   </Button>
-                )}
+                ) : null}
                 <Button
                   appearance="subtle"
                   spacing="compact"
@@ -365,7 +382,7 @@ function IssuePanelApp() {
 
         <Form onSubmit={handleOpenLinkConfirm}>
           <Stack space="space.100">
-            {reqSelectOptions.length > 0 && !manualReqMode ? (
+            {reqSelectOptions.length > 0 && !manualReqMode && !isDanglingInput ? (
               <Stack space="space.050">
                 <Label labelFor="issue-req-select">Requirement from project sources</Label>
                 <Select
@@ -518,11 +535,16 @@ function IssuePanelApp() {
                 </Inline>
 
                 {findings.length === 0 ? (
-                  <SectionMessage appearance="success" title="No drift detected">
+                  <SectionMessage
+                    appearance={isUnlinked || linkStatus === 'exempt_no_req' ? 'information' : 'success'}
+                    title={isUnlinked ? 'Not linked yet' : linkStatus === 'exempt_no_req' ? 'Exempt from drift checks' : 'No drift detected'}
+                  >
                     <Text>
                       {isUnlinked
                         ? 'No findings recorded yet. Link a requirement above to monitor spec drift.'
-                        : 'This issue matches its linked requirement snapshot with no active findings.'}
+                        : linkStatus === 'exempt_no_req'
+                          ? 'This issue is marked with the "no-req" label.'
+                          : 'This issue matches its linked requirement snapshot with no active findings.'}
                     </Text>
                   </SectionMessage>
                 ) : (
@@ -619,13 +641,17 @@ function IssuePanelApp() {
                   </Text>
                 </Inline>
                 <Text weight="semibold">{ackTarget.title || formatRuleLabel(ackTarget.ruleId)}</Text>
-                <Textfield
-                  name="issueAckNote"
-                  value={ackNote}
-                  maxLength={500}
-                  placeholder="Optional note (e.g. scheduled for next sprint)"
-                  onChange={(e) => setAckNote(e.target.value)}
-                />
+                <Stack space="space.050">
+                  <Label labelFor="issue-ack-note">Acknowledgement note</Label>
+                  <Textfield
+                    id="issue-ack-note"
+                    name="issueAckNote"
+                    value={ackNote}
+                    maxLength={500}
+                    placeholder="Optional note (e.g. scheduled for next sprint)"
+                    onChange={(e) => setAckNote(e.target.value)}
+                  />
+                </Stack>
               </Stack>
             </ModalBody>
             <ModalFooter>
@@ -657,9 +683,25 @@ function IssuePanelApp() {
                 <SectionMessage appearance="warning" title="This action creates a Jira issue">
                   <Text>Creates a fix task in {projectKey} linked to {issueKey} with the requirement evidence.</Text>
                 </SectionMessage>
+                <Inline space="space.100" alignBlock="center" shouldWrap>
+                  <Lozenge appearance={severityAppearance(fixTarget.severity)}>{severityLabel(fixTarget.severity)}</Lozenge>
+                  <Lozenge appearance="default">{packShortLabel(fixTarget.pack)}</Lozenge>
+                  <Text size="small" color="color.text.subtle">
+                    {`${formatRuleLabel(fixTarget.ruleId)}${fixTarget.requirementId ? ` · ${fixTarget.requirementId}` : ''}`}
+                  </Text>
+                </Inline>
+                <Text weight="semibold">{fixTarget.title || formatRuleLabel(fixTarget.ruleId)}</Text>
                 {evidenceView(fixTarget.evidence, { expanded: true }).items.map((itemRow, idx) => (
                   <Text key={`issue-fix-ev-${idx}`} size="small">
                     {itemRow.text}
+                    {itemRow.url ? (
+                      <>
+                        {' · '}
+                        <Link href={itemRow.url} openNewTab>
+                          {itemRow.linkLabel || 'Open in Notion'}
+                        </Link>
+                      </>
+                    ) : null}
                   </Text>
                 ))}
               </Stack>
