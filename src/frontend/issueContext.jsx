@@ -7,7 +7,7 @@ import React, { useState } from 'react';
 import ForgeReconciler, { Box, Button, Inline, Link, Lozenge, SectionMessage, Stack, Text, useProductContext } from '@forge/react';
 import { invoke } from '@forge/bridge';
 import { TraceSkeleton, useIssueTrace } from './issueTrace.jsx';
-import { errorMessage, notionPageUrl, severityCounts, truncateText, versionsBehindView } from './helpers.jsx';
+import { displayValue, errorMessage, formatFieldName, notionPageUrl, severityCounts, severityRank, truncateText, versionsBehindView } from './helpers.jsx';
 
 function IssueContextApp() {
   const context = useProductContext();
@@ -42,9 +42,18 @@ function IssueContextApp() {
   const versionsBehind = trace?.versionsBehind ?? null;
   const behind = versionsBehindView(versionsBehind, requirementId);
   const notionUrl = notionPageUrl(requirement?.url);
-  const openFindingsCount = findings.filter((f) => (f?.status || 'open') === 'open').length;
+  const openFindings = findings.filter((f) => (f?.status || 'open') === 'open').sort((a, b) => severityRank(a.severity) - severityRank(b.severity));
+  const openFindingsCount = openFindings.length;
   const acknowledgedCount = findings.filter((f) => f?.status === 'acknowledged').length;
   const isFullySynced = Boolean(requirement?.id) && versionsBehind === 0 && openFindingsCount === 0 && acknowledgedCount === 0;
+  const topOpenEv = openFindings[0] && Array.isArray(openFindings[0].evidence)
+    ? openFindings[0].evidence.find((e) => e && e.field && (e.actual !== undefined || e.expected !== undefined))
+    : null;
+  const glanceDiffLine = topOpenEv
+    ? `${formatFieldName(topOpenEv.field)}: ${truncateText(displayValue(topOpenEv.actual), 20)} → ${truncateText(displayValue(topOpenEv.expected), 20)}`
+    : openFindings[0]?.title
+      ? truncateText(openFindings[0].title, 64)
+      : null;
   const suggested = trace?.suggestedRequirement || null;
   const canEditIssues = Boolean(trace?.permissions?.editIssues);
 
@@ -138,9 +147,16 @@ function IssueContextApp() {
         </Stack>
       ) : null}
       {!isFullySynced ? (
-        <Text size="small" color="color.text.subtle">
-          Open View app actions → Drift Ledger to inspect details or fix drift.
-        </Text>
+        <Stack space="space.025">
+          {glanceDiffLine ? (
+            <Text size="small" weight="medium">
+              {glanceDiffLine}
+            </Text>
+          ) : null}
+          <Text size="small" color="color.text.subtle">
+            Open View app actions → Drift Ledger to inspect details or fix drift.
+          </Text>
+        </Stack>
       ) : null}
     </Stack>
   );

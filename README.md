@@ -3,7 +3,7 @@
 
 > **An append-only, evidence-backed ledger of where Jira work items have drifted from the requirement they were built against — 100% deterministic, zero AI guesswork.**
 
-Built on **Atlassian Forge** (`v3.4.0`, MIT License) for **Codegeist 2026** (Category: *Apps for Business Teams*).
+Built on **Atlassian Forge** (`v3.5.0`, MIT License) for **Codegeist 2026** (Category: *Apps for Business Teams*).
 
 ---
 
@@ -24,7 +24,7 @@ Business teams rarely fail because nobody wrote the requirement down. They fail 
 
 - **Tamper-Evident Dual-Digest + Secret HMAC Hash-Chained Ledger & Offline Verifier:** Current finding state is derived deterministically by replaying immutable ledger entries (`FINDING_OPENED`, `FINDING_UPDATED`, `FINDING_ACKNOWLEDGED`, `FINDING_RESOLVED`, `REBASELINED`, `SCAN`) protected by a 256-bit SHA-256 chain (`prevHash` → `hash`), pre-truncation `evidenceDigest`, persisted `storedDigest` (even on compressed `truncated: true` entries), per-site encrypted `kvs.setSecret('ledger:hmac-key')` HMAC signatures (fail-closed against HMAC stripping), CAS optimistic retry (`ledgerhead:<pk>`), optional external Jira Comment Audit Checkpoints (`[DRIFT-LEDGER-CHECKPOINT v1]`), forward hash-chained site deletion audit (`siteaudit:deletions`), and a zero-dependency CLI verifier (`scripts/verify-bundle.js --expected-head <hash> --hmac-key <hex>`).
 - **Native Jira Workflow Ship Gates & O(1) Jira Automation (`jira:workflowValidator` + `jira:entityProperty`):** Pre-registers two zero-cold-start Jira Expression validators (`Drift Ledger — Block open high-risk drift` and `Strict compliance gate`) reading `issue.properties['drift-ledger.status']` synchronized via Delta Gate (>100 issues, auto-unlock on `RESOLVED`), plus `jira:entityProperty` index (`drift-ledger.link`) for two-phase JQL, O(1) incremental updates, closed-loop `Fix-task Done` auto-rebaselining (`Won't Do` safely ignored), and optional interactive `drift-high` label syncing.
-- **100% Deterministic Rule Engine (No Forge LLM):** Pure JavaScript engine (`src/engine/`) with zero `@forge/*` dependencies and zero external AI calls (`@forge/llm` is never used). Designed as the deterministic System of Record complementing probabilistic AI copilots, verified by **`200` automated tests** via `node --test` (`0` ESLint errors, `0` `forge lint` warnings). See [docs/STATUS_LEDGER.md](docs/STATUS_LEDGER.md) for the complete verification & benchmark ledger.
+- **100% Deterministic Rule Engine (No Forge LLM):** Pure JavaScript engine (`src/engine/`) with zero `@forge/*` dependencies and zero external AI calls (`@forge/llm` is never used). Designed as the deterministic System of Record complementing probabilistic AI copilots, verified by **`205` automated tests** via `node --test` (`0` ESLint errors, `0` `forge lint` warnings). See [docs/STATUS_LEDGER.md](docs/STATUS_LEDGER.md) for the complete verification & benchmark ledger.
 - **7 Core Rules (`R1`–`R7`) + 4 Business Rule Packs (`11` rules total):** Out-of-the-box support for cosmetics e-commerce campaigns (`campaign`), precision mold ECOs (`mold-eco`), print & packaging proofs (`print-proof`), and insurance broker policy terms (`insurance`), plus custom project-level high-risk watched fields (`watchedFields`).
 - **One Engine, Three Doors:**
   1. **Jira UI Kit (`@forge/react`, 4 modules):**
@@ -32,8 +32,8 @@ Business teams rarely fail because nobody wrote the requirement down. They fail 
      - **Issue Panel (`jira:issuePanel`):** 3-second plain-language top summary, **Ship gate: Ready / Blocked** badge, zero-modal **One-click link** (`Undo link`) & Top-3 lexical match candidates, **Not a spec task (`no-req`)**, **Live check**, searchable `Select` + manual requirement linker + `Re-baseline snapshot`, inline `Inspect diff`, `Accept & re-baseline`, `Create fix` (`Relates` link), and `Acknowledge` (`<DatePicker>` expiry) modals.
      - **Issue Context (`jira:issueContext`):** Compact right-hand summary showing `In sync` (green) only when 0 findings & 0 versions behind, direct **Suggested match** one-click `Link` button, neutral `Not linked` / `Requirement not found` states, or severity badges + versions behind + `Open in Notion`.
      - **Admin Settings (`jira:adminPage`):** Site-admin Notion token setup (`kvs.setSecret`, never echoed or returned), **Project access allowlist** (up to 500 projects), paginated **Cross-project portfolio risk & MTTR**, hash-chained **Immutable deletion audit log**, read-only **Test connection**, and **Background auto-scan health** diagnostics.
-  2. **Rovo Agent (`Drift Ledger`, `drift-ledger-agent`):** Answers drift questions strictly from action results (never invents findings), attaches `proofMode: 'deterministic'` + structured `proofChain` evidence on `explain-drift`, and requires explicit user confirmation (`confirmed: true`) before executing write actions (`link-requirement`, `create-fix-task`, `acknowledge-drift`).
-  3. **Atlassian MCP (`Drift Ledger MCP`, `drift-ledger-mcp`):** Exposes **read-only (`GET`)** tools (`list-drift`, `explain-drift`, `trace-issue`) so external MCP-compatible agents can inspect drift safely.
+  2. **Rovo Agent (`Drift Ledger`, `drift-ledger-agent`):** Answers drift questions strictly from action results (never invents findings), attaches `proofMode: 'deterministic'` + structured `proofChain` evidence on `explain-drift`, exposes cross-project `portfolio-summary`, and requires explicit user confirmation (`confirmed: true`) before executing write actions (`link-requirement`, `create-fix-task`, `acknowledge-drift`, `run-scan`).
+  3. **Atlassian MCP (`Drift Ledger MCP`, `drift-ledger-mcp`):** Exposes **read-only (`GET`)** tools (`list-drift`, `explain-drift`, `trace-issue`, `portfolio-summary`) so external MCP-compatible agents can inspect drift safely.
 - **Multi-Source Confluence & Multi-DB Notion + Unicode/Attachments:** Reads standard or Unicode/CJK requirement tables from Confluence pages (`api.asUser()`, or `api.asApp()` on opt-in background auto-scan) and up to `8` Notion databases per project (`2025-09-03` API, including `files`, `relation`, `rollup`, date end-ranges, and custom ID prefixes like `REQ`, `ECO`, `CTL`, `SOW`). Also cross-checks Jira work-item attachments (`proofFile`/`drawingFile`) directly inside the rule engine (`R2` high severity on mismatch) and queries Jira issues via `ORDER BY updated DESC` so active sprints stay prioritized even on large projects.
 - **Opt-In Background Auto-Scan (`scheduledTrigger` + `avi:jira:updated:issue`):** When a project configures sources with `autoScan` enabled, an hourly scheduled trigger and an issue-update event trigger (ignoring internal `drift-ledger-demo` / `drift-ledger-fix` labels and enforcing a 60s per-project cooldown) keep the ledger fresh via read-only `api.asApp()`.
 - **Drift Score (0–100):** Each open finding adds weight (`high` 4, `medium` 1.5, `low` 0.5; acknowledged half). Score = `100 × e^(−weight ÷ 100)`, capped at `79` with any open `high` finding and `94` with open `medium` findings alone. Healthy `≥ 80`, Watch `≥ 50`, otherwise At risk.
@@ -49,10 +49,10 @@ Business teams rarely fail because nobody wrote the requirement down. They fail 
 +----------------------------+------------------------+------------------------+
 | Jira UI Kit (4 modules)    | Rovo Agent, MCP & Gates| Background Triggers    |
 | - jira:projectPage         | - drift-ledger-agent   | - scheduledTrigger     |
-| - jira:issuePanel          |   (6 actions, confirm  |   (hourly auto-scan)   |
+| - jira:issuePanel          |   (8 actions, confirm  |   (hourly auto-scan)   |
 | - jira:issueContext        |    before writes)      | - issue-updated        |
 | - jira:adminPage           | - drift-ledger-mcp     |   (O(1) + Fix-Done +   |
-|                            |   (3 GET-only tools)   |    60s cooldown)       |
+|                            |   (4 GET-only tools)   |    60s cooldown)       |
 |                            | - 2 workflowValidators |                        |
 |                            | - 1 entityProperty idx |                        |
 +-------------+--------------+-----------+------------+-----------+------------+
@@ -61,7 +61,7 @@ Business teams rarely fail because nobody wrote the requirement down. They fail 
 +----------------------------+   +---------------------------------------------+
 | UI Resolver (27 handlers)  |   | Rovo Actions & Trigger Handlers             |
 | (src/resolvers/index.js)   |   | (src/actions/index.js, src/index.js)        |
-| 27 resolver handlers       |   | 9 Forge functions declared in manifest.yml  |
+| 27 resolver handlers       |   | 11 Forge functions declared in manifest.yml |
 +-------------+--------------+   +----------------------+----------------------+
               |                                         |
               +--------------------+--------------------+

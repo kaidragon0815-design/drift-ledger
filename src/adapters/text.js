@@ -57,20 +57,67 @@ function buildReqIdRegex(prefixes) {
 const LIST_FIELDS = new Set(['skuList', 'channels']);
 const SPECIAL = {
   reqId: 'id', requirementId: 'id', controlId: 'id', ecoId: 'id', sowId: 'id', specId: 'id', id: 'id', iD: 'id',
-  需求編號: 'id', 規格編號: 'id',
-  title: 'title', name: 'title', 標題: 'title',
-  pack: 'pack',
+  需求編號: 'id', 規格編號: 'id', 需求代號: 'id',
+  title: 'title', name: 'title', 標題: 'title', 需求名稱: 'title',
+  pack: 'pack', 套件: 'pack', 領域包: 'pack',
   version: 'version', ver: 'version', 版本: 'version',
   status: 'status', 狀態: 'status',
-  acceptance: 'acceptance', acceptanceCriteria: 'acceptance', 驗收條件: 'acceptance',
-  // Traditional Chinese PLM / mold-eco domain synonyms mapped directly to canonical pack fields
-  公差: 'tolerance',
+  acceptance: 'acceptance', acceptanceCriteria: 'acceptance', 驗收條件: 'acceptance', 驗收標準: 'acceptance',
+  // Traditional & Simplified Chinese domain synonyms mapped to canonical pack fields
+  // campaign
+  促銷價: 'offerPrice', 特價: 'offerPrice', 活動價: 'offerPrice', 優惠價: 'offerPrice', 促销价: 'offerPrice', 活动价: 'offerPrice',
+  折扣: 'discountPct', 折數: 'discountPct', 優惠折扣: 'discountPct', 折扣率: 'discountPct',
+  上市日: 'launchDate', 開賣日: 'launchDate', 活動開始日: 'launchDate', 上市日期: 'launchDate',
+  活動結束日: 'launchDateEnd', 下檔日: 'launchDateEnd', 結束日: 'launchDateEnd',
+  銷售通路: 'channels', 通路: 'channels', 管道: 'channels', 销售渠道: 'channels', 渠道: 'channels',
+  品號: 'skuList', 品項: 'skuList', 商品列表: 'skuList', 貨號: 'skuList',
+  文案聲明: 'claimCopy', 法務聲明: 'claimCopy', 標語文案: 'claimCopy', 主訴求文案: 'claimCopy',
+  // mold-eco
+  公差: 'tolerance', 尺寸公差: 'tolerance',
   材質: 'material', 材料: 'material',
-  圖面版次: 'drawingRev', 版次: 'drawingRev',
-  圖檔: 'drawingFile',
-  eco編號: 'ecoNumber', 設變編號: 'ecoNumber',
-  生效日: 'revEffectiveDate', 版次生效日: 'revEffectiveDate',
+  圖面版次: 'drawingRev', 版次: 'drawingRev', 圖版: 'drawingRev',
+  圖檔: 'drawingFile', 工程圖檔: 'drawingFile',
+  eco編號: 'ecoNumber', 設變編號: 'ecoNumber', 變更單號: 'ecoNumber',
+  生效日: 'effectiveDate', 版次生效日: 'revEffectiveDate',
+  // print-proof
+  核准打樣: 'approvedProofVersion', 核准打樣版次: 'approvedProofVersion', 打樣版次: 'approvedProofVersion', 確認打樣: 'approvedProofVersion',
+  特別色: 'spotColor', 專色: 'spotColor', 潘通色號: 'spotColor',
+  刀模: 'dieline', 刀模編號: 'dieline', 刀模圖: 'dieline',
+  印量: 'quantity', 數量: 'quantity', 数量: 'quantity',
+  校稿檔: 'proofFile', 印前檔: 'proofFile', 打樣檔: 'proofFile',
+  // insurance
+  條款版次: 'termsVersion', 保單條款: 'termsVersion', 條款版本: 'termsVersion',
+  保額: 'coverageLimit', 承保限額: 'coverageLimit', 保障額度: 'coverageLimit',
+  自負額: 'deductible', 免賠額: 'deductible',
+  保單生效日: 'effectiveDate',
 };
+
+const FORBIDDEN_FIELD_KEYS = new Set([
+  '__proto__',
+  'prototype',
+  'constructor',
+  'toString',
+  'valueOf',
+  'hasOwnProperty',
+  'isPrototypeOf',
+  'propertyIsEnumerable',
+  'toLocaleString',
+]);
+
+const PACK_DISAMBIGUATION = {
+  生效日: { 'mold-eco': 'revEffectiveDate' },
+};
+
+function canonicalFieldKey(rawHeaderOrKey, pack) {
+  const k = SPECIAL[rawHeaderOrKey] ? rawHeaderOrKey : toFieldKey(Array.isArray(rawHeaderOrKey) ? rawHeaderOrKey.join(' ') : rawHeaderOrKey);
+  if (!k) return '';
+  const cleanPack = String(pack || '').trim().toLowerCase();
+  if (cleanPack && PACK_DISAMBIGUATION[k] && PACK_DISAMBIGUATION[k][cleanPack]) {
+    return PACK_DISAMBIGUATION[k][cleanPack];
+  }
+  const mapped = SPECIAL[k] || k;
+  return FORBIDDEN_FIELD_KEYS.has(mapped) ? '' : mapped;
+}
 
 /** Fields that hold versions / revisions / identifiers: always kept as strings. */
 const STRING_FIELDS = new Set(['termsVersion', 'approvedProofVersion', 'drawingRev', 'dieline', 'ecoNumber']);
@@ -97,18 +144,6 @@ function coerceCell(fieldKey, value) {
   return s;
 }
 
-const FORBIDDEN_FIELD_KEYS = new Set([
-  '__proto__',
-  'prototype',
-  'constructor',
-  'toString',
-  'valueOf',
-  'hasOwnProperty',
-  'isPrototypeOf',
-  'propertyIsEnumerable',
-  'toLocaleString',
-]);
-
 const MAX_FIELD_STRING_LEN = 4000;
 
 function boundFieldValue(val) {
@@ -123,16 +158,17 @@ function boundFieldValue(val) {
  */
 function rowsToRequirements(header, rows, base, opts = {}) {
   const reqIdRe = buildReqIdRegex(opts && opts.reqIdPrefixes);
-  const keys = header.map((h) => {
-    const k = toFieldKey(Array.isArray(h) ? h.join(' ') : h);
-    const mapped = SPECIAL[k] || k;
-    return FORBIDDEN_FIELD_KEYS.has(mapped) ? '' : mapped;
-  });
+  const rawTokens = header.map((h) => toFieldKey(Array.isArray(h) ? h.join(' ') : h));
+  const baseKeys = rawTokens.map((k) => canonicalFieldKey(k, base && base.defaultPack));
+  const packColIdx = baseKeys.indexOf('pack');
   const allRows = Array.isArray(rows) ? rows : [];
   const truncated = allRows.length > 500;
   const parseWarnings = [];
   const out = [];
   allRows.slice(0, 500).forEach((row, idx) => {
+    const rawRowPack = packColIdx !== -1 && row[packColIdx] !== undefined ? String(Array.isArray(row[packColIdx]) ? row[packColIdx].join(' ') : row[packColIdx]).trim().toLowerCase() : '';
+    const rowPack = rawRowPack || (base && base.defaultPack) || 'core';
+    const keys = rawTokens.map((k) => canonicalFieldKey(k, rowPack));
     const rec = { fields: {}, acceptance: [] };
     keys.forEach((k, i) => {
       const cell = row[i] === undefined ? '' : row[i];
@@ -186,4 +222,4 @@ function rowsToRequirements(header, rows, base, opts = {}) {
   return out;
 }
 
-module.exports = { decodeEntities, toFieldKey, coerceCell, rowsToRequirements, normalizeReqIdPrefixes, buildReqIdRegex, LIST_FIELDS, STRING_FIELDS, FORBIDDEN_FIELD_KEYS };
+module.exports = { decodeEntities, toFieldKey, canonicalFieldKey, coerceCell, rowsToRequirements, normalizeReqIdPrefixes, buildReqIdRegex, LIST_FIELDS, STRING_FIELDS, FORBIDDEN_FIELD_KEYS, SPECIAL };

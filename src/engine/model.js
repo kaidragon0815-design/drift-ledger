@@ -56,7 +56,18 @@ function normalizeValue(value) {
   if (typeof value === 'object') {
     return `\u0000obj:${JSON.stringify(Object.keys(value).sort().map((k) => [k, normalizeValue(value[k])]))}`;
   }
-  const s = String(value).normalize('NFC').replace(/\s+/g, ' ').trim();
+  const s = String(value)
+    .normalize('NFC')
+    .replace(/[\uFF05\uFF0B-\uFF0F\uFF10-\uFF19]/g, (ch) => {
+      const cp = ch.charCodeAt(0);
+      // Fold fullwidth %, +, ,, -, ., /, 0-9 -> ASCII equivalents.
+      if (cp === 0xff05 || (cp >= 0xff0b && cp <= 0xff0f) || (cp >= 0xff10 && cp <= 0xff19)) {
+        return String.fromCharCode(cp - 0xfee0);
+      }
+      return ch;
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
   // Strings are never coerced to Number: "2026.1" and "2026.10" (or "001" and "1") are different
   // versions/identifiers. Trailing "%" on numeric values ("20%", "20.0%", "20 %") normalises cleanly.
   const pct = /^(-?\d+(?:\.\d+)?)\s*%$/.exec(s);
@@ -64,7 +75,7 @@ function normalizeValue(value) {
     const n = Number(pct[1]);
     if (Number.isFinite(n)) return Object.is(n, -0) ? '0' : String(n);
   }
-  // Equivalent length/tolerance units (symmetric + asymmetric, metric + imperial mil/in).
+  // Equivalent length/tolerance units (symmetric + asymmetric + single-sided zero tolerance, metric + imperial mil/in).
   const toMm = (num, unitRaw) => {
     const u = String(unitRaw || '').toLowerCase();
     if (u === 'in') return num * 25.4;
@@ -73,18 +84,23 @@ function normalizeValue(value) {
     if (u === 'um' || u === 'μm') return num / 1000;
     return num;
   };
-  const asymTol = /^([+-]\s*\d+(?:\.\d+)?)\s*(mm|μm|um|cm|mil|in)?\s*\/\s*([+-]\s*\d+(?:\.\d+)?)\s*(mm|μm|um|cm|mil|in)$/i.exec(s);
-  if (asymTol) {
+  const asymTol = /^([+-]\s*\d+(?:\.\d+)?|0(?:\.0+)?)\s*(mm|μm|um|cm|mil|in)?\s*\/\s*([+-]\s*\d+(?:\.\d+)?|0(?:\.0+)?)\s*(mm|μm|um|cm|mil|in)$/i.exec(s);
+  if (asymTol && (/[+-]/.test(asymTol[1]) || /[+-]/.test(asymTol[3]))) {
     const v1 = Number(asymTol[1].replace(/\s+/g, ''));
     const v2 = Number(asymTol[3].replace(/\s+/g, ''));
     if (Number.isFinite(v1) && Number.isFinite(v2)) {
       const u2 = asymTol[4].toLowerCase();
       const u1 = asymTol[2] ? asymTol[2].toLowerCase() : u2;
+      const mm1 = toMm(v1, u1);
+      const mm2 = toMm(v2, u2);
+      if (mm1 !== 0 && Math.abs(mm1 + mm2) < 1e-9) {
+        return `±${Number(Math.abs(mm1).toFixed(6))}mm`;
+      }
       const fmt = (n) => {
         const clean = Number(n.toFixed(6));
         return clean > 0 ? `+${clean}` : Object.is(clean, -0) ? '0' : String(clean);
       };
-      return `${fmt(toMm(v1, u1))}/${fmt(toMm(v2, u2))}mm`;
+      return `${fmt(mm1)}/${fmt(mm2)}mm`;
     }
   }
   const tol = /^(±|\+\/-)?\s*(\d+(?:\.\d+)?)\s*(mm|μm|um|cm|mil|in)$/i.exec(s);
@@ -96,6 +112,40 @@ function normalizeValue(value) {
       const normNum = Number(mmVal.toFixed(6));
       return `${prefix}${normNum}mm`;
     }
+  }
+  // YYYY/MM/DD slash dates compare equal to YYYY-MM-DD.
+  const slashDate = /^(\d{4})\/(0[1-9]|1[0-2])\/(0[1-9]|[12]\d|3[01])$/.exec(s);
+  if (slashDate) return `${slashDate[1]}-${slashDate[2]}-${slashDate[3]}`;
+  // Explicit currency amounts ("NT$ 1,290" vs "TWD 1290.00") normalise without guessing bare "$".
+  const CURRENCY_PREFIX_RE = /^(NT\$|NTD|TWD|US\$|USD|HK\$|HKD|S\$|SGD|A\$|AUD|CA\$|CAD|JP¥|JPY|€|EUR|£|GBP)\s*(-?(?:0|[1-9]\d{0,2}(?:,\d{3})*|\d+)(?:\.\d+)?)$/i;
+  const CURRENCY_SUFFIX_RE = /^(-?(?:0|[1-9]\d{0,2}(?:,\d{3})*|\d+)(?:\.\d+)?)\s*(NT\$|NTD|TWD|US\$|USD|HK\$|HKD|S\$|SGD|A\$|AUD|CA\$|CAD|JP¥|JPY|€|EUR|£|GBP)$/i;
+  const CURRENCY_CANON = {
+    'NT$': 'TWD', NTD: 'TWD', TWD: 'TWD',
+    'US$': 'USD', USD: 'USD',
+    'HK$': 'HKD', HKD: 'HKD',
+    'S$': 'SGD', SGD: 'SGD',
+    'A$': 'AUD', AUD: 'AUD',
+    'CA$': 'CAD', CAD: 'CAD',
+    'JP¥': 'JPY', JPY: 'JPY',
+    '€': 'EUR', EUR: 'EUR',
+    '£': 'GBP', GBP: 'GBP',
+  };
+  const curMatch = CURRENCY_PREFIX_RE.exec(s) || CURRENCY_SUFFIX_RE.exec(s);
+  if (curMatch) {
+    const isPrefix = CURRENCY_PREFIX_RE.test(s);
+    const rawCur = (isPrefix ? curMatch[1] : curMatch[2]).toUpperCase();
+    const rawNum = (isPrefix ? curMatch[2] : curMatch[1]).replace(/,/g, '');
+    const n = Number(rawNum);
+    const canon = CURRENCY_CANON[rawCur];
+    if (canon && Number.isFinite(n)) {
+      return `${canon} ${Object.is(n, -0) ? '0' : String(n)}`;
+    }
+  }
+  // Grouped thousand numbers ("1,290", "1,290.00") normalise to canonical numeric strings ("1290").
+  const groupedNum = /^(-?(?:0|[1-9]\d{0,2})(?:,\d{3})+)(?:\.(\d+))?$/.exec(s);
+  if (groupedNum) {
+    const n = Number(s.replace(/,/g, ''));
+    if (Number.isFinite(n)) return Object.is(n, -0) ? '0' : String(n);
   }
   // ISO midnight timestamps (UTC midnight OR local midnight T00:00:00+HH:MM) compare equal to YYYY-MM-DD.
   const localMidnight = /^(\d{4}-\d{2}-\d{2})T00:00:00(?:\.0+)?(?:Z|[+-]\d{2}:?\d{2})$/.exec(s);

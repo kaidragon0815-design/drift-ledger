@@ -59,6 +59,24 @@ const MAX_CHUNKS = 10000;
 const DELETE_CONCURRENCY = 8;
 const REQCACHE_SHARD_LIMIT = 180 * 1024;
 const AUTOSCAN_BUCKET_SIZE = 200;
+const REQHIST_BUCKETS = 20;
+
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function shardKeyFor(baseKey, gen, idx) {
+  return gen ? `${baseKey}:v${gen}:shard:${idx}` : `${baseKey}:shard:${idx}`;
+}
+
+function reqHistBucketIndex(reqId) {
+  const s = String(reqId || '');
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+  return h % REQHIST_BUCKETS;
+}
+
+function reqHistBucketKey(projectKey, bucketIdx) {
+  return `reqhistb:${projectKey}:${bucketIdx}`;
+}
 
 /** Rejection of a ledger read cancelled through its signal (e.g. after a failed permission check). */
 class LedgerReadCancelled extends Error {
@@ -126,13 +144,14 @@ function createStore(kvsArg) {
   let kvsInstance = kvsArg || null;
   const kvs = () => kvsInstance || (kvsInstance = defaultKvs());
 
-  /** Generic transparent KVS sharding for arbitrary JSON values > 180 KiB. */
+  /** Generic transparent KVS sharding with generation-tagged atomic switch to eliminate read/write shard tearing. */
   async function readShardedValue(baseKey) {
     const raw = await kvs().get(baseKey);
     if (!raw || typeof raw !== 'object' || !raw.__sharded || !Number.isInteger(raw.shards) || raw.shards <= 0) {
       return raw;
     }
-    const parts = await mapLimit(Array.from({ length: raw.shards }, (_, i) => i), 6, (i) => kvs().get(`${baseKey}:shard:${i}`));
+    const gen = Number.isInteger(raw.gen) && raw.gen > 0 ? raw.gen : 0;
+    const parts = await mapLimit(Array.from({ length: raw.shards }, (_, i) => i), 6, (i) => kvs().get(shardKeyFor(baseKey, gen, i)));
     const jsonStr = parts.map((p) => (typeof p === 'string' ? p : '')).join('');
     try {
       return jsonStr ? JSON.parse(jsonStr) : null;
@@ -141,15 +160,21 @@ function createStore(kvsArg) {
     }
   }
 
+  async function cleanupShards(baseKey, gen, count) {
+    if (!count || count <= 0) return;
+    await mapLimit(Array.from({ length: count }, (_, i) => i), DELETE_CONCURRENCY, (i) =>
+      kvs().delete(shardKeyFor(baseKey, gen, i)).catch(() => {}),
+    );
+  }
+
   async function writeShardedValue(baseKey, value) {
     const jsonStr = JSON.stringify(value);
     const prev = await kvs().get(baseKey).catch(() => null);
     const prevShards = prev && prev.__sharded && Number.isInteger(prev.shards) ? prev.shards : 0;
+    const prevGen = prev && prev.__sharded && Number.isInteger(prev.gen) && prev.gen > 0 ? prev.gen : 0;
     if (Buffer.byteLength(jsonStr, 'utf8') <= REQCACHE_SHARD_LIMIT) {
       await kvs().set(baseKey, value);
-      if (prevShards > 0) {
-        await mapLimit(Array.from({ length: prevShards }, (_, i) => i), DELETE_CONCURRENCY, (i) => kvs().delete(`${baseKey}:shard:${i}`).catch(() => {}));
-      }
+      if (prevShards > 0) await cleanupShards(baseKey, prevGen, prevShards);
       return;
     }
     // Slice conservatively by 50k UTF-16 code units (worst-case 3-byte CJK = 150 KiB < 240 KiB limit) on safe surrogate boundaries.
@@ -163,25 +188,23 @@ function createStore(kvsArg) {
       slices.push(jsonStr.slice(pos, end));
       pos = end;
     }
+    const nextGen = (prevGen % 1000000) + 1;
     await mapLimit(
       slices.map((s, i) => [i, s]),
       5,
-      ([i, s]) => kvs().set(`${baseKey}:shard:${i}`, s),
+      ([i, s]) => kvs().set(shardKeyFor(baseKey, nextGen, i), s),
     );
-    await kvs().set(baseKey, { __sharded: true, shards: slices.length });
-    if (prevShards > slices.length) {
-      await mapLimit(
-        Array.from({ length: prevShards - slices.length }, (_, i) => slices.length + i),
-        DELETE_CONCURRENCY,
-        (i) => kvs().delete(`${baseKey}:shard:${i}`).catch(() => {}),
-      );
+    await kvs().set(baseKey, { __sharded: true, gen: nextGen, shards: slices.length });
+    if (prevShards > 0) {
+      await cleanupShards(baseKey, prevGen, prevShards);
     }
   }
 
   async function deleteShardedValue(baseKey) {
     const cur = await kvs().get(baseKey).catch(() => null);
     if (cur && cur.__sharded && Number.isInteger(cur.shards)) {
-      await mapLimit(Array.from({ length: cur.shards }, (_, i) => i), DELETE_CONCURRENCY, (i) => kvs().delete(`${baseKey}:shard:${i}`).catch(() => {}));
+      const curGen = Number.isInteger(cur.gen) && cur.gen > 0 ? cur.gen : 0;
+      await cleanupShards(baseKey, curGen, cur.shards);
     }
     await kvs().delete(baseKey).catch(() => {});
   }
@@ -306,6 +329,7 @@ function createStore(kvsArg) {
       if (typeof kvs().invalidateKey === 'function') kvs().invalidateKey(headKey);
       const headNow = await kvs().get(headKey);
       if (attempt < 2 && headNow && Number.isInteger(headNow.lastSeq) && headNow.lastSeq > latestSeq) {
+        await sleepMs(15 + Math.floor(Math.random() * 35));
         continue;
       }
       const all = [...current, ...boundedNew];
@@ -417,13 +441,113 @@ function createStore(kvsArg) {
       await kvs().set(`demo:${projectKey}`, demo);
     },
     async getReqHistory(projectKey, reqId) {
+      const bucket = await kvs().get(reqHistBucketKey(projectKey, reqHistBucketIndex(reqId))).catch(() => null);
+      if (bucket && typeof bucket === 'object' && Object.prototype.hasOwnProperty.call(bucket, reqId)) {
+        return bucket[reqId] || null;
+      }
       return (await kvs().get(reqHistKey(projectKey, reqId))) || null;
     },
     async setReqHistory(projectKey, reqId, hist) {
       await kvs().set(reqHistKey(projectKey, reqId), hist);
+      const bKey = reqHistBucketKey(projectKey, reqHistBucketIndex(reqId));
+      const prev = await kvs().get(bKey).catch(() => null);
+      const next = prev && typeof prev === 'object' ? { ...prev, [reqId]: hist } : { [reqId]: hist };
+      if (Buffer.byteLength(JSON.stringify(next), 'utf8') <= REQCACHE_SHARD_LIMIT) {
+        await kvs().set(bKey, next);
+      }
     },
     async deleteReqHistory(projectKey, reqId) {
-      await kvs().delete(reqHistKey(projectKey, reqId));
+      const bKey = reqHistBucketKey(projectKey, reqHistBucketIndex(reqId));
+      const prev = await kvs().get(bKey).catch(() => null);
+      if (prev && typeof prev === 'object' && Object.prototype.hasOwnProperty.call(prev, reqId)) {
+        const next = { ...prev };
+        delete next[reqId];
+        if (Object.keys(next).length === 0) await kvs().delete(bKey).catch(() => {});
+        else await kvs().set(bKey, next).catch(() => {});
+      }
+      await kvs().delete(reqHistKey(projectKey, reqId)).catch(() => {});
+    },
+    async getReqHistoriesBatch(projectKey, reqIds) {
+      const ids = [...new Set((Array.isArray(reqIds) ? reqIds : []).filter(Boolean))];
+      const out = new Map();
+      if (!ids.length) return out;
+      const byBucket = new Map();
+      for (const id of ids) {
+        const b = reqHistBucketIndex(id);
+        if (!byBucket.has(b)) byBucket.set(b, []);
+        byBucket.get(b).push(id);
+      }
+      const legacyMissing = [];
+      await mapLimit([...byBucket.entries()], 6, async ([b, bIds]) => {
+        const bucket = (await kvs().get(reqHistBucketKey(projectKey, b)).catch(() => null)) || {};
+        for (const id of bIds) {
+          if (Object.prototype.hasOwnProperty.call(bucket, id) && bucket[id]) out.set(id, bucket[id]);
+          else legacyMissing.push(id);
+        }
+      });
+      if (legacyMissing.length) {
+        await mapLimit(legacyMissing, 10, async (id) => {
+          const val = await kvs().get(reqHistKey(projectKey, id)).catch(() => null);
+          if (val) out.set(id, val);
+        });
+      }
+      return out;
+    },
+    async setReqHistoriesBatch(projectKey, updatesMap) {
+      const entries = updatesMap instanceof Map ? [...updatesMap.entries()] : Object.entries(updatesMap || {});
+      if (!entries.length) return;
+      await mapLimit(entries, 10, ([id, hist]) => kvs().set(reqHistKey(projectKey, id), hist));
+      const byBucket = new Map();
+      for (const [id, hist] of entries) {
+        const b = reqHistBucketIndex(id);
+        if (!byBucket.has(b)) byBucket.set(b, []);
+        byBucket.get(b).push([id, hist]);
+      }
+      await mapLimit([...byBucket.entries()], 6, async ([b, pairs]) => {
+        const bKey = reqHistBucketKey(projectKey, b);
+        const prev = (await kvs().get(bKey).catch(() => null)) || {};
+        const next = { ...prev };
+        for (const [id, hist] of pairs) next[id] = hist;
+        if (Buffer.byteLength(JSON.stringify(next), 'utf8') <= REQCACHE_SHARD_LIMIT) {
+          await kvs().set(bKey, next);
+        } else {
+          const trimmed = Object.fromEntries(
+            Object.entries(next).map(([id, h]) => [id, h && Array.isArray(h.history) ? { ...h, history: h.history.slice(-2) } : h]),
+          );
+          if (Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= REQCACHE_SHARD_LIMIT) {
+            await kvs().set(bKey, trimmed);
+          }
+        }
+      });
+    },
+    async deleteReqHistoriesBatch(projectKey, reqIds) {
+      const ids = [...new Set((Array.isArray(reqIds) ? reqIds : []).filter(Boolean))];
+      if (!ids.length) return;
+      const byBucket = new Map();
+      for (const id of ids) {
+        const b = reqHistBucketIndex(id);
+        if (!byBucket.has(b)) byBucket.set(b, []);
+        byBucket.get(b).push(id);
+      }
+      await mapLimit([...byBucket.entries()], 6, async ([b, bIds]) => {
+        const bKey = reqHistBucketKey(projectKey, b);
+        const prev = await kvs().get(bKey).catch(() => null);
+        if (prev && typeof prev === 'object') {
+          const next = { ...prev };
+          let changed = false;
+          for (const id of bIds) {
+            if (Object.prototype.hasOwnProperty.call(next, id)) {
+              delete next[id];
+              changed = true;
+            }
+          }
+          if (changed) {
+            if (Object.keys(next).length === 0) await kvs().delete(bKey).catch(() => {});
+            else await kvs().set(bKey, next).catch(() => {});
+          }
+        }
+      });
+      await mapLimit(ids, DELETE_CONCURRENCY, (id) => kvs().delete(reqHistKey(projectKey, id)).catch(() => {}));
     },
     /**
      * Index of reqhist keys: { v: 2, scan: <observing scans so far>, seen: { <reqId>: <scan last seen> } }.
@@ -589,6 +713,7 @@ function createStore(kvsArg) {
       await deleteShardedValue(`ledgersnap:${projectKey}`);
       const ids = Object.keys(normalizeReqHistIndex(await kvs().get(`reqhistindex:${projectKey}`)).seen);
       for (const id of ids) dataKeys.push(reqHistKey(projectKey, id));
+      for (let b = 0; b < REQHIST_BUCKETS; b++) dataKeys.push(reqHistBucketKey(projectKey, b));
       await mapLimit(dataKeys, DELETE_CONCURRENCY, (k) => kvs().delete(k));
       const tailKeys = [metaKey(projectKey), `ledgerhead:${projectKey}`, `reqhistindex:${projectKey}`, `autoscan:cooldown:${projectKey}`];
       await mapLimit(tailKeys, DELETE_CONCURRENCY, (k) => kvs().delete(k));
@@ -619,4 +744,4 @@ function reqHistKey(projectKey, reqId) {
   return `reqhist:${projectKey}:${reqId}`;
 }
 
-module.exports = { createStore, createMemoryKvs, createMemoKvs, chunkKey, metaKey, reqHistKey, normalizeReqHistIndex, LedgerReadCancelled };
+module.exports = { createStore, createMemoryKvs, createMemoKvs, chunkKey, metaKey, reqHistKey, reqHistBucketKey, reqHistBucketIndex, REQHIST_BUCKETS, normalizeReqHistIndex, LedgerReadCancelled };

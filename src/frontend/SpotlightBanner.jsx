@@ -3,11 +3,12 @@
  * Highlights completed/shipping deliverables out of sync with their requirement brief.
  * Created 2026-12-06.
  */
-import React from 'react';
+import React, { useState } from 'react';
 import { Button, Inline, Lozenge, SectionMessage, Stack, Text } from '@forge/react';
 import { estimateReworkExposure, severityRank } from './helpers.jsx';
 
 export function SpotlightBanner({ findings = [], onInspectTop, onFilterHigh }) {
+  const [selectedIdx, setSelectedIdx] = useState(0);
   const list = Array.isArray(findings) ? findings : [];
   const doneOrBlocking = list
     .filter(
@@ -24,9 +25,17 @@ export function SpotlightBanner({ findings = [], onInspectTop, onFilterHigh }) {
 
   if (!doneOrBlocking.length) return null;
 
-  const doneCount = doneOrBlocking.filter((f) => f.workItemStatusCategory === 'done').length;
-  const top = doneOrBlocking[0];
+  const doneFindings = doneOrBlocking.filter((f) => f.workItemStatusCategory === 'done');
+  const doneCount = doneFindings.length;
+  const doneHighOpenCount = doneFindings.filter((f) => f.severity === 'high').length;
+  const topBlockers = doneOrBlocking.slice(0, 3);
+  const safeIdx = selectedIdx < topBlockers.length ? selectedIdx : 0;
+  const top = topBlockers[safeIdx];
   const topExposure = estimateReworkExposure(top);
+  const exposureRollup = topBlockers
+    .map((f) => estimateReworkExposure(f))
+    .filter(Boolean)
+    .slice(0, 2);
   const title =
     doneCount > 0
       ? `Release Risk Spotlight — ${doneCount} completed deliverable(s) out of sync`
@@ -41,9 +50,29 @@ export function SpotlightBanner({ findings = [], onInspectTop, onFilterHigh }) {
         {topExposure ? (
           <Text size="small">{topExposure}</Text>
         ) : null}
+        {doneHighOpenCount > 0 ? (
+          <Text size="small">
+            {`${doneHighOpenCount} completed (Done) item(s) still carry open HIGH drift — ensure Workflow Validator "Drift Ledger — Block open high-risk drift" is attached to your Done transition.`}
+          </Text>
+        ) : null}
+        {exposureRollup.length > 1 ? (
+          <Text size="small">{`Portfolio exposure preview: ${exposureRollup.join(' · ')}`}</Text>
+        ) : null}
         <Inline space="space.075" alignBlock="center" shouldWrap>
           {doneCount > 0 ? <Lozenge appearance="removed">{`${doneCount} Done & stale`}</Lozenge> : null}
           <Lozenge appearance="moved">{`${doneOrBlocking.length} Priority risk(s)`}</Lozenge>
+          {topBlockers.length > 1
+            ? topBlockers.map((b, idx) => (
+                <Button
+                  key={b.id || idx}
+                  appearance={idx === safeIdx ? 'default' : 'subtle'}
+                  spacing="compact"
+                  onClick={() => setSelectedIdx(idx)}
+                >
+                  {`#${idx + 1} ${b.workItemKey || b.requirementId || 'Risk'}`}
+                </Button>
+              ))
+            : null}
           {onInspectTop ? (
             <Button appearance="primary" spacing="compact" onClick={() => onInspectTop(top)}>
               Inspect top blocker

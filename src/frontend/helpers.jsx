@@ -512,16 +512,22 @@ export const FIELD_DISPLAY_LABELS = {
   offerPrice: 'Offer price',
   discountPct: 'Discount (%)',
   launchDate: 'Launch date',
+  launchDateEnd: 'Launch end date',
   skuList: 'SKU list',
   channels: 'Channels',
   claimCopy: 'Claim copy',
   drawingRev: 'Drawing revision',
+  drawingFile: 'Drawing file',
+  cadFile: 'CAD file',
   ecoNumber: 'ECO number',
+  revEffectiveDate: 'Revision effective date',
   material: 'Material spec',
   tolerance: 'Tolerance',
   approvedProofVersion: 'Approved proof version',
+  proofFile: 'Approved proof file',
   spotColor: 'Spot color',
   dieline: 'Dieline',
+  dielineFile: 'Dieline file',
   quantity: 'Quantity',
   termsVersion: 'Policy terms version',
   effectiveDate: 'Effective date',
@@ -529,6 +535,7 @@ export const FIELD_DISPLAY_LABELS = {
   deductible: 'Deductible',
   requirementVersion: 'Requirement version',
   statusChangedAt: 'Work status changed',
+  snapshotCapturedAt: 'Baseline captured at',
   acceptance: 'Acceptance criteria',
   requirementStatus: 'Requirement status',
   linkedWorkItems: 'Linked work items',
@@ -758,7 +765,7 @@ export function structuredEvidenceRows(evidence) {
   }));
 }
 
-const NEGATION_RE = /^(?:not|never|no|without|exclude|excluding|must not|prohibited|不|無|非|免|禁|禁止|嚴禁|不准|勿|切勿|無法|不得|不可|不含|排除|取消)$/i;
+const NEGATION_RE = /^(?:not|never|no|without|exclude|excluded|excludes|excluding|must not|prohibit|prohibited|不|無|非|免|禁|禁止|嚴禁|不准|勿|切勿|無法|不得|不可|不含|排除|取消)$/i;
 
 function tokenizeDiff(s) {
   const clean = String(s || '').normalize('NFC').trim();
@@ -788,24 +795,33 @@ export function extractWordDiff(oldVal, newVal) {
       dp[i][j] = aTok[i - 1] === bTok[j - 1] ? dp[i - 1][j - 1] + 1 : Math.max(dp[i - 1][j], dp[i][j - 1]);
     }
   }
-  const removed = [];
-  const added = [];
+  const ops = [];
   let i = m;
   let j = n;
   while (i > 0 || j > 0) {
     if (i > 0 && j > 0 && aTok[i - 1] === bTok[j - 1]) {
+      ops.push({ type: 'same', text: aTok[i - 1] });
       i -= 1;
       j -= 1;
     } else if (j > 0 && (i === 0 || dp[i][j - 1] >= dp[i - 1][j])) {
-      added.push(bTok[j - 1]);
+      ops.push({ type: 'added', text: bTok[j - 1] });
       j -= 1;
     } else {
-      removed.push(aTok[i - 1]);
+      ops.push({ type: 'removed', text: aTok[i - 1] });
       i -= 1;
     }
   }
-  removed.reverse();
-  added.reverse();
+  ops.reverse();
+  const removed = [];
+  const added = [];
+  const segments = [];
+  for (const op of ops) {
+    if (op.type === 'removed') removed.push(op.text);
+    else if (op.type === 'added') added.push(op.text);
+    const prev = segments[segments.length - 1];
+    if (prev && prev.type === op.type) prev.text = `${prev.text} ${op.text}`;
+    else segments.push({ type: op.type, text: op.text });
+  }
   if (!removed.length && !added.length) return null;
   const aNeg = aTok.filter((t) => NEGATION_RE.test(t)).length;
   const bNeg = bTok.filter((t) => NEGATION_RE.test(t)).length;
@@ -814,6 +830,7 @@ export function extractWordDiff(oldVal, newVal) {
     removed: [...new Set(removed)].slice(0, 8),
     added: [...new Set(added)].slice(0, 8),
     polarityFlip,
+    segments: segments.slice(0, 30),
   };
 }
 
@@ -840,27 +857,45 @@ const CURRENCY_ALIAS = Object.freeze({
   GBP: 'GBP',
 });
 
-/** Parse currency, percentages, plain numbers, and mm/μm/mil/in engineering tolerances into comparable floats. */
+/** Parse currency, percentages, plain numbers, and symmetric/asymmetric mm/μm/mil/in engineering tolerances into comparable floats. */
 export function parseQuantitativeValue(raw) {
   if (typeof raw === 'number') return Number.isFinite(raw) ? { value: raw, unit: '', currency: '' } : null;
-  const s = String(raw == null ? '' : raw).normalize('NFC').trim();
+  const s = String(raw == null ? '' : raw)
+    .normalize('NFC')
+    .replace(/[\uFF05\uFF0B-\uFF0F\uFF10-\uFF19]/g, (ch) => {
+      const cp = ch.charCodeAt(0);
+      return cp === 0xff05 || (cp >= 0xff0b && cp <= 0xff0f) || (cp >= 0xff10 && cp <= 0xff19)
+        ? String.fromCharCode(cp - 0xfee0)
+        : ch;
+    })
+    .trim();
   if (!s) return null;
+  const toMm = (val, unitRaw) => {
+    const u = String(unitRaw || '').toLowerCase();
+    if (u === 'in') return val * 25.4;
+    if (u === 'mil') return val * 0.0254;
+    if (u === 'cm') return val * 10;
+    if (u === 'um' || u === 'μm') return val / 1000;
+    return val;
+  };
+  const asymTol = /^([+-]\s*\d+(?:\.\d+)?|0(?:\.0+)?)\s*(mm|μm|um|cm|mil|in)?\s*\/\s*([+-]\s*\d+(?:\.\d+)?|0(?:\.0+)?)\s*(mm|μm|um|cm|mil|in)$/i.exec(s);
+  if (asymTol && (/[+-]/.test(asymTol[1]) || /[+-]/.test(asymTol[3]))) {
+    const v1 = Number(asymTol[1].replace(/\s+/g, ''));
+    const v2 = Number(asymTol[3].replace(/\s+/g, ''));
+    if (Number.isFinite(v1) && Number.isFinite(v2)) {
+      const u2 = asymTol[4].toLowerCase();
+      const u1 = asymTol[2] ? asymTol[2].toLowerCase() : u2;
+      const mm1 = toMm(v1, u1);
+      const mm2 = toMm(v2, u2);
+      const band = mm1 !== 0 && Math.abs(mm1 + mm2) < 1e-9 ? Math.abs(mm1) : Number(Math.abs(mm1 - mm2).toFixed(6));
+      return { value: Number(band.toFixed(6)), unit: 'mm', currency: '', isTolerance: true };
+    }
+  }
   const tol = /^(±|\+\/-)?\s*(\d+(?:\.\d+)?)\s*(mm|μm|um|cm|mil|in)$/i.exec(s);
   if (tol) {
     const val = Number(tol[2]);
     if (!Number.isFinite(val)) return null;
-    const unit = tol[3].toLowerCase();
-    const mm =
-      unit === 'in'
-        ? val * 25.4
-        : unit === 'mil'
-          ? val * 0.0254
-          : unit === 'cm'
-            ? val * 10
-            : unit === 'um' || unit === 'μm'
-              ? val / 1000
-              : val;
-    return { value: Number(mm.toFixed(6)), unit: 'mm', currency: '', isTolerance: Boolean(tol[1]) };
+    return { value: Number(toMm(val, tol[3]).toFixed(6)), unit: 'mm', currency: '', isTolerance: Boolean(tol[1]) };
   }
   const curMatch = /\b(TWD|NTD|USD|EUR|JPY|HKD|GBP|SGD|AUD|CAD)\b|NT\$|US\$|HK\$|CA\$|S\$|A\$|JP¥|[$€¥£]/i.exec(s);
   const rawCur = curMatch ? curMatch[0].toUpperCase() : '';

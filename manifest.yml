@@ -68,9 +68,11 @@ modules:
         - list-drift
         - explain-drift
         - trace-issue
+        - portfolio-summary
         - link-requirement
         - create-fix-task
         - acknowledge-drift
+        - run-scan
   rovo:mcp:
     - key: drift-ledger-mcp
       name: Drift Ledger MCP
@@ -78,6 +80,7 @@ modules:
         - list-drift
         - explain-drift
         - trace-issue
+        - portfolio-summary
   action:
     - key: list-drift
       name: List drift
@@ -220,6 +223,11 @@ modules:
           type: string
           required: false
           description: Jira project key that owns the finding. Defaults to the project in context.
+        workItemKey:
+          title: Work item key
+          type: string
+          required: false
+          description: Optional drifted Jira issue key so findings on unscanned projects can be acknowledged directly.
         note:
           title: Reason or note
           type: string
@@ -237,6 +245,38 @@ modules:
           description: Set to true ONLY after the user explicitly said yes to this exact
             write in the current conversation. Without true, nothing is written
             and a confirmation request is returned.
+    - key: portfolio-summary
+      name: Portfolio risk summary
+      function: portfolio-summary-fn
+      actionVerb: GET
+      description: Returns cross-project Drift Score, open high-risk counts and expiring acknowledgements for projects the caller can browse. Strictly read-only.
+      inputs:
+        limit:
+          title: Page size limit
+          type: number
+          required: false
+          description: Max projects to return (1-50, default 50).
+        offset:
+          title: Pagination offset
+          type: number
+          required: false
+          description: Zero-based pagination offset (default 0).
+    - key: run-scan
+      name: Run drift scan
+      function: run-scan-fn
+      actionVerb: CREATE
+      description: Triggers a fresh drift scan against Confluence/Notion and Jira for a project, updating the append-only ledger and Ship Gate status properties. Runs only when confirmed is true; ask the user to confirm first.
+      inputs:
+        projectKey:
+          title: Project key
+          type: string
+          required: false
+          description: Jira project key to scan, e.g. DL. Defaults to the project in context.
+        confirmed:
+          title: Confirmed by user
+          type: boolean
+          required: false
+          description: Set to true ONLY after the user explicitly said yes to this exact scan in the current conversation. Without true, nothing is written and a preview is returned.
   scheduledTrigger:
     - key: drift-ledger-hourly-scan
       function: scheduled-scan-fn
@@ -261,6 +301,10 @@ modules:
       handler: index.createFixTask
     - key: acknowledge-drift-fn
       handler: index.acknowledgeDrift
+    - key: portfolio-summary-fn
+      handler: index.portfolioSummary
+    - key: run-scan-fn
+      handler: index.runScan
     - key: scheduled-scan-fn
       handler: index.scheduledScan
     - key: issue-updated-fn

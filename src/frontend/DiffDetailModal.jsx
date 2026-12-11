@@ -113,66 +113,8 @@ export function DiffDetailModal({ finding, isPreviewMode = false, onClose, onAck
                 ) : null}
               </Inline>
 
-              {finding.workItemSummary || finding.workItemStatus || finding.workItemAssignee ? (
-                <Box xcss={cardBoxStyle}>
-                  <Stack space="space.075">
-                    {finding.workItemSummary ? (
-                      <Text weight="semibold">
-                        {`${finding.workItemKey ? `${finding.workItemKey}: ` : ''}${finding.workItemSummary}`}
-                      </Text>
-                    ) : null}
-                    <Inline space="space.100" alignBlock="center" shouldWrap>
-                      {finding.workItemStatus ? (
-                        <Lozenge appearance={/done|closed|resolved/i.test(finding.workItemStatus) ? 'success' : 'inprogress'}>
-                          {finding.workItemStatus}
-                        </Lozenge>
-                      ) : null}
-                      {finding.workItemAssignee ? (
-                        <Text size="small" color="color.text.subtle">
-                          {`Assignee: ${finding.workItemAssignee}`}
-                        </Text>
-                      ) : null}
-                    </Inline>
-                  </Stack>
-                </Box>
-              ) : null}
-
-              {finding.note ? (
-                <SectionMessage appearance="information" title="Acknowledgement note">
-                  <Stack space="space.025">
-                    <Text>{finding.note}</Text>
-                    {finding.expiresAt ? (
-                      <Text size="small" color="color.text.subtle">
-                        {`Expires: ${String(finding.expiresAt).slice(0, 10)}`}
-                      </Text>
-                    ) : null}
-                  </Stack>
-                </SectionMessage>
-              ) : null}
-
-              {hasPolarityFlip ? (
-                <SectionMessage appearance="warning" title="Requirement negation / polarity flip detected">
-                  <Text size="small">
-                    Wording between the prior baseline and current requirement flipped negation keywords (e.g. excluded/included, supported/not supported). Inspect carefully before shipping.
-                  </Text>
-                </SectionMessage>
-              ) : null}
-
-              {risk ? (
-                <SectionMessage appearance={risk.appearance} title="Business impact">
-                  <Stack space="space.050">
-                    <Text>{risk.text}</Text>
-                    {exposure ? <Text weight="semibold">{exposure}</Text> : null}
-                  </Stack>
-                </SectionMessage>
-              ) : exposure ? (
-                <SectionMessage appearance="information" title="Quantitative impact">
-                  <Text>{exposure}</Text>
-                </SectionMessage>
-              ) : null}
-
               <Stack space="space.150">
-                <Heading size="xsmall">Evidence comparison</Heading>
+                <Heading size="xsmall">What changed (Built against vs Now required)</Heading>
                 {rows.length === 0 ? (
                   <Box xcss={cardBoxStyle}>
                     <Text size="small" color="color.text.subtle">
@@ -217,20 +159,102 @@ export function DiffDetailModal({ finding, isPreviewMode = false, onClose, onAck
                           </Box>
                         </Grid>
                         {evRow.wordDiff ? (
-                          <Inline space="space.100" alignBlock="center" shouldWrap>
-                            {evRow.wordDiff.removed.length ? (
-                              <Lozenge appearance="removed">{`- ${evRow.wordDiff.removed.join(', ')}`}</Lozenge>
-                            ) : null}
-                            {evRow.wordDiff.added.length ? (
-                              <Lozenge appearance="success">{`+ ${evRow.wordDiff.added.join(', ')}`}</Lozenge>
-                            ) : null}
-                          </Inline>
+                          <Stack space="space.050">
+                            {Array.isArray(evRow.wordDiff.segments) && evRow.wordDiff.segments.length ? (
+                              <Inline space="space.050" alignBlock="center" shouldWrap>
+                                {evRow.wordDiff.segments.map((seg, sIdx) =>
+                                  seg.type === 'removed' ? (
+                                    <Lozenge key={sIdx} appearance="removed">{`- ${seg.text}`}</Lozenge>
+                                  ) : seg.type === 'added' ? (
+                                    <Lozenge key={sIdx} appearance="success">{`+ ${seg.text}`}</Lozenge>
+                                  ) : (
+                                    <Text key={sIdx} size="small" color="color.text.subtle">
+                                      {seg.text}
+                                    </Text>
+                                  ),
+                                )}
+                              </Inline>
+                            ) : (
+                              <Inline space="space.100" alignBlock="center" shouldWrap>
+                                {evRow.wordDiff.removed.length ? (
+                                  <Lozenge appearance="removed">{`- ${evRow.wordDiff.removed.join(', ')}`}</Lozenge>
+                                ) : null}
+                                {evRow.wordDiff.added.length ? (
+                                  <Lozenge appearance="success">{`+ ${evRow.wordDiff.added.join(', ')}`}</Lozenge>
+                                ) : null}
+                              </Inline>
+                            )}
+                          </Stack>
                         ) : null}
                       </Stack>
                     </Box>
                   ))
                 )}
               </Stack>
+
+              {hasPolarityFlip ? (
+                <SectionMessage appearance="warning" title="Requirement negation / polarity flip detected">
+                  <Text size="small">
+                    Wording between the prior baseline and current requirement flipped negation keywords (e.g. excluded/included, supported/not supported). Inspect carefully before shipping.
+                  </Text>
+                </SectionMessage>
+              ) : null}
+
+              {risk ? (
+                <SectionMessage appearance={risk.appearance} title="Business impact">
+                  <Stack space="space.050">
+                    <Text>{risk.text}</Text>
+                    {exposure ? <Text weight="semibold">{exposure}</Text> : null}
+                  </Stack>
+                </SectionMessage>
+              ) : exposure ? (
+                <SectionMessage appearance="information" title="Quantitative impact">
+                  <Text>{exposure}</Text>
+                </SectionMessage>
+              ) : null}
+
+              {finding.workItemSummary || finding.workItemStatus || finding.workItemAssignee ? (
+                <Box xcss={cardBoxStyle}>
+                  <Stack space="space.075">
+                    {finding.workItemSummary ? (
+                      <Text weight="semibold">
+                        {`${finding.workItemKey ? `${finding.workItemKey}: ` : ''}${finding.workItemSummary}`}
+                      </Text>
+                    ) : null}
+                    <Inline space="space.100" alignBlock="center" shouldWrap>
+                      {finding.workItemStatus ? (
+                        <Lozenge
+                          appearance={
+                            finding.workItemStatusCategory === 'done' || /done|closed|resolved|已完成|已結案|已關閉/i.test(finding.workItemStatus)
+                              ? 'success'
+                              : 'inprogress'
+                          }
+                        >
+                          {finding.workItemStatus}
+                        </Lozenge>
+                      ) : null}
+                      {finding.workItemAssignee ? (
+                        <Text size="small" color="color.text.subtle">
+                          {`Assignee: ${finding.workItemAssignee}`}
+                        </Text>
+                      ) : null}
+                    </Inline>
+                  </Stack>
+                </Box>
+              ) : null}
+
+              {finding.note ? (
+                <SectionMessage appearance="information" title="Acknowledgement note">
+                  <Stack space="space.025">
+                    <Text>{finding.note}</Text>
+                    {finding.expiresAt ? (
+                      <Text size="small" color="color.text.subtle">
+                        {`Expires: ${String(finding.expiresAt).slice(0, 10)}`}
+                      </Text>
+                    ) : null}
+                  </Stack>
+                </SectionMessage>
+              ) : null}
             </Stack>
           </ModalBody>
           <ModalFooter>

@@ -8,14 +8,12 @@ import ForgeReconciler, {
   Button,
   ButtonGroup,
   Checkbox,
-  CodeBlock,
   DatePicker,
   DynamicTable,
   Form,
   Grid,
   Heading,
   HorizontalStackBarChart,
-  Icon,
   Inline,
   Label,
   Link,
@@ -58,12 +56,9 @@ import {
   filterFindings,
   findingStatusAppearance,
   findingStatusLabel,
-  formatAuditCsv,
-  formatAuditMarkdown,
   formatAuthor,
   formatFieldName,
   formatRuleLabel,
-  formatSlackDigest,
   formatTimestamp,
   groupFindingsByRequirement,
   groupFindingsByWorkItem,
@@ -86,6 +81,8 @@ import { DiffDetailModal } from './DiffDetailModal.jsx';
 import { EvidenceCell } from './issueTrace.jsx';
 import { SpotlightBanner } from './SpotlightBanner.jsx';
 import { BulkActionBar } from './BulkActionBar.jsx';
+import { OnboardingHero } from './OnboardingHero.jsx';
+import { ExportAuditModal } from './ExportAuditModal.jsx';
 
 /** Max loadDemo calls per click while the backend reports partial progress. */
 const DEMO_MAX_ROUNDS = 5;
@@ -163,15 +160,6 @@ const dangerCardStyle = xcss({
   borderWidth: 'border.width',
   borderRadius: 'radius.medium',
   padding: 'space.200',
-});
-
-const heroCardStyle = xcss({
-  backgroundColor: 'elevation.surface.raised',
-  borderColor: 'color.border',
-  borderStyle: 'solid',
-  borderWidth: 'border.width',
-  borderRadius: 'radius.medium',
-  padding: 'space.300',
 });
 
 const checklistBoxStyle = xcss({
@@ -989,6 +977,39 @@ function ProjectPageApp() {
     }
   };
 
+  const isPreviewMode = Boolean(previewData);
+  const activeFindings = isPreviewMode
+    ? previewData.findings
+    : Array.isArray(overview?.findings)
+      ? overview.findings
+      : [];
+  const currentAccountId = context?.accountId || '';
+  const hasNarrowingFilters =
+    Boolean(searchQuery.trim()) ||
+    (severityFilter?.value || 'all') !== 'all' ||
+    (packFilter?.value || 'all') !== 'all' ||
+    Boolean(reqIdFilter) ||
+    myItemsOnly ||
+    hideToDo;
+  const filteredFindings = filterFindings(activeFindings, {
+    query: searchQuery,
+    severity: severityFilter?.value || 'all',
+    status: statusFilter?.value || 'all',
+    pack: packFilter?.value || 'all',
+    requirementId: reqIdFilter,
+    assigneeAccountId: myItemsOnly && currentAccountId ? currentAccountId : '',
+    hideToDo,
+  });
+  const visibleIdsSignature = filteredFindings.map((f) => f?.id).filter(Boolean).join('|');
+  useEffect(() => {
+    const visibleSet = new Set(visibleIdsSignature ? visibleIdsSignature.split('|') : []);
+    setSelectedFindingIds((prev) => {
+      if (!prev.length) return prev;
+      const next = prev.filter((id) => visibleSet.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [visibleIdsSignature]);
+
   if (!context) {
     return (
       <Box xcss={pageStyle}>
@@ -1010,7 +1031,6 @@ function ProjectPageApp() {
     );
   }
 
-  const isPreviewMode = Boolean(previewData);
   const perms = overview?.permissions || null;
   const canAdminister = perms ? Boolean(perms.administerProject) : false;
   const canEditIssues = perms ? Boolean(perms.editIssues) : false;
@@ -1031,33 +1051,9 @@ function ProjectPageApp() {
     onboarding.hasScan ||
     onboarding.sourcesConfigured ||
     (Array.isArray(overview?.findings) && overview.findings.length > 0);
-  const activeFindings = isPreviewMode
-    ? previewData.findings
-    : Array.isArray(overview?.findings)
-      ? overview.findings
-      : [];
 
   // The onboarding hero is only shown for a successfully loaded, never-scanned project (not after a load error).
   const isEmptyState = !loading && Boolean(overview) && !isPreviewMode && activeFindings.length === 0 && !onboarding.hasScan;
-
-  const currentAccountId = context?.accountId || '';
-  const hasNarrowingFilters =
-    Boolean(searchQuery.trim()) ||
-    (severityFilter?.value || 'all') !== 'all' ||
-    (packFilter?.value || 'all') !== 'all' ||
-    Boolean(reqIdFilter) ||
-    myItemsOnly ||
-    hideToDo;
-
-  const filteredFindings = filterFindings(activeFindings, {
-    query: searchQuery,
-    severity: severityFilter?.value || 'all',
-    status: statusFilter?.value || 'all',
-    pack: packFilter?.value || 'all',
-    requirementId: reqIdFilter,
-    assigneeAccountId: myItemsOnly && currentAccountId ? currentAccountId : '',
-    hideToDo,
-  });
 
   const hasActiveFilters = hasNarrowingFilters || ((statusFilter?.value || 'all') !== 'all' && filteredFindings.length < activeFindings.length);
 
@@ -1246,7 +1242,13 @@ function ProjectPageApp() {
                       {finding.workItemKey}
                     </Link>
                     {finding.workItemStatus ? (
-                      <Lozenge appearance={/done|closed|resolved/i.test(finding.workItemStatus) ? 'success' : 'inprogress'}>
+                      <Lozenge
+                        appearance={
+                          finding.workItemStatusCategory === 'done' || /done|closed|resolved|已完成|已結案|已關閉/i.test(finding.workItemStatus)
+                            ? 'success'
+                            : 'inprogress'
+                        }
+                      >
                         {finding.workItemStatus}
                       </Lozenge>
                     ) : null}
@@ -1384,10 +1386,34 @@ function ProjectPageApp() {
                     <Stack space="space.050">
                       {group.findings.map((sub) => (
                         <Inline key={`sub-${sub.id}`} space="space.075" alignBlock="center" shouldWrap>
+                          <Checkbox
+                            name={`sel-sub-${sub.id}`}
+                            label=""
+                            isChecked={selectedFindingIds.includes(sub.id)}
+                            onChange={() => toggleFindingSelection(sub.id)}
+                          />
                           <Lozenge appearance={severityAppearance(sub.severity)}>{severityLabel(sub.severity)}</Lozenge>
                           <Text size="small">{sub.title}</Text>
                           <Button appearance="subtle" spacing="compact" onClick={() => setDetailFinding(sub)}>
                             Diff
+                          </Button>
+                          {!sub.fixIssueKey && sub.ruleId !== 'ORPHAN_WORK_ITEM' ? (
+                            <Button
+                              appearance="subtle"
+                              spacing="compact"
+                              isDisabled={isPreviewMode || !canCreateIssues}
+                              onClick={() => openFixModal(sub)}
+                            >
+                              Create fix
+                            </Button>
+                          ) : null}
+                          <Button
+                            appearance="subtle"
+                            spacing="compact"
+                            isDisabled={isPreviewMode || !canEditIssues}
+                            onClick={() => openAckModal(sub)}
+                          >
+                            {sub.note ? 'Edit note' : 'Ack'}
                           </Button>
                         </Inline>
                       ))}
@@ -1541,7 +1567,13 @@ function ProjectPageApp() {
                               <Text weight="semibold">{group.requirementId}</Text>
                             )}
                             {f.workItemStatus ? (
-                              <Lozenge appearance={/done|closed|resolved/i.test(f.workItemStatus) ? 'success' : 'inprogress'}>
+                              <Lozenge
+                                appearance={
+                                  f.workItemStatusCategory === 'done' || /done|closed|resolved|已完成|已結案|已關閉/i.test(f.workItemStatus)
+                                    ? 'success'
+                                    : 'inprogress'
+                                }
+                              >
                                 {f.workItemStatus}
                               </Lozenge>
                             ) : null}
@@ -2089,100 +2121,13 @@ function ProjectPageApp() {
             {/* Empty-state hero when there are no findings and no scan */}
             {isEmptyState ? (
               <Stack space="space.250">
-                <Box xcss={heroCardStyle}>
-                  <Stack space="space.250">
-                    <Stack space="space.100">
-                      <Heading size="xlarge">See where work drifted from the brief</Heading>
-                      <Text>
-                        Briefs, specs and approved terms change after work starts. Drift Ledger compares each Jira work
-                        item with the requirement it was built against (in Confluence or Notion) and shows what changed,
-                        who changed it and when, before it reaches launch.
-                      </Text>
-                      <Inline space="space.150" alignBlock="center" shouldWrap>
-                        <Button
-                          appearance="primary"
-                          isDisabled={heroPreviewLoading || scanning}
-                          onClick={handleQuickDemoPreview}
-                        >
-                          {heroPreviewLoading ? 'Loading demo preview...' : 'Load demo (preview)'}
-                        </Button>
-                        <Button appearance="subtle" isDisabled={heroPreviewLoading || scanning} onClick={openDemoModal}>
-                          Demo options
-                        </Button>
-                        {heroPreviewLoading ? <Spinner size="small" /> : null}
-                      </Inline>
-                    </Stack>
-
-                    {/* 3-step onboarding checklist */}
-                    <Box xcss={checklistBoxStyle}>
-                      <Stack space="space.150">
-                        <Text weight="semibold">Get started with Drift Ledger</Text>
-
-                        <Inline space="space.100" alignBlock="start">
-                          <Icon glyph="status-success" color="color.icon.success" size="small" label="Completed" />
-                          <Stack space="space.025">
-                            <Inline space="space.075" alignBlock="center" shouldWrap>
-                              <Text weight="semibold">1. Add Drift Ledger to the project navigation</Text>
-                              <Lozenge appearance="success">Ready</Lozenge>
-                            </Inline>
-                            <Text size="small" color="color.text.subtle">
-                              Drift Ledger is enabled in this Jira project&apos;s navigation sidebar for your team.
-                            </Text>
-                          </Stack>
-                        </Inline>
-
-                        <Inline space="space.100" alignBlock="start">
-                          <Icon
-                            glyph={onboarding.sourcesConfigured ? 'status-success' : 'check-circle-unchecked'}
-                            color={onboarding.sourcesConfigured ? 'color.icon.success' : 'color.icon.subtle'}
-                            size="small"
-                            label={onboarding.sourcesConfigured ? 'Completed' : 'Pending'}
-                          />
-                          <Stack space="space.025">
-                            <Inline space="space.075" alignBlock="center" shouldWrap>
-                              <Text weight="semibold">2. Connect a source</Text>
-                              <Lozenge appearance={onboarding.sourcesConfigured ? 'success' : 'default'}>
-                                {onboarding.sourcesConfigured ? 'Done' : 'To do'}
-                              </Lozenge>
-                              {onboarding.notionConfigured ? (
-                                <Lozenge appearance="success">Notion token configured</Lozenge>
-                              ) : null}
-                            </Inline>
-                            <Text size="small" color="color.text.subtle">
-                              Add Confluence page IDs or a Notion database ID under Settings below. To use Notion, a Jira
-                              admin first saves the Notion connection in{' '}
-                              <Link href="/jira/settings/apps" openNewTab>
-                                Jira settings &gt; Apps &gt; Drift Ledger settings
-                              </Link>
-                              .
-                            </Text>
-                          </Stack>
-                        </Inline>
-
-                        <Inline space="space.100" alignBlock="start">
-                          <Icon
-                            glyph={onboarding.hasScan ? 'status-success' : 'check-circle-unchecked'}
-                            color={onboarding.hasScan ? 'color.icon.success' : 'color.icon.subtle'}
-                            size="small"
-                            label={onboarding.hasScan ? 'Completed' : 'Pending'}
-                          />
-                          <Stack space="space.025">
-                            <Inline space="space.075" alignBlock="center" shouldWrap>
-                              <Text weight="semibold">3. Run scan</Text>
-                              <Lozenge appearance={onboarding.hasScan ? 'success' : 'default'}>
-                                {onboarding.hasScan ? 'Done' : 'To do'}
-                              </Lozenge>
-                            </Inline>
-                            <Text size="small" color="color.text.subtle">
-                              Click Run scan above. Drift Ledger checks every work item against its requirement and records
-                              your first Drift Score.
-                            </Text>
-                          </Stack>
-                        </Inline>
-                      </Stack>
-                    </Box>
-                  </Stack>
-                </Box>
+                <OnboardingHero
+                  onboarding={onboarding}
+                  heroPreviewLoading={heroPreviewLoading}
+                  scanning={scanning}
+                  onQuickDemoPreview={handleQuickDemoPreview}
+                  onOpenDemoModal={openDemoModal}
+                />
                 {overview ? <Box xcss={cardStyle}>{renderSettingsAndDemo()}</Box> : null}
               </Stack>
             ) : (
@@ -2987,83 +2932,21 @@ function ProjectPageApp() {
       />
 
       {/* Audit Report Export Modal (Markdown / Slack / CSV / SOC 2 JSON Bundle) */}
-      <ModalTransition>
-        {auditModalOpen ? (
-          <Modal onClose={() => setAuditModalOpen(false)} width="x-large">
-            <ModalHeader>
-              <ModalTitle>{`Audit report export — ${projectKey || ''}`}</ModalTitle>
-            </ModalHeader>
-            <ModalBody>
-              <Stack space="space.150">
-                <Inline spread="space-between" alignBlock="center" shouldWrap>
-                  <Inline space="space.075" alignBlock="center" shouldWrap>
-                    <Button
-                      appearance={auditFormat === 'markdown' ? 'primary' : 'default'}
-                      onClick={() => handleSelectAuditFormat('markdown')}
-                    >
-                      Executive Markdown
-                    </Button>
-                    <Button
-                      appearance={auditFormat === 'slack' ? 'primary' : 'default'}
-                      onClick={() => handleSelectAuditFormat('slack')}
-                    >
-                      Slack / Team Digest
-                    </Button>
-                    <Button
-                      appearance={auditFormat === 'csv' ? 'primary' : 'default'}
-                      onClick={() => handleSelectAuditFormat('csv')}
-                    >
-                      Spreadsheet (CSV)
-                    </Button>
-                    <Button
-                      appearance={auditFormat === 'json' ? 'primary' : 'default'}
-                      onClick={() => handleSelectAuditFormat('json')}
-                    >
-                      SOC 2 JSON Bundle
-                    </Button>
-                  </Inline>
-                  <Text size="small" color="color.text.subtle">
-                    {hasActiveFilters
-                      ? `Partial filtered export: ${filteredFindings.length} of ${activeFindings.length} finding(s)`
-                      : `Exporting all ${activeFindings.length} finding(s)`}
-                  </Text>
-                </Inline>
-                {auditBundleLoading && auditFormat === 'json' ? (
-                  <Inline space="space.100" alignBlock="center">
-                    <Spinner size="small" />
-                    <Text size="small">Building verifiable audit bundle...</Text>
-                  </Inline>
-                ) : (
-                  <CodeBlock
-                    language={auditFormat === 'json' ? 'json' : auditFormat === 'markdown' ? 'markdown' : 'text'}
-                    text={
-                      auditFormat === 'json'
-                        ? auditBundleText || '{}'
-                        : auditFormat === 'slack'
-                          ? formatSlackDigest({ projectKey, findings: filteredFindings, score: rawScore })
-                          : auditFormat === 'csv'
-                            ? formatAuditCsv(filteredFindings)
-                            : formatAuditMarkdown({
-                                projectKey,
-                                score: rawScore,
-                                lastScanAt: overview?.lastScanAt,
-                                findings: filteredFindings,
-                                ledgerIntegrity: overview?.ledgerIntegrity,
-                                filtered: hasActiveFilters,
-                              })
-                    }
-                  />
-                )}
-              </Stack>
-            </ModalBody>
-            <ModalFooter>
-              <Button appearance="primary" onClick={() => setAuditModalOpen(false)}>
-                Done
-              </Button>
-            </ModalFooter>
-          </Modal>
-        ) : null}
-      </ModalTransition>
+      <ExportAuditModal
+        open={auditModalOpen}
+        projectKey={projectKey}
+        auditFormat={auditFormat}
+        onSelectFormat={handleSelectAuditFormat}
+        onClose={() => setAuditModalOpen(false)}
+        hasActiveFilters={hasActiveFilters}
+        filteredFindings={filteredFindings}
+        activeFindings={activeFindings}
+        rawScore={rawScore}
+        lastScanAt={overview?.lastScanAt}
+        ledgerIntegrity={overview?.ledgerIntegrity}
+        auditBundleLoading={auditBundleLoading}
+        auditBundleText={auditBundleText}
+      />
 
       {/* Clear All Project Data Modal */}
       <ModalTransition>

@@ -25,6 +25,8 @@ module.exports = {
   linkRequirement: actions.linkRequirement,
   createFixTask: actions.createFixTask,
   acknowledgeDrift: actions.acknowledgeDrift,
+  portfolioSummary: actions.portfolioSummary,
+  runScan: actions.runScan,
   scheduledScan,
   onIssueUpdated,
 };

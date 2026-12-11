@@ -491,7 +491,11 @@ function createService(deps = {}) {
           warnings.push(`Confluence page ${pageId}: table exceeded 500-row cap; trailing rows were omitted.`);
         }
         if (val && Array.isArray(val.parseWarnings) && val.parseWarnings.length) {
-          warnings.push(`Confluence page ${pageId}: skipped ${val.parseWarnings.length} invalid row(s) (${sanitizeMessage(val.parseWarnings[0])}).`);
+          if (/^Detected \d+ table/i.test(val.parseWarnings[0])) {
+            warnings.push(sanitizeMessage(val.parseWarnings[0]));
+          } else {
+            warnings.push(`Confluence page ${pageId}: skipped ${val.parseWarnings.length} invalid row(s) (${sanitizeMessage(val.parseWarnings[0])}).`);
+          }
         }
         if (val && Array.isArray(val.warnings)) {
           for (const w of val.warnings) warnings.push(`Confluence page ${pageId}: ${sanitizeMessage(w)}`);
@@ -610,18 +614,36 @@ function createService(deps = {}) {
         .sort((a, b) => index.seen[b] - index.seen[a] || (a < b ? -1 : 1)); // most recently seen first
       const room = Math.max(0, MAX_INDEX_IDS - current.size);
       const stale = others.filter((id, i) => i >= room || scan - index.seen[id] > PRUNE_AFTER_SCANS);
-      await mapLimit(stale, HISTORY_CONCURRENCY, (id) => store.deleteReqHistory(projectKey, id));
+      if (typeof store.deleteReqHistoriesBatch === 'function') {
+        await store.deleteReqHistoriesBatch(projectKey, stale);
+      } else {
+        await mapLimit(stale, HISTORY_CONCURRENCY, (id) => store.deleteReqHistory(projectKey, id));
+      }
       const next = { ...index.seen };
       for (const id of stale) delete next[id];
       for (const id of current) next[id] = scan;
       await store.setReqHistIndex(projectKey, { v: 2, scan, seen: next });
     }
-    const observed = await mapLimit(tracked, HISTORY_CONCURRENCY, async (r) => {
-      const stored = await store.getReqHistory(projectKey, r.id);
-      const obs = observeVersion(stored, r, now);
-      if (obs.changed && persist) await store.setReqHistory(projectKey, r.id, obs.history);
-      return withObservedVersion(r, obs.history);
-    });
+    let observed;
+    if (typeof store.getReqHistoriesBatch === 'function' && typeof store.setReqHistoriesBatch === 'function') {
+      const existingMap = await store.getReqHistoriesBatch(projectKey, tracked.map((r) => r.id));
+      const changedMap = new Map();
+      observed = tracked.map((r) => {
+        const obs = observeVersion(existingMap.get(r.id) || null, r, now);
+        if (obs.changed && persist) changedMap.set(r.id, obs.history);
+        return withObservedVersion(r, obs.history);
+      });
+      if (persist && changedMap.size > 0) {
+        await store.setReqHistoriesBatch(projectKey, changedMap);
+      }
+    } else {
+      observed = await mapLimit(tracked, HISTORY_CONCURRENCY, async (r) => {
+        const stored = await store.getReqHistory(projectKey, r.id);
+        const obs = observeVersion(stored, r, now);
+        if (obs.changed && persist) await store.setReqHistory(projectKey, r.id, obs.history);
+        return withObservedVersion(r, obs.history);
+      });
+    }
     return { requirements: [...observed, ...unique.slice(MAX_TRACKED_REQS)], warnings };
   }
 
@@ -1230,8 +1252,11 @@ function createService(deps = {}) {
     let timedOut = false;
     let lastProcessed = null;
     const SCHEDULED_CONCURRENCY = 3;
+    const minRemainingMs = Math.min(4000, SCHEDULED_SAFETY_MARGIN_MS);
     for (let i = 0; i < ordered.length; i += SCHEDULED_CONCURRENCY) {
-      if (nowMs() - startedAt > Math.max(1000, SCHEDULED_BUDGET_MS - SCHEDULED_SAFETY_MARGIN_MS)) {
+      const elapsedMs = nowMs() - startedAt;
+      const remainingMs = SCHEDULED_BUDGET_MS - elapsedMs;
+      if (remainingMs < minRemainingMs || elapsedMs > Math.max(1000, SCHEDULED_BUDGET_MS - SCHEDULED_SAFETY_MARGIN_MS)) {
         timedOut = true;
         break;
       }
@@ -1649,21 +1674,46 @@ function createService(deps = {}) {
       throw new Error('Invalid expiry date (expected YYYY-MM-DD or ISO date)');
     }
     const hmacKey = await ensureSiteHmacKey(store);
-    const { entries: initEntries, state } = await ensureFindingInLedger(pk, fid, workItemKey, { by, hmacKey });
-    if (!state) return { ok: false, error: 'Finding not found or already resolved' };
-    const entries = initEntries || (await store.readLedger(pk, { fresh: true }));
+    const now = clock();
+    const fastView = await readLedgerViewFast(pk, { hmacKey, now, fresh: true });
+    const state = fastView.state.get(fid);
+    let tracedFinding = null;
+    if ((!state || !state.finding) && workItemKey) {
+      const key = assertIssueKey(workItemKey);
+      if (projectKeyOf(key) === pk) {
+        const traceRes = await getIssueTrace({ issueKey: key });
+        tracedFinding = (traceRes.findings || []).find((f) => f.id === fid) || null;
+      }
+    }
+    if ((!state || !state.finding) && !tracedFinding) {
+      return { ok: false, error: 'Finding not found or already resolved' };
+    }
+    if (state && state.status === 'resolved') {
+      return { ok: false, error: 'Finding not found or already resolved' };
+    }
+    const entries = fastView.entries || (await store.readLedger(pk, { fresh: true }));
     const cleanNote = note === undefined ? undefined : note === null ? null : String(note).slice(0, 500);
     const ackNow = clock();
+    // Single-append commit: if the finding was discovered on an unscanned project trace, chain OPENED + ACKNOWLEDGED atomically.
     const buildAck = (curEntries) => {
-      const st = engine.replay(curEntries, { now: ackNow }).get(fid);
+      let working = curEntries;
+      const openBatch = [];
+      let st = engine.replay(working, { now: ackNow }).get(fid);
+      if ((!st || !st.finding) && tracedFinding) {
+        const opened = engine.openSingleFinding(working, tracedFinding, { by: by || 'drift-ledger', note: 'opened from issue trace', now: ackNow, hmacKey });
+        openBatch.push(...opened);
+        working = [...working, ...opened];
+        st = engine.replay(working, { now: ackNow }).get(fid);
+      }
       if (!st || st.status === 'resolved') return [];
-      return engine.acknowledge(curEntries, fid, { by, note: cleanNote, now: ackNow, expiresAt, reasonCode, hmacKey });
+      const ackBatch = engine.acknowledge(working, fid, { by, note: cleanNote, now: ackNow, expiresAt, reasonCode, hmacKey });
+      return [...openBatch, ...ackBatch];
     };
     const add = buildAck(entries);
     if (!add.length) return { ok: false, error: 'Finding not found or already resolved' };
     const updated = await store.appendLedger(pk, add, entries, { hmacKey, rebase: buildAck });
     await persistLedgerSnapshot(pk, updated, { hmacKey, now: ackNow });
-    const targetItemKey = state.finding && state.finding.workItemKey;
+    const targetItemKey = (state && state.finding && state.finding.workItemKey) || (tracedFinding && tracedFinding.workItemKey) || null;
     const config = await getConfig(pk);
     if (targetItemKey) {
       await syncIssueDriftStatuses(pk, [targetItemKey], updated, config, { background: false });
@@ -2347,6 +2397,26 @@ function createService(deps = {}) {
       return { issueKey: existingKey, linkedTo: state.finding.workItemKey || null, alreadyExisted: true, linked: true };
     }
     const f = state.finding;
+    // Intent-first Jira dedup check before issue creation to stop double-click/concurrent duplicate fix tasks.
+    if (typeof jira().findExistingFixTask === 'function') {
+      const existingRemote = await jira().findExistingFixTask(pk, f.id).catch(() => null);
+      if (existingRemote && existingRemote.key) {
+        const hmacKey = await ensureSiteHmacKey(store);
+        const fixNow = clock();
+        const latestEntries = await store.readLedger(pk, { fresh: true });
+        const buildFixRecord = (curEntries) => {
+          const st = engine.replay(curEntries, { now: fixNow }).get(fid);
+          if (!st || st.status === 'resolved' || st.fixIssueKey) return [];
+          return engine.recordFixTask(curEntries, f.id, { fixIssueKey: existingRemote.key, by, note: `Fix task ${existingRemote.key} recorded`, now: fixNow, hmacKey });
+        };
+        const add = buildFixRecord(latestEntries);
+        if (add.length) {
+          const updatedLedger = await store.appendLedger(pk, add, latestEntries, { hmacKey, rebase: buildFixRecord });
+          await persistLedgerSnapshot(pk, updatedLedger, { hmacKey, now: fixNow });
+        }
+        return { issueKey: existingRemote.key, linkedTo: f.workItemKey || null, alreadyExisted: true, linked: true };
+      }
+    }
     const notionUrls = [...new Set((f.evidence || []).map((e) => (e && typeof e.url === 'string' && NOTION_URL_RE.test(e.url) ? e.url : null)).filter(Boolean))];
     const linkFooter = notionUrls.length ? `\n\nSource brief: ${notionUrls.join(' ')}` : '';
     const issueKey = await jira().createIssue({
@@ -2407,7 +2477,7 @@ function createService(deps = {}) {
     if (!ov.lastScanAt) {
       const config = await getConfig(pk);
       const { requirements, warnings } = await cachedRequirements(pk);
-      const workItems = await timings.track('jira', jira().searchProjectIssues(pk));
+      const workItems = await timings.track('jira', jira().searchProjectIssues(pk, { twoPhase: true }));
       const { findings, summary } = engine.scan({
         requirements,
         workItems,
@@ -2735,6 +2805,19 @@ function createService(deps = {}) {
     };
   }
 
+  async function previewRunScan({ projectKey }) {
+    const pk = await authorize(projectKey);
+    const [config, ov] = await Promise.all([getConfig(pk), getOverview({ projectKey: pk, skipPermissions: true })]);
+    return {
+      projectKey: pk,
+      confluencePageCount: Array.isArray(config.confluencePageIds) ? config.confluencePageIds.length : 0,
+      notionConfigured: configNotionDbIds(config).length > 0,
+      packs: config.packs || [],
+      lastScanAt: ov.lastScanAt || null,
+      currentOpenTotal: (ov.summary && ov.summary.total) || 0,
+    };
+  }
+
   return {
     getAdminSettings,
     saveNotionToken,
@@ -2767,6 +2850,7 @@ function createService(deps = {}) {
     getSiteAuditLog,
     previewLinkRequirement,
     previewAcknowledgeFinding,
+    previewRunScan,
     createFixTask,
     previewFixTask,
     listDrift,

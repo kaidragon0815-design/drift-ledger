@@ -225,9 +225,16 @@ async function acknowledgeDrift(payload, runtimeContext) {
     if (!findingId) return { ok: false, errorCode: 'MISSING_FINDING_ID', error: 'findingId is required.' };
     const projectKey = resolveProjectKey(payload);
     if (!projectKey) return NEED_PROJECT;
+    const rawItemKey = payload && typeof payload.workItemKey === 'string' && payload.workItemKey.trim()
+      ? assertIssueKey(payload.workItemKey.trim().toUpperCase())
+      : undefined;
+    if (rawItemKey && projectKeyOf(rawItemKey) !== projectKey) {
+      return { ok: false, errorCode: 'CONTEXT_MISMATCH', error: `workItemKey ${rawItemKey} does not match project ${projectKey}.` };
+    }
     const args = {
       projectKey,
       findingId,
+      ...(rawItemKey ? { workItemKey: rawItemKey } : {}),
       ...(typeof payload?.note === 'string' && payload.note.trim() ? { note: payload.note.trim().slice(0, 500) } : {}),
       ...(typeof payload?.expiresAt === 'string' && payload.expiresAt.trim() ? { expiresAt: payload.expiresAt.trim().slice(0, 40) } : {}),
     };
@@ -240,6 +247,38 @@ async function acknowledgeDrift(payload, runtimeContext) {
   });
 }
 
+async function portfolioSummary(payload) {
+  return safe('portfolioSummary', async (svc) =>
+    svc().getPortfolioSummary({
+      limit: payload && payload.limit,
+      offset: payload && payload.offset,
+    }),
+  );
+}
+
+async function runScan(payload, runtimeContext) {
+  return safe('runScan', async (svc) => {
+    const projectKey = resolveProjectKey(payload);
+    if (!projectKey) return NEED_PROJECT;
+    const s = svc();
+    if (!isConfirmed(payload)) {
+      const preview = typeof s.previewRunScan === 'function' ? await s.previewRunScan({ projectKey }) : { projectKey };
+      return confirmationRequest('run-scan', preview);
+    }
+    const ov = await s.runScan({ projectKey }, { by: accountId(payload, runtimeContext) });
+    return {
+      ok: true,
+      projectKey,
+      proofMode: 'deterministic',
+      lastScanAt: (ov && ov.lastScanAt) || null,
+      score: (ov && ov.score) || null,
+      summary: (ov && ov.summary) || null,
+      ledgerIntegrity: (ov && ov.ledgerIntegrity) || null,
+      warnings: (ov && ov.warnings) || [],
+    };
+  });
+}
+
 module.exports = {
   listDrift,
   explainDrift,
@@ -247,6 +286,8 @@ module.exports = {
   linkRequirement,
   createFixTask,
   acknowledgeDrift,
+  portfolioSummary,
+  runScan,
   resolveProjectKey,
   resolveIssueKey,
   isConfirmed,

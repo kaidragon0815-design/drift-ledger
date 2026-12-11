@@ -223,7 +223,7 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
 
   async function getLink(issueKey) {
     const key = assertIssueKey(issueKey);
-    const res = await asUser().requestJira(route`/rest/api/3/issue/${key}/properties/${LINK_PROPERTY}`, { headers: { Accept: 'application/json' } });
+    const res = await fetchWithRetry(() => asUser().requestJira(route`/rest/api/3/issue/${key}/properties/${LINK_PROPERTY}`, { headers: { Accept: 'application/json' } }));
     if (res.status === 404) return null;
     await ensureOk(res, `Read link of ${key}`);
     const json = await res.json();
@@ -238,7 +238,7 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
 
   async function deleteLinkProperty(issueKey) {
     const key = assertIssueKey(issueKey);
-    const res = await asUser().requestJira(route`/rest/api/3/issue/${key}/properties/${LINK_PROPERTY}`, { method: 'DELETE', headers: { Accept: 'application/json' } });
+    const res = await fetchWithRetry(() => asUser().requestJira(route`/rest/api/3/issue/${key}/properties/${LINK_PROPERTY}`, { method: 'DELETE', headers: { Accept: 'application/json' } }));
     if (res && (res.status === 204 || res.status === 404 || res.ok)) return true;
     await ensureOk(res, `Delete link property of ${key}`);
     return true;
@@ -253,7 +253,7 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
 
   async function deleteDriftStatus(issueKey) {
     const key = assertIssueKey(issueKey);
-    const res = await asUser().requestJira(route`/rest/api/3/issue/${key}/properties/${STATUS_PROPERTY}`, { method: 'DELETE', headers: { Accept: 'application/json' } });
+    const res = await fetchWithRetry(() => asUser().requestJira(route`/rest/api/3/issue/${key}/properties/${STATUS_PROPERTY}`, { method: 'DELETE', headers: { Accept: 'application/json' } }));
     if (res && (res.status === 204 || res.status === 404 || res.ok)) return true;
     await ensureOk(res, `Delete drift status of ${key}`);
     return true;
@@ -296,7 +296,7 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
    */
   async function canBrowseProject(projectKey) {
     const key = assertProjectKey(projectKey);
-    const res = await asUser().requestJira(route`/rest/api/3/project/${key}`, { method: 'GET', headers: { Accept: 'application/json' } });
+    const res = await fetchWithRetry(() => asUser().requestJira(route`/rest/api/3/project/${key}`, { method: 'GET', headers: { Accept: 'application/json' } }));
     if (res && res.ok) return true;
     if (res && (res.status === 401 || res.status === 403 || res.status === 404)) return false;
     await ensureOk(res, `Jira project ${key}`);
@@ -311,7 +311,7 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
   async function isJiraAdmin() {
     let res;
     try {
-      res = await asUser().requestJira(route`/rest/api/3/mypermissions?permissions=ADMINISTER`, { method: 'GET', headers: { Accept: 'application/json' } });
+      res = await fetchWithRetry(() => asUser().requestJira(route`/rest/api/3/mypermissions?permissions=ADMINISTER`, { method: 'GET', headers: { Accept: 'application/json' } }));
     } catch {
       return false;
     }
@@ -329,10 +329,12 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
     const key = assertProjectKey(projectKey);
     let res;
     try {
-      res = await asUser().requestJira(route`/rest/api/3/mypermissions?projectKey=${key}&permissions=ADMINISTER_PROJECTS,ADMINISTER`, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-      });
+      res = await fetchWithRetry(() =>
+        asUser().requestJira(route`/rest/api/3/mypermissions?projectKey=${key}&permissions=ADMINISTER_PROJECTS,ADMINISTER`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        }),
+      );
     } catch {
       return false;
     }
@@ -350,10 +352,12 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
     const key = assertProjectKey(projectKey);
     let res;
     try {
-      res = await asUser().requestJira(route`/rest/api/3/mypermissions?projectKey=${key}&permissions=EDIT_ISSUES,ADMINISTER_PROJECTS,ADMINISTER`, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-      });
+      res = await fetchWithRetry(() =>
+        asUser().requestJira(route`/rest/api/3/mypermissions?projectKey=${key}&permissions=EDIT_ISSUES,ADMINISTER_PROJECTS,ADMINISTER`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        }),
+      );
     } catch {
       return false;
     }
@@ -371,10 +375,12 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
     const key = assertProjectKey(projectKey);
     let res;
     try {
-      res = await asUser().requestJira(route`/rest/api/3/mypermissions?projectKey=${key}&permissions=CREATE_ISSUES,ADMINISTER_PROJECTS,ADMINISTER`, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-      });
+      res = await fetchWithRetry(() =>
+        asUser().requestJira(route`/rest/api/3/mypermissions?projectKey=${key}&permissions=CREATE_ISSUES,ADMINISTER_PROJECTS,ADMINISTER`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        }),
+      );
     } catch {
       return false;
     }
@@ -392,9 +398,11 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
     const key = assertProjectKey(projectKey);
     let res;
     try {
-      res = await asUser().requestJira(
-        route`/rest/api/3/mypermissions?projectKey=${key}&permissions=BROWSE_PROJECTS,ADMINISTER_PROJECTS,ADMINISTER,EDIT_ISSUES,CREATE_ISSUES,DELETE_ISSUES`,
-        { method: 'GET', headers: { Accept: 'application/json' } },
+      res = await fetchWithRetry(() =>
+        asUser().requestJira(
+          route`/rest/api/3/mypermissions?projectKey=${key}&permissions=BROWSE_PROJECTS,ADMINISTER_PROJECTS,ADMINISTER,EDIT_ISSUES,CREATE_ISSUES,DELETE_ISSUES`,
+          { method: 'GET', headers: { Accept: 'application/json' } },
+        ),
       );
     } catch {
       return null;
@@ -422,7 +430,9 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
     const key = assertProjectKey(projectKey);
     let res;
     try {
-      res = await asUser().requestJira(route`/rest/api/3/mypermissions?projectKey=${key}&permissions=DELETE_ISSUES`, { method: 'GET', headers: { Accept: 'application/json' } });
+      res = await fetchWithRetry(() =>
+        asUser().requestJira(route`/rest/api/3/mypermissions?projectKey=${key}&permissions=DELETE_ISSUES`, { method: 'GET', headers: { Accept: 'application/json' } }),
+      );
     } catch {
       return false;
     }
@@ -438,12 +448,37 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
    */
   async function deleteIssue(issueKey) {
     const key = assertIssueKey(issueKey);
-    const res = await asUser().requestJira(route`/rest/api/3/issue/${key}`, { method: 'DELETE', headers: { Accept: 'application/json' } });
+    const res = await fetchWithRetry(() => asUser().requestJira(route`/rest/api/3/issue/${key}`, { method: 'DELETE', headers: { Accept: 'application/json' } }));
     if (res && (res.status === 204 || res.ok)) return 'deleted';
     if (res && res.status === 404) return 'missing';
     if (res && (res.status === 401 || res.status === 403)) return 'forbidden';
     await ensureOk(res, `Delete ${key}`);
     return 'deleted';
+  }
+
+  /** Intent-first deduplication query for existing drift fix tasks before creating a Jira issue. */
+  async function findExistingFixTask(projectKey, findingId) {
+    const key = assertProjectKey(projectKey);
+    const cleanFid = String(findingId || '').replace(/[^A-Za-z0-9-]/g, '');
+    if (!cleanFid) return null;
+    try {
+      const json = await requestJson(
+        route`/rest/api/3/search/jql`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            jql: `project = "${key}" AND labels = "drift-ledger-fix" AND text ~ "${cleanFid}" ORDER BY created DESC`,
+            fields: ['summary', 'status'],
+            maxResults: 1,
+          }),
+        },
+        `Check existing fix task for ${cleanFid}`,
+      );
+      const first = json && Array.isArray(json.issues) ? json.issues[0] : null;
+      return first && first.key ? { key: first.key, summary: (first.fields && first.fields.summary) || '' } : null;
+    } catch {
+      return null;
+    }
   }
 
   /** Create an issue and return its key. Optional dueDate (YYYY-MM-DD) & assigneeAccountId are forwarded when provided. */
@@ -536,6 +571,7 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
     deleteDriftStatus,
     syncDriftLabels,
     createIssue,
+    findExistingFixTask,
     addIssueComment,
     getMyself,
     linkIssues,

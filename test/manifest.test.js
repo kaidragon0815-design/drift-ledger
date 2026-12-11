@@ -34,7 +34,7 @@ test('manifest declares the required app settings', () => {
 
 test('manifest declares modules, actions, functions and resources', () => {
   for (const s of ['jira:projectPage:', 'jira:issuePanel:', 'rovo:agent:', 'rovo:mcp:', 'action:', 'function:', 'resources:']) assert.ok(manifest.includes(s), s);
-  for (const k of ['list-drift', 'explain-drift', 'trace-issue', 'link-requirement', 'create-fix-task']) assert.ok(manifest.includes(`- key: ${k}\n`), k);
+  for (const k of ['list-drift', 'explain-drift', 'trace-issue', 'portfolio-summary', 'link-requirement', 'create-fix-task', 'acknowledge-drift', 'run-scan']) assert.ok(manifest.includes(`- key: ${k}\n`), k);
   assert.match(manifest, /key: drift-ledger-mcp\n\s+name: Drift Ledger MCP/);
   assert.match(manifest, /key: drift-ledger-agent\n\s+name: Drift Ledger\n/);
   assert.ok(manifest.includes('prompt: resource:agent;prompt.txt'));
@@ -52,7 +52,7 @@ test('manifest declares modules, actions, functions and resources', () => {
 test('mcp exposes only GET actions', () => {
   const mcp = manifest.split('rovo:mcp:')[1].split('action:')[0];
   const tools = [...mcp.matchAll(/^\s+- ([a-z-]+)$/gm)].map((m) => m[1]);
-  assert.deepEqual(tools, ['list-drift', 'explain-drift', 'trace-issue']);
+  assert.deepEqual(tools, ['list-drift', 'explain-drift', 'trace-issue', 'portfolio-summary']);
   const actionsSection = manifest.split('\n  action:')[1].split('\n  function:')[0];
   for (const t of tools) {
     const block = actionsSection.split(`- key: ${t}\n`)[1].split('- key:')[0];

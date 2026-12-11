@@ -8,7 +8,7 @@ const { makeFinding, normalizeValue, valuesEqual, displayValue } = require('../m
 const { linkedPairs, severityFor, fieldChange, isSet } = require('../context');
 
 const RULE_ID = 'UNAPPROVED_PROOF_IN_PRODUCTION';
-const UNAPPROVED_PROOF_RE = /^(none|n\/a|na|tbd|pending|draft|unapproved|-|打樣中|待客戶回簽|待確認|未核准|草稿|送簽中)$/i;
+const UNAPPROVED_PROOF_RE = /^(?:none|n\/a|na|tbd|pending|draft|unapproved|-+|—+|–+|－+|打樣中|待客戶回簽|待確認|未核准|草稿|送簽中)(?:\s*[(（][^()（）]{0,40}[)）])?$/i;
 
 /** Item in production (in progress) or done references a proof version that is missing or not the approved one. */
 function unapprovedProofInProduction(ctx) {

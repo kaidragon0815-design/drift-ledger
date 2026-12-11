@@ -11,14 +11,34 @@ const { linkedPairs, packFor, severityFor, fieldChange, isSet, toCamelKey, isFut
 
 const hasOwn = (obj, k) => Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, k);
 
+const FILE_PLACEHOLDER_RE = /^(?:none|n\/a|na|nil|null|tbd|pending|待補|待定|無|未定|無附件|-+|—+|–+|－+)(?:\s*[(（][^()（）]{0,40}[)）])?(?:\s*[/／]\s*(?:n\/a|tbd|待補|待定|無|pending))?$/i;
+const VERSION_TOKEN_RE = /^(?:v|ver|rev)\.?\s*\d+(?:\.\d+){1,3}$/i;
+const DELIVERABLE_EXTS = new Set([
+  'pdf', 'ai', 'eps', 'psd', 'svg', 'png', 'jpg', 'jpeg', 'tif', 'tiff', 'webp',
+  'step', 'stp', 'igs', 'iges', 'dwg', 'dxf', 'sldprt', 'sldasm', 'stl', '3mf', 'obj', 'prt', 'x_t',
+  'zip', 'rar', '7z', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
+]);
+
+function isPlaceholderFileValue(val) {
+  const s = String(val == null ? '' : val).trim();
+  if (!s) return true;
+  if (/^[(（]\s*(?:tbd|n\/a|na|none|pending|待補|待定|無)\s*[)）]$/i.test(s)) return true;
+  return FILE_PLACEHOLDER_RE.test(s) || VERSION_TOKEN_RE.test(s);
+}
+
 function isFileField(fieldKey, val) {
   if (!fieldKey || typeof fieldKey !== 'string') return false;
   if (!/(file|attachment|dieline|cad|圖檔|附件)$/i.test(fieldKey)) return false;
   const list = Array.isArray(val) ? val : [val];
-  return list.some((v) => typeof v === 'string' && (/\.[a-z0-9]{1,8}(?:$|\?)/i.test(v) || /\//.test(v)));
+  return list.some((v) => {
+    if (typeof v !== 'string') return false;
+    const s = v.trim();
+    if (!s || isPlaceholderFileValue(s)) return false;
+    return /\.[a-z][a-z0-9]{0,7}(?:$|\?)/i.test(s) || /[a-z0-9_-]+\/[a-z0-9_.-]+/i.test(s);
+  });
 }
 
-const REJECTED_FILE_TOKEN_RE = /(?:^|[-_.\s])(draft|wip|temp|old|rejected|unapproved)(?:$|[-_.\s])/i;
+const REJECTED_FILE_TOKEN_RE = /(?:^|[-_.\s])(draft|wip|temp|old|rejected|unapproved)(?:$|[-_.\s])|(?:草稿|舊版|作廢|退回|待確認|打樣中|未核准|暫存|測試版)/i;
 
 function normFileBase(val) {
   return String(val || '')
@@ -52,7 +72,10 @@ function fileMatchesExpected(attBase, expectedBase) {
   if (attBase === expectedBase) return true;
   const expExt = fileExt(expectedBase);
   const attExt = fileExt(attBase);
-  if (!expExt) return fileStem(attBase) === fileStem(expectedBase);
+  if (!expExt) {
+    if (fileStem(attBase) !== fileStem(expectedBase)) return false;
+    return !attExt || DELIVERABLE_EXTS.has(attExt);
+  }
   if (fileStem(attBase) !== fileStem(expectedBase)) return false;
   if (attExt === expExt) return true;
   return EQUIVALENT_EXT_GROUPS.some((grp) => grp.has(expExt) && grp.has(attExt));
@@ -184,6 +207,8 @@ function keyFieldMismatch(ctx) {
     const checks = [];
     for (const field of keyFields) {
       if (field === 'dueDate' || field === (pack.ownerField || '') || skipFields.has(field)) continue;
+      // Avoid duplicate finding with UNAPPROVED_PROOF_IN_PRODUCTION on started/done print-proof items.
+      if (req.pack === 'print-proof' && field === 'approvedProofVersion' && item.statusCategory !== 'new') continue;
       // Skip only when the field is absent on BOTH sides; a missing side compares as null (added/removed field).
       if (!hasOwn(req.fields, field) && !hasOwn(snapFields, field)) continue;
       const expected = hasOwn(req.fields, field) ? req.fields[field] : null;
@@ -208,7 +233,7 @@ function keyFieldMismatch(ctx) {
       if (checks.some((c) => c.field === fileField)) continue;
       const expectedList = (Array.isArray(req.fields[fileField]) ? req.fields[fileField] : [req.fields[fileField]])
         .map((x) => (x == null ? '' : String(x).trim()))
-        .filter((x) => normFileBase(x));
+        .filter((x) => !isPlaceholderFileValue(x) && normFileBase(x));
       if (!expectedList.length) continue;
       if (itemAttachments.length === 0) {
         if (item.statusCategory !== 'new') {
