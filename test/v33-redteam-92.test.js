@@ -313,7 +313,7 @@ test('v3.3 deterministic rules & adapters: 0-attachment, strict filename, dynami
     status: 'In Progress',
     statusCategory: 'indeterminate',
     requirementId: 'REQ-P1',
-    snapshot: { requirementId: 'REQ-P1', version: 1, fields: { approvedProofVersion: 'v4', proofFile: 'poster-v1.pdf' } },
+    snapshot: { requirementId: 'REQ-P1', requirementVersion: 1, fields: { approvedProofVersion: 'v4', proofFile: 'poster-v1.pdf' } },
     attachments: [],
   };
   const fNoAtt = engine.scan({ requirements: [proofReq], workItems: [noAttWork], packs: ['core', 'print-proof'] }).findings;
@@ -358,7 +358,7 @@ test('v3.3 deterministic rules & adapters: 0-attachment, strict filename, dynami
     status: 'Done',
     statusCategory: 'done',
     requirementId: 'REQ-C1',
-    snapshot: { requirementId: 'REQ-C1', version: 1, fields: { creativeFile: 'hero-1212.png' } },
+    snapshot: { requirementId: 'REQ-C1', requirementVersion: 1, fields: { creativeFile: 'hero-1212.png' } },
     attachments: [{ filename: 'wrong.png', size: 100 }],
   };
   const fDyn = engine.scan({ requirements: [creativeReq], workItems: [creativeMissing], packs: ['core', 'campaign'] }).findings;
@@ -379,7 +379,7 @@ test('v3.3 deterministic rules & adapters: 0-attachment, strict filename, dynami
     status: 'In Progress',
     statusCategory: 'indeterminate',
     requirementId: 'ECO-2',
-    snapshot: { requirementId: 'ECO-2', version: 1, fields: { tolerance: '±50 μm' } },
+    snapshot: { requirementId: 'ECO-2', requirementVersion: 1, fields: { tolerance: '±50 μm' } },
   };
   assert.equal(engine.scan({ requirements: [moldReq], workItems: [moldUmWork], packs: ['core', 'mold-eco'] }).findings.length, 0);
 
@@ -398,7 +398,7 @@ test('v3.3 deterministic rules & adapters: 0-attachment, strict filename, dynami
     status: 'In Progress',
     statusCategory: 'indeterminate',
     requirementId: 'ECO-3',
-    snapshot: { requirementId: 'ECO-3', version: 1, fields: { drawingRev: 'C' } },
+    snapshot: { requirementId: 'ECO-3', requirementVersion: 1, fields: { drawingRev: 'C' } },
   };
   const fBadDate = engine.scan({ requirements: [badDateReq], workItems: [badDateWork], packs: ['core', 'mold-eco'] }).findings;
   assert.ok(fBadDate.some((f) => f.ruleId === 'SUPERSEDED_REVISION'));
@@ -419,8 +419,9 @@ test('v3.3 deterministic rules & adapters: 0-attachment, strict filename, dynami
   assert.equal(parsed.length, 1);
   assert.equal(parsed[0].id, 'ECO-88');
   assert.equal(parsed[0].status, 'deprecated');
-  assert.equal(parsed[0].fields.partNumber || parsed[0].fields['料號'] || parsed[0].fields.partNo || parsed[0].fields.partId || parsed[0].fields.sku, parsed[0].fields.partNumber || parsed[0].fields['料號'] || parsed[0].fields.partNo || parsed[0].fields.partId || parsed[0].fields.sku);
-  assert.ok(Object.values(parsed[0].fields).includes('KM-HC-220'));
+  assert.equal(parsed[0].fields.property, undefined, '2-col header row Property/Value stripped cleanly');
+  assert.equal(parsed[0].fields['料號'], 'KM-HC-220');
+  assert.equal(parsed[0].fields.tolerance, '0.05 mm', 'CJK 公差 mapped cleanly to tolerance');
 
   const textParsed = rowsToRequirements(
     ['ID', 'Title', 'Status', '料號'],
@@ -761,4 +762,256 @@ test('v3.3 frontend helpers: CJK word diff + polarityFlip, multi-unit rework exp
   const mdFiltered = h.formatAuditMarkdown({ projectKey: 'DL', score: { value: 62, label: 'At risk' }, findings: noToDo, filtered: true });
   assert.match(mdFiltered, /Partial \/ Filtered View/);
   assert.equal(h.REQ_PREFIX_RE.test('ECO_TW'), true);
+});
+
+test('v3.3.1 critical hardening: 850-1149B boundary self-corruption fixed, HMAC strip fail-closed, bundle flags, RBAC & PLM ext/array files', async () => {
+  const kvs = createMemoryKvs();
+  const store = createStore(kvs);
+  const hmacKey = await ensureSiteHmacKey(store);
+
+  // 1) Boundary 850-1149B mid-size entry MUST NOT self-corrupt across attachHashChain -> store.appendLedger
+  for (const len of [220, 280, 340]) {
+    const midFinding = {
+      id: `F-MID-${len}`,
+      ruleId: 'KEY_FIELD_MISMATCH',
+      pack: 'campaign',
+      severity: 'high',
+      requirementId: 'REQ-MID',
+      workItemKey: 'DL-77',
+      title: 'Medium size claim divergence with Notion URL',
+      evidence: [{ field: 'claimCopy', expected: 'E'.repeat(len), actual: 'A'.repeat(len), url: 'https://www.notion.so/abcdef0123456789abcdef0123456789' }],
+    };
+    const rawEntries = engine.applyScan([], [midFinding], { now: '2026-12-11T09:00:00Z', by: 'alice', hmacKey });
+    for (const e of rawEntries) {
+      assert.ok(Buffer.byteLength(JSON.stringify(e), 'utf8') <= 1150, `sealed entry bytes <= 1150 at len=${len}`);
+    }
+    const stored = await store.appendLedger(`MID${len}`, rawEntries, [], { hmacKey });
+    const v = engine.verifyLedgerIntegrity(stored, { hmacKey });
+    assert.equal(v.verified, true, `len=${len} failed: ${v.reason}`);
+    assert.equal(v.status, 'verified');
+
+    // 2) HMAC stripping blocked when hmacKey is active (mid-chain strip AND full-strip)
+    const strippedAll = stored.map((e) => {
+      const c = { ...e };
+      delete c.hmac;
+      return c;
+    });
+    const stripRes = engine.verifyLedgerIntegrity(strippedAll, { hmacKey });
+    assert.equal(stripRes.verified, false);
+    assert.equal(stripRes.status, 'hmac_missing');
+
+    const strippedTail = stored.map((e, i) => {
+      if (i === stored.length - 1) {
+        const c = { ...e };
+        delete c.hmac;
+        return c;
+      }
+      return e;
+    });
+    assert.equal(engine.verifyLedgerIntegrity(strippedTail, { hmacKey }).status, 'tampered');
+  }
+
+  // 3) verifyBundleObject enforces headHash presence, expectedHead checkpoint match, and hmacKey/hmacCount
+  const okEntries = await store.readLedger('MID280');
+  const okInt = engine.verifyLedgerIntegrity(okEntries, { hmacKey });
+  const bundle = buildOfflineAuditBundle({ projectKey: 'MID280', entries: okEntries, integrity: okInt, checkpointIssueKey: 'MID280-1' });
+  const headHash = okEntries.at(-1).hash;
+  assert.equal(verifyBundleObject(bundle, { expectedHead: headHash, hmacKey }).ok, true);
+  assert.equal(verifyBundleObject(bundle, { expectedHead: 'deadbeef'.repeat(8), hmacKey }).ok, false);
+  const noSummaryHead = { ...bundle, summary: { ...bundle.summary, headHash: null } };
+  assert.equal(verifyBundleObject(noSummaryHead, { hmacKey }).ok, false);
+
+  // 4) auditCheckpointIssueKey rejects cross-project issue & refreshSingleRequirement enforces Notion allowlist
+  const jira = makeFakeJira();
+  jira._issues.set('DL-1', {
+    key: 'DL-1',
+    summary: 'Spec',
+    status: 'In Progress',
+    statusCategory: 'indeterminate',
+    requirementId: 'REQ-1',
+    snapshot: { requirementId: 'REQ-1', requirementVersion: 1, fields: {} },
+  });
+  let notionCalls = 0;
+  const secSvc = createService({
+    kvs,
+    jira,
+    confluence: { fetchRequirementsFromPage: async () => [] },
+    notion: {
+      fetchNotionRequirements: async () => [],
+      fetchNotionPageRequirement: async () => {
+        notionCalls += 1;
+        return null;
+      },
+    },
+    notionAuth: { resolveToken: async () => 'ntn_test', status: async () => ({ configured: true }) },
+    clock: () => '2026-12-11T09:30:00.000Z',
+  });
+  await assert.rejects(
+    () => secSvc.saveConfig({ projectKey: 'DL', auditCheckpointIssueKey: 'OTHER-99' }),
+    /must belong to project DL/i,
+  );
+  await secSvc.saveAdminPolicy({ allowedProjects: ['ALLOWED'] });
+  await secSvc.saveConfig({ projectKey: 'DL', notionDatabaseId: '0123456789abcdef0123456789abcdef' });
+  await store.setReqCache('DL', {
+    at: '2026-12-11T09:00:00Z',
+    requirements: [{ id: 'REQ-1', source: 'notion', pageId: 'abcdef0123456789abcdef0123456789', version: 1, status: 'active', fields: {} }],
+  });
+  await secSvc.refreshSingleRequirement({ issueKey: 'DL-1' });
+  assert.equal(notionCalls, 0, 'blocked project cannot call Notion via refreshSingleRequirement');
+
+  // 5) CAD/PLM strict extension check (.png/.txt cannot spoof .step/.pdf; .stp matches .step; multi-file array checked)
+  const cadReq = {
+    id: 'ECO-CAD',
+    title: 'Mold BOM',
+    pack: 'mold-eco',
+    version: 1,
+    status: 'active',
+    fields: { drawingRev: 'D', drawingFile: ['cavity-main.step', 'cavity-sub.pdf'] },
+  };
+  const spoofPng = {
+    key: 'DL-21',
+    summary: 'Spoof attempt',
+    status: 'Done',
+    statusCategory: 'done',
+    requirementId: 'ECO-CAD',
+    snapshot: { requirementId: 'ECO-CAD', requirementVersion: 1, fields: { drawingRev: 'D', drawingFile: ['cavity-main.step', 'cavity-sub.pdf'] } },
+    attachments: [
+      { filename: 'cavity-main.png', size: 1024 },
+      { filename: 'cavity-sub.pdf', size: 1024 },
+    ],
+  };
+  const cadFail = engine.scan({ requirements: [cadReq], workItems: [spoofPng], packs: ['core', 'mold-eco'] }).findings;
+  assert.ok(
+    cadFail.some(
+      (f) =>
+        f.ruleId === 'KEY_FIELD_MISMATCH' &&
+        f.evidence.some(
+          (e) =>
+            e.field === 'drawingFile' &&
+            e.source === 'jira' &&
+            /Missing:\s*cavity-main\.step/.test(String(e.expected)) &&
+            /cavity-main\.png/.test(String(e.actual)),
+        ),
+    ),
+    '.png must not spoof .step',
+  );
+
+  const missingSecond = {
+    ...spoofPng,
+    key: 'DL-22',
+    attachments: [{ filename: 'cavity-main.stp', size: 2048 }],
+  };
+  const subFail = engine.scan({ requirements: [cadReq], workItems: [missingSecond], packs: ['core', 'mold-eco'] }).findings;
+  assert.ok(
+    subFail.some(
+      (f) =>
+        f.ruleId === 'KEY_FIELD_MISMATCH' &&
+        f.evidence.some((e) => e.field === 'drawingFile' && e.source === 'jira' && /Missing:\s*cavity-sub\.pdf/.test(String(e.expected))),
+    ),
+    'second file in array must be verified',
+  );
+
+  const cadPass = {
+    ...spoofPng,
+    key: 'DL-23',
+    attachments: [
+      { filename: 'cavity-main.stp', size: 2048 },
+      { filename: 'cavity-sub.pdf', size: 2048 },
+    ],
+  };
+  assert.equal(engine.scan({ requirements: [cadReq], workItems: [cadPass], packs: ['core', 'mold-eco'] }).findings.length, 0);
+
+  // 6) Enterprise sharding (>180KiB gatecache, per-project portfolio + pagination, batch single-checkpoint, bulkRebaselineFindings, notionDatabaseIds scheduled scan, helpers cross-currency)
+  const bigGate = {};
+  for (let i = 0; i < 3200; i += 1) bigGate[`DL-${i}`] = `ready|0|0|0|0||${'x'.repeat(30)}`;
+  await store.setGateCache('DLGATE', bigGate);
+  const loadedGate = await store.getGateCache('DLGATE');
+  assert.equal(Object.keys(loadedGate).length, 3200);
+
+  await store.upsertPortfolioProject('P1', { projectKey: 'P1', openHigh: 3, scoreValue: 60 });
+  await store.upsertPortfolioProject('P2', { projectKey: 'P2', openHigh: 1, scoreValue: 75 });
+  await store.upsertPortfolioProject('P3', { projectKey: 'P3', openHigh: 0, scoreValue: 100 });
+  const portSvc = createService({ kvs, jira, confluence: { fetchRequirementsFromPage: async () => [] } });
+  const page1 = await portSvc.getPortfolioSummary({ limit: 2, offset: 0 });
+  assert.equal(page1.projects.length, 2);
+  assert.equal(page1.hasMore, true);
+
+  // batchAutoLink writes ONE checkpoint & bulkRebaselineFindings works in single batch
+  const batchJira = makeFakeJira();
+  const batchReqs = [
+    { id: 'REQ-B1', title: 'Spec 1', pack: 'campaign', version: 2, status: 'active', fields: { discountPct: 25 } },
+    { id: 'REQ-B2', title: 'Spec 2', pack: 'campaign', version: 2, status: 'active', fields: { discountPct: 30 } },
+  ];
+  batchJira._issues.set('DL-1', { key: 'DL-1', summary: 'Work for REQ-B1', status: 'In Progress', statusCategory: 'indeterminate', labels: [], requirementId: null });
+  batchJira._issues.set('DL-2', { key: 'DL-2', summary: 'Work for REQ-B2', status: 'In Progress', statusCategory: 'indeterminate', labels: [], requirementId: null });
+  batchJira._issues.set('DL-99', { key: 'DL-99', summary: 'Checkpoint anchor', status: 'To Do', statusCategory: 'new', labels: [] });
+  const bKvs = createMemoryKvs();
+  const bSvc = createService({
+    kvs: bKvs,
+    jira: batchJira,
+    confluence: { fetchRequirementsFromPage: async () => [] },
+    notion: { fetchNotionRequirements: async () => batchReqs },
+    notionAuth: { resolveToken: async () => 'ntn_test', status: async () => ({ configured: true }) },
+    clock: () => '2026-12-11T10:00:00.000Z',
+  });
+  await bSvc.saveConfig({ projectKey: 'DL', notionDatabaseId: '0123456789abcdef0123456789abcdef', packs: ['campaign'], autoScan: true, auditCheckpointIssueKey: 'DL-99' });
+  await bSvc.runScan({ projectKey: 'DL' });
+  batchJira._comments.length = 0;
+  const bRes = await bSvc.batchAutoLink({ projectKey: 'DL', dryRun: false }, { by: 'pm' });
+  assert.equal(bRes.count, 2);
+  assert.equal(batchJira._comments.length, 1, 'batchAutoLink emits ONE checkpoint comment per batch, not N');
+
+  // bulkRebaselineFindings updates multiple drifted findings in a single batch
+  batchReqs[0].fields = { discountPct: 40 };
+  batchReqs[1].fields = { discountPct: 45 };
+  const postBatchScan = await bSvc.runScan({ projectKey: 'DL' });
+  const rebIds = postBatchScan.findings.filter((f) => f.severity === 'high' && f.workItemKey).map((f) => f.id);
+  const rebRes = await bSvc.bulkRebaselineFindings({ projectKey: 'DL', findingIds: rebIds }, { by: 'pm' });
+  assert.equal(rebRes.count, 2);
+
+  // CJK 2-col Page Properties directly feeds mold-eco without manual watchedFields
+  const ecoHtml = `<table><tr><th>Property</th><th>Value</th></tr><tr><td>規格編號</td><td>ECO-CJK</td></tr><tr><td>圖面版次</td><td>Rev D</td></tr><tr><td>公差</td><td>0.05 mm</td></tr><tr><td>材質</td><td>NAK80</td></tr></table>`;
+  const ecoReqs = parseRequirementTable(ecoHtml, {}, { reqIdPrefixes: ['ECO'] });
+  assert.equal(ecoReqs.length, 1);
+  assert.equal(ecoReqs[0].fields.drawingRev, 'Rev D');
+  assert.equal(ecoReqs[0].fields.material, 'NAK80');
+  const ecoWork = {
+    key: 'DL-88',
+    summary: 'Cavity',
+    status: 'In Progress',
+    statusCategory: 'indeterminate',
+    requirementId: 'ECO-CJK',
+    snapshot: { requirementId: 'ECO-CJK', requirementVersion: 1, fields: { drawingRev: 'Rev C', tolerance: '50 μm', material: 'S136' } },
+  };
+  const ecoFindings = engine.scan({ requirements: [{ ...ecoReqs[0], pack: 'mold-eco' }], workItems: [ecoWork], packs: ['core', 'mold-eco'] }).findings;
+  assert.ok(ecoFindings.some((f) => f.ruleId === 'SUPERSEDED_REVISION'));
+  assert.ok(ecoFindings.some((f) => f.ruleId === 'KEY_FIELD_MISMATCH' && f.evidence.some((e) => e.field === 'material')));
+
+  // deletion audit chain verification
+  await bSvc.clearProjectData({ projectKey: 'DL', confirm: 'DELETE DL' }, { by: 'sec-admin' });
+  const logOut = await bSvc.getSiteAuditLog();
+  assert.equal(logOut.verification.verified, true);
+
+  // helpers tolerance double-word fix & cross-currency alert
+  const h = await loadHelpers();
+  const tolExp = h.estimateReworkExposure({ evidence: [{ field: 'tolerance', actual: '±0.05 mm', expected: '±0.02 mm' }] });
+  assert.doesNotMatch(tolExp, /Tolerance tolerance/i);
+  const curExp = h.estimateReworkExposure({ evidence: [{ field: 'offerPrice', actual: 'USD 100', expected: 'TWD 3200' }] });
+  assert.match(curExp, /currency changed/i);
+
+  // scheduled scan supports notionDatabaseIds array without falsely unregistering
+  const multiDbSvc = createService({
+    kvs,
+    jira: makeFakeJira(),
+    confluence: { fetchRequirementsFromPage: async () => [] },
+    notion: { fetchNotionRequirements: async () => [] },
+    notionAuth: { resolveToken: async () => 'ntn_test', status: async () => ({ configured: true }) },
+  });
+  await multiDbSvc.saveConfig({
+    projectKey: 'MDB',
+    notionDatabaseIds: ['0123456789abcdef0123456789abcdef', 'fedcba9876543210fedcba9876543210'],
+    autoScan: true,
+  });
+  const sched = await multiDbSvc.runScheduledScans();
+  assert.ok(sched.results.some((r) => r && r.projectKey === 'MDB' && r.ok !== false));
 });

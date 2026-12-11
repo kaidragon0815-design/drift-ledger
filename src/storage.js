@@ -126,6 +126,107 @@ function createStore(kvsArg) {
   let kvsInstance = kvsArg || null;
   const kvs = () => kvsInstance || (kvsInstance = defaultKvs());
 
+  /** Generic transparent KVS sharding for arbitrary JSON values > 180 KiB. */
+  async function readShardedValue(baseKey) {
+    const raw = await kvs().get(baseKey);
+    if (!raw || typeof raw !== 'object' || !raw.__sharded || !Number.isInteger(raw.shards) || raw.shards <= 0) {
+      return raw;
+    }
+    const parts = await mapLimit(Array.from({ length: raw.shards }, (_, i) => i), 6, (i) => kvs().get(`${baseKey}:shard:${i}`));
+    const jsonStr = parts.map((p) => (typeof p === 'string' ? p : '')).join('');
+    try {
+      return jsonStr ? JSON.parse(jsonStr) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function writeShardedValue(baseKey, value) {
+    const jsonStr = JSON.stringify(value);
+    const prev = await kvs().get(baseKey).catch(() => null);
+    const prevShards = prev && prev.__sharded && Number.isInteger(prev.shards) ? prev.shards : 0;
+    if (Buffer.byteLength(jsonStr, 'utf8') <= REQCACHE_SHARD_LIMIT) {
+      await kvs().set(baseKey, value);
+      if (prevShards > 0) {
+        await mapLimit(Array.from({ length: prevShards }, (_, i) => i), DELETE_CONCURRENCY, (i) => kvs().delete(`${baseKey}:shard:${i}`).catch(() => {}));
+      }
+      return;
+    }
+    // Slice conservatively by 50k UTF-16 code units (worst-case 3-byte CJK = 150 KiB < 240 KiB limit) on safe surrogate boundaries.
+    const slices = [];
+    let pos = 0;
+    while (pos < jsonStr.length) {
+      let end = Math.min(pos + 50000, jsonStr.length);
+      if (end < jsonStr.length && jsonStr.charCodeAt(end - 1) >= 0xd800 && jsonStr.charCodeAt(end - 1) <= 0xdbff) {
+        end -= 1;
+      }
+      slices.push(jsonStr.slice(pos, end));
+      pos = end;
+    }
+    await mapLimit(
+      slices.map((s, i) => [i, s]),
+      5,
+      ([i, s]) => kvs().set(`${baseKey}:shard:${i}`, s),
+    );
+    await kvs().set(baseKey, { __sharded: true, shards: slices.length });
+    if (prevShards > slices.length) {
+      await mapLimit(
+        Array.from({ length: prevShards - slices.length }, (_, i) => slices.length + i),
+        DELETE_CONCURRENCY,
+        (i) => kvs().delete(`${baseKey}:shard:${i}`).catch(() => {}),
+      );
+    }
+  }
+
+  async function deleteShardedValue(baseKey) {
+    const cur = await kvs().get(baseKey).catch(() => null);
+    if (cur && cur.__sharded && Number.isInteger(cur.shards)) {
+      await mapLimit(Array.from({ length: cur.shards }, (_, i) => i), DELETE_CONCURRENCY, (i) => kvs().delete(`${baseKey}:shard:${i}`).catch(() => {}));
+    }
+    await kvs().delete(baseKey).catch(() => {});
+  }
+
+  async function readBucketedRegistry(baseKey) {
+    const meta = await kvs().get(`${baseKey}:meta`);
+    if (meta && Number.isInteger(meta.buckets) && meta.buckets > 0) {
+      const lists = await mapLimit(Array.from({ length: meta.buckets }, (_, i) => i), 6, (i) => kvs().get(`${baseKey}:${i}`));
+      const out = [];
+      for (const l of lists) if (Array.isArray(l)) for (const k of l) if (typeof k === 'string' && k && !out.includes(k)) out.push(k);
+      return out;
+    }
+    const list = await kvs().get(baseKey);
+    return Array.isArray(list) ? list.filter((k) => typeof k === 'string' && k) : [];
+  }
+
+  async function writeBucketedRegistry(baseKey, list, { legacyMirror = false } = {}) {
+    if (list.length <= AUTOSCAN_BUCKET_SIZE && !(await kvs().get(`${baseKey}:meta`).catch(() => null))) {
+      await kvs().set(baseKey, list);
+      return list;
+    }
+    const buckets = [];
+    for (let i = 0; i < list.length; i += AUTOSCAN_BUCKET_SIZE) buckets.push(list.slice(i, i + AUTOSCAN_BUCKET_SIZE));
+    await mapLimit(
+      buckets.map((b, i) => [i, b]),
+      5,
+      ([i, b]) => kvs().set(`${baseKey}:${i}`, b),
+    );
+    await kvs().set(`${baseKey}:meta`, { buckets: buckets.length, total: list.length });
+    if (legacyMirror) await kvs().set(baseKey, list.slice(-AUTOSCAN_BUCKET_SIZE));
+    return list;
+  }
+
+  async function addToBucketedRegistry(baseKey, key, opts) {
+    const cur = await readBucketedRegistry(baseKey);
+    if (cur.includes(key)) return cur;
+    return writeBucketedRegistry(baseKey, [...cur, key], opts);
+  }
+
+  async function removeFromBucketedRegistry(baseKey, key, opts) {
+    const cur = await readBucketedRegistry(baseKey);
+    if (!cur.includes(key)) return cur;
+    return writeBucketedRegistry(baseKey, cur.filter((k) => k !== key), opts);
+  }
+
   /**
    * Read all chunks. Wave 1 fetches the chunk-count hint plus chunks 0 and 1 in parallel; if the hint says
    * there are more, the rest are fetched in one parallel wave. The sequential loop below then validates the
@@ -200,7 +301,7 @@ function createStore(kvsArg) {
         }
       }
       if (!batch || !batch.length) return current;
-      const boundedNew = batch.map((e) => boundEntryForStorage(e, 1150));
+      const boundedNew = batch.map((e) => (e && e.hash ? e : boundEntryForStorage(e, 1150)));
       // Re-check head immediately before chunk write to narrow CAS race window.
       if (typeof kvs().invalidateKey === 'function') kvs().invalidateKey(headKey);
       const headNow = await kvs().get(headKey);
@@ -289,16 +390,20 @@ function createStore(kvsArg) {
       }
     },
     async getGateCache(projectKey) {
-      return (await kvs().get(`gatecache:${projectKey}`)) || {};
+      return (await readShardedValue(`gatecache:${projectKey}`)) || {};
     },
     async setGateCache(projectKey, value) {
-      await kvs().set(`gatecache:${projectKey}`, value || {});
+      await writeShardedValue(`gatecache:${projectKey}`, value || {});
     },
     async getSourceCache(cacheKey) {
-      return (await kvs().get(`sourcecache:${cacheKey}`)) || null;
+      return (await readShardedValue(`sourcecache:${cacheKey}`)) || null;
     },
     async setSourceCache(cacheKey, value) {
-      await kvs().set(`sourcecache:${cacheKey}`, value);
+      if (!value) {
+        await deleteShardedValue(`sourcecache:${cacheKey}`);
+        return;
+      }
+      await writeShardedValue(`sourcecache:${cacheKey}`, value);
     },
     async getDemo(projectKey) {
       return (await kvs().get(`demo:${projectKey}`)) || null;
@@ -342,81 +447,75 @@ function createStore(kvsArg) {
     },
     /** Registry of project keys monitored by background scheduled scans (bucketed, unlimited projects). */
     async getAutoScanProjects() {
-      const meta = await kvs().get('projects:autoscan:meta');
-      if (meta && Number.isInteger(meta.buckets) && meta.buckets > 0) {
-        const lists = await mapLimit(Array.from({ length: meta.buckets }, (_, i) => i), 6, (i) => kvs().get(`projects:autoscan:${i}`));
-        const out = [];
-        for (const l of lists) if (Array.isArray(l)) for (const k of l) if (typeof k === 'string' && k && !out.includes(k)) out.push(k);
-        return out;
-      }
-      const list = await kvs().get('projects:autoscan');
-      return Array.isArray(list) ? list.filter((k) => typeof k === 'string' && k) : [];
+      return readBucketedRegistry('projects:autoscan');
     },
     async registerAutoScanProject(projectKey) {
-      const cur = await this.getAutoScanProjects();
-      if (cur.includes(projectKey)) return cur;
-      const next = [...cur, projectKey];
-      if (next.length <= AUTOSCAN_BUCKET_SIZE) {
-        await kvs().set('projects:autoscan', next);
-        return next;
-      }
-      const buckets = [];
-      for (let i = 0; i < next.length; i += AUTOSCAN_BUCKET_SIZE) buckets.push(next.slice(i, i + AUTOSCAN_BUCKET_SIZE));
-      await mapLimit(
-        buckets.map((b, i) => [i, b]),
-        5,
-        ([i, b]) => kvs().set(`projects:autoscan:${i}`, b),
-      );
-      await kvs().set('projects:autoscan:meta', { buckets: buckets.length, total: next.length });
-      await kvs().set('projects:autoscan', next.slice(-AUTOSCAN_BUCKET_SIZE));
-      return next;
+      return addToBucketedRegistry('projects:autoscan', projectKey, { legacyMirror: true });
     },
     async unregisterAutoScanProject(projectKey) {
-      const cur = await this.getAutoScanProjects();
-      if (!cur.includes(projectKey)) return cur;
-      const next = cur.filter((k) => k !== projectKey);
-      const meta = await kvs().get('projects:autoscan:meta');
-      if (next.length <= AUTOSCAN_BUCKET_SIZE && (!meta || !meta.buckets)) {
-        await kvs().set('projects:autoscan', next);
-        return next;
-      }
-      const buckets = [];
-      for (let i = 0; i < next.length; i += AUTOSCAN_BUCKET_SIZE) buckets.push(next.slice(i, i + AUTOSCAN_BUCKET_SIZE));
-      await mapLimit(
-        buckets.map((b, i) => [i, b]),
-        5,
-        ([i, b]) => kvs().set(`projects:autoscan:${i}`, b),
-      );
-      await kvs().set('projects:autoscan:meta', { buckets: buckets.length, total: next.length });
-      await kvs().set('projects:autoscan', next.slice(-AUTOSCAN_BUCKET_SIZE));
-      return next;
+      return removeFromBucketedRegistry('projects:autoscan', projectKey, { legacyMirror: true });
     },
-    async getPortfolioSummary() {
-      return (await kvs().get('portfolio:summary')) || {};
+    async getPortfolioProjectKeys() {
+      const [indexed, legacy] = await Promise.all([readBucketedRegistry('portfolio:index'), kvs().get('portfolio:summary').catch(() => null)]);
+      const out = [...indexed];
+      if (legacy && typeof legacy === 'object') {
+        for (const k of Object.keys(legacy)) if (k && !out.includes(k)) out.push(k);
+      }
+      return out;
+    },
+    async getPortfolioSummary({ projectKeys = null } = {}) {
+      const keys = Array.isArray(projectKeys) ? projectKeys : await this.getPortfolioProjectKeys();
+      if (!keys.length) return (await kvs().get('portfolio:summary').catch(() => null)) || {};
+      const legacy = await kvs().get('portfolio:summary').catch(() => null);
+      const rows = await mapLimit(keys, 8, async (pk) => [pk, (await kvs().get(`portfolio:proj:${pk}`).catch(() => null)) || (legacy && legacy[pk]) || null]);
+      const out = {};
+      for (const [pk, val] of rows) if (val) out[pk] = val;
+      return out;
     },
     async upsertPortfolioProject(projectKey, summary) {
-      const cur = (await kvs().get('portfolio:summary')) || {};
-      const next = { ...cur, [projectKey]: summary };
-      await kvs().set('portfolio:summary', next);
-      return next;
+      await kvs().set(`portfolio:proj:${projectKey}`, summary);
+      await addToBucketedRegistry('portfolio:index', projectKey);
+      return summary;
     },
     async removePortfolioProject(projectKey) {
-      const cur = (await kvs().get('portfolio:summary')) || {};
-      if (!Object.prototype.hasOwnProperty.call(cur, projectKey)) return cur;
-      const next = { ...cur };
-      delete next[projectKey];
-      await kvs().set('portfolio:summary', next);
-      return next;
+      await kvs().delete(`portfolio:proj:${projectKey}`).catch(() => {});
+      await removeFromBucketedRegistry('portfolio:index', projectKey);
+      const legacy = await kvs().get('portfolio:summary').catch(() => null);
+      if (legacy && Object.prototype.hasOwnProperty.call(legacy, projectKey)) {
+        const next = { ...legacy };
+        delete next[projectKey];
+        await kvs().set('portfolio:summary', next).catch(() => {});
+      }
+      return true;
     },
-    async getSiteDeletions() {
-      const list = await kvs().get('siteaudit:deletions');
-      return Array.isArray(list) ? list : [];
+    async getSiteDeletions({ includeArchive = false } = {}) {
+      const recent = await kvs().get('siteaudit:deletions');
+      const tail = Array.isArray(recent) ? recent : [];
+      if (!includeArchive) return tail;
+      const meta = await kvs().get('siteaudit:deletions:meta').catch(() => null);
+      const shards = meta && Number.isInteger(meta.shards) ? meta.shards : 0;
+      if (!shards) return tail;
+      const parts = await mapLimit(Array.from({ length: shards }, (_, i) => i), 6, (i) => kvs().get(`siteaudit:deletions:archive:${i}`).catch(() => []));
+      const archived = [];
+      for (const p of parts) if (Array.isArray(p)) archived.push(...p);
+      return [...archived, ...tail];
     },
     async appendSiteDeletion(entry) {
-      const cur = await this.getSiteDeletions();
-      const next = [...cur, entry].slice(-200);
-      await kvs().set('siteaudit:deletions', next);
-      return next;
+      const recent = await kvs().get('siteaudit:deletions');
+      const cur = Array.isArray(recent) ? recent : [];
+      const combined = [...cur, entry];
+      if (combined.length <= 200) {
+        await kvs().set('siteaudit:deletions', combined);
+        return combined;
+      }
+      const overflow = combined.slice(0, combined.length - 200);
+      const keep = combined.slice(-200);
+      const meta = (await kvs().get('siteaudit:deletions:meta').catch(() => null)) || { shards: 0 };
+      const idx = Number.isInteger(meta.shards) ? meta.shards : 0;
+      await kvs().set(`siteaudit:deletions:archive:${idx}`, overflow);
+      await kvs().set('siteaudit:deletions:meta', { shards: idx + 1, archivedCount: (Number(meta.archivedCount) || 0) + overflow.length });
+      await kvs().set('siteaudit:deletions', keep);
+      return keep;
     },
     async getAutoScanCooldown(projectKey, { fresh = false } = {}) {
       if (fresh && typeof kvs().invalidateKey === 'function') {
@@ -428,10 +527,20 @@ function createStore(kvsArg) {
       await kvs().set(`autoscan:cooldown:${projectKey}`, value);
     },
     async getScanStatus(projectKey) {
-      return (await kvs().get(`scanstatus:${projectKey}`)) || null;
+      return (await readShardedValue(`scanstatus:${projectKey}`)) || null;
     },
     async setScanStatus(projectKey, status) {
-      await kvs().set(`scanstatus:${projectKey}`, status);
+      await writeShardedValue(`scanstatus:${projectKey}`, status);
+    },
+    async getLedgerSnapshot(projectKey) {
+      return (await readShardedValue(`ledgersnap:${projectKey}`)) || null;
+    },
+    async setLedgerSnapshot(projectKey, snap) {
+      if (!snap) {
+        await deleteShardedValue(`ledgersnap:${projectKey}`);
+        return;
+      }
+      await writeShardedValue(`ledgersnap:${projectKey}`, snap);
     },
     async getAutoScanHealth() {
       return (await kvs().get('admin:autoscanHealth')) || null;
@@ -468,14 +577,16 @@ function createStore(kvsArg) {
       if (rc && rc.sharded && Number.isInteger(rc.shards)) {
         for (let i = 0; i < rc.shards; i++) dataKeys.push(`reqcache:${projectKey}:shard:${i}`);
       }
-      dataKeys.push(`gatecache:${projectKey}`);
+      await deleteShardedValue(`gatecache:${projectKey}`);
+      await deleteShardedValue(`scanstatus:${projectKey}`);
+      await deleteShardedValue(`ledgersnap:${projectKey}`);
       const ids = Object.keys(normalizeReqHistIndex(await kvs().get(`reqhistindex:${projectKey}`)).seen);
       for (const id of ids) dataKeys.push(reqHistKey(projectKey, id));
       await mapLimit(dataKeys, DELETE_CONCURRENCY, (k) => kvs().delete(k));
-      const tailKeys = [metaKey(projectKey), `ledgerhead:${projectKey}`, `reqhistindex:${projectKey}`, `autoscan:cooldown:${projectKey}`, `scanstatus:${projectKey}`];
+      const tailKeys = [metaKey(projectKey), `ledgerhead:${projectKey}`, `reqhistindex:${projectKey}`, `autoscan:cooldown:${projectKey}`];
       await mapLimit(tailKeys, DELETE_CONCURRENCY, (k) => kvs().delete(k));
       await this.removePortfolioProject(projectKey).catch(() => {});
-      return [...dataKeys, ...tailKeys];
+      return [...dataKeys, ...tailKeys, `gatecache:${projectKey}`, `scanstatus:${projectKey}`, `ledgersnap:${projectKey}`];
     },
     /** Clear all project data INCLUDING config:<pk> and autoscan registration. */
     async clearAllProjectData(projectKey) {

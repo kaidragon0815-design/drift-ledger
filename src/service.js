@@ -25,7 +25,7 @@ const { scoreFindings, trend } = require('./engine/health');
 const { observeVersion, withObservedVersion, effectiveEditTime } = require('./engine/history');
 const { compactId } = require('./notionId');
 const { mapLimit } = require('./concurrency');
-const { ensureSiteHmacKey, readSiteHmacKey, writeJiraCheckpoint, recordSiteDeletionAudit, getSiteDeletionAudit, buildOfflineAuditBundle } = require('./auditAnchor');
+const { ensureSiteHmacKey, readSiteHmacKey, writeJiraCheckpoint, recordSiteDeletionAudit, verifyDeletionAuditLog, getSiteDeletionAudit, buildOfflineAuditBundle } = require('./auditAnchor');
 const { detectRequirementMatches } = require('./services/matching');
 
 const FINDING_ID_RE = /^F-[0-9a-f]{12}$/;
@@ -423,7 +423,13 @@ function createService(deps = {}) {
       }
       const res = await confluence().fetchRequirementsFromPage(pageId, { asApp: Boolean(deps.asApp), reqIdPrefixes });
       if (useSharedSourceCache) {
-        const serializable = Array.isArray(res) ? [...res] : res;
+        const serializable = Array.isArray(res)
+          ? {
+              requirements: [...res],
+              truncated: Boolean(res.truncated),
+              parseWarnings: Array.isArray(res.parseWarnings) ? res.parseWarnings : [],
+            }
+          : res;
         await store.setSourceCache(ck, { cachedAtMs: nowMs(), data: serializable }).catch(() => {});
       }
       return res;
@@ -743,8 +749,8 @@ function createService(deps = {}) {
     const openFindings = [...replayed.values()].filter((s) => s && s.status !== 'resolved' && s.finding).map((s) => withState(s));
     const score = scoreFindings(openFindings);
     const avgOpenDays = ageCount > 0 ? Number((ageMsSum / ageCount / 86400000).toFixed(1)) : 0;
-    await store
-      .upsertPortfolioProject(pk, {
+    try {
+      await store.upsertPortfolioProject(pk, {
         projectKey: pk,
         lastScanAt: now,
         scoreValue: score && typeof score.value === 'number' ? score.value : 100,
@@ -754,12 +760,22 @@ function createService(deps = {}) {
         ackExpiringSoon,
         avgOpenDays,
         warningCount: Array.isArray(warnings) ? warnings.length : 0,
-      })
-      .catch(() => {});
+      });
+    } catch (e) {
+      if (Array.isArray(warnings)) {
+        warnings.push(`Portfolio summary update skipped (${sanitizeMessage(e)}).`);
+      }
+    }
   }
 
   async function maybeWriteCheckpoint(pk, config, ledgerEntries, reason, by, warnings) {
     if (!config || !config.auditCheckpointIssueKey || !ledgerEntries.length) return null;
+    if (projectKeyOf(config.auditCheckpointIssueKey) !== pk) {
+      if (Array.isArray(warnings)) {
+        warnings.push(`Audit checkpoint issue ${config.auditCheckpointIssueKey} does not belong to ${pk} and was skipped.`);
+      }
+      return null;
+    }
     const last = [...ledgerEntries].sort((a, b) => (a.seq || 0) - (b.seq || 0)).at(-1);
     if (!last || !last.hash) return null;
     const cp = await writeJiraCheckpoint({
@@ -918,6 +934,18 @@ function createService(deps = {}) {
     if (newEntries.some((e) => e.type !== engine.ENTRY_TYPES.SCAN)) {
       await maybeWriteCheckpoint(pk, config, latestLedger, background ? 'background-scan' : 'manual-scan', actorBy, warnings);
     }
+    if (typeof store.setLedgerSnapshot === 'function') {
+      const snapLast = latestLedger.length ? latestLedger[latestLedger.length - 1] : null;
+      await store
+        .setLedgerSnapshot(pk, {
+          lastSeq: (snapLast && snapLast.seq) || 0,
+          headHash: (snapLast && snapLast.hash) || null,
+          lastScanAt: now,
+          trend: trend(latestLedger),
+          ledgerIntegrity: engine.verifyLedgerIntegrity(latestLedger, { hmacKey }),
+        })
+        .catch(() => {});
+    }
     await buildAndSavePortfolioProject(pk, latestLedger, warnings, now);
     if (typeof store.setScanStatus === 'function') {
       await store
@@ -1044,27 +1072,33 @@ function createService(deps = {}) {
     const results = [];
     let timedOut = false;
     let lastProcessed = null;
-    for (const pk of ordered) {
+    const SCHEDULED_CONCURRENCY = 3;
+    for (let i = 0; i < ordered.length; i += SCHEDULED_CONCURRENCY) {
       if (nowMs() - startedAt > SCHEDULED_BUDGET_MS) {
         timedOut = true;
         break;
       }
-      lastProcessed = pk;
-      try {
-        const cfg = await getConfig(pk);
-        if (cfg.autoScan !== true || (!cfg.notionDatabaseId && !(cfg.confluencePageIds && cfg.confluencePageIds.length))) {
-          if (typeof store.unregisterAutoScanProject === 'function') await store.unregisterAutoScanProject(pk).catch(() => {});
-          continue;
-        }
-        const r = await runScan({ projectKey: pk }, { by: 'drift-ledger:scheduled', background: true });
-        results.push(r);
-      } catch (e) {
-        const msg = sanitizeMessage(e);
-        if (typeof store.setScanStatus === 'function') {
-          await store.setScanStatus(pk, { ok: false, at: clock(), mode: 'scheduled', error: msg, warnings: [] }).catch(() => {});
-        }
-        results.push({ ok: false, projectKey: pk, error: msg });
-      }
+      const chunk = ordered.slice(i, i + SCHEDULED_CONCURRENCY);
+      const chunkRes = await Promise.all(
+        chunk.map(async (pk) => {
+          lastProcessed = pk;
+          try {
+            const cfg = await getConfig(pk);
+            if (cfg.autoScan !== true || (!configNotionDbIds(cfg).length && !(cfg.confluencePageIds && cfg.confluencePageIds.length))) {
+              if (typeof store.unregisterAutoScanProject === 'function') await store.unregisterAutoScanProject(pk).catch(() => {});
+              return null;
+            }
+            return await runScan({ projectKey: pk }, { by: 'drift-ledger:scheduled', background: true });
+          } catch (e) {
+            const msg = sanitizeMessage(e);
+            if (typeof store.setScanStatus === 'function') {
+              await store.setScanStatus(pk, { ok: false, at: clock(), mode: 'scheduled', error: msg, warnings: [] }).catch(() => {});
+            }
+            return { ok: false, projectKey: pk, error: msg };
+          }
+        }),
+      );
+      for (const r of chunkRes) if (r) results.push(r);
     }
     if (lastProcessed && typeof store.setAutoScanCursor === 'function') {
       await store.setAutoScanCursor(lastProcessed).catch(() => {});
@@ -1077,6 +1111,7 @@ function createService(deps = {}) {
           durationMs: Math.max(0, Math.round(nowMs() - startedAt)),
           registeredCount: rawProjects.length,
           scannedCount: results.length,
+          pendingCount: Math.max(0, rawProjects.length - results.length),
           timedOut,
           failed,
         })
@@ -1114,28 +1149,34 @@ function createService(deps = {}) {
     });
     const hmacKey = await ensureSiteHmacKey(store);
     const entries = await store.readLedger(pk, { fresh: true });
-    const replayed = engine.replay(entries, { now });
-    const existingForIssue = [...replayed.values()].filter(
-      (s) => s && s.status !== 'resolved' && s.finding && s.finding.workItemKey === issueKey,
-    );
     const nextMap = new Map(t.findings.filter((f) => f.ruleId !== 'UNCOVERED_REQUIREMENT').map((f) => [f.id, f]));
-    let seq = engine.lastSeq ? engine.lastSeq(entries) : entries.reduce((m, e) => Math.max(m, e.seq || 0), 0);
-    const rawNew = [];
-    for (const [id, f] of nextMap) {
-      const prev = replayed.get(id);
-      const ackExpired = prev && prev.status === 'acknowledged' && prev.expiresAt && Date.parse(now) >= Date.parse(prev.expiresAt);
-      if (!prev || prev.status === 'resolved' || ackExpired) {
-        rawNew.push({ seq: ++seq, at: now, type: engine.ENTRY_TYPES.OPENED, findingId: id, by, note: ackExpired ? 'acknowledgement expired' : 'incremental issue update', finding: f });
+    const buildIncremental = (baseEntries) => {
+      const replayed = engine.replay(baseEntries, { now });
+      const existingForIssue = [...replayed.values()].filter(
+        (s) => s && s.status !== 'resolved' && s.finding && s.finding.workItemKey === issueKey,
+      );
+      let seq = engine.lastSeq ? engine.lastSeq(baseEntries) : baseEntries.reduce((m, e) => Math.max(m, e.seq || 0), 0);
+      const rawNew = [];
+      for (const [id, f] of nextMap) {
+        const prev = replayed.get(id);
+        const ackExpired = prev && prev.status === 'acknowledged' && prev.expiresAt && Date.parse(now) >= Date.parse(prev.expiresAt);
+        if (!prev || prev.status === 'resolved' || ackExpired) {
+          rawNew.push({ seq: ++seq, at: now, type: engine.ENTRY_TYPES.OPENED, findingId: id, by, note: ackExpired ? 'acknowledgement expired' : 'incremental issue update', finding: f });
+        }
       }
-    }
-    for (const prev of existingForIssue) {
-      if (!nextMap.has(prev.findingId)) {
-        rawNew.push({ seq: ++seq, at: now, type: engine.ENTRY_TYPES.RESOLVED, findingId: prev.findingId, workItemKey: issueKey, by, note: 'resolved on issue update' });
+      for (const prev of existingForIssue) {
+        if (!nextMap.has(prev.findingId)) {
+          rawNew.push({ seq: ++seq, at: now, type: engine.ENTRY_TYPES.RESOLVED, findingId: prev.findingId, workItemKey: issueKey, by, note: 'resolved on issue update' });
+        }
       }
-    }
-    const sealed = rawNew.length ? engine.attachHashChain(rawNew, entries, { hmacKey }) : [];
-    const latestLedger = sealed.length ? await store.appendLedger(pk, sealed, entries, { hmacKey }) : entries;
+      return rawNew.length ? engine.attachHashChain(rawNew, baseEntries, { hmacKey }) : [];
+    };
+    const sealed = buildIncremental(entries);
+    const latestLedger = sealed.length ? await store.appendLedger(pk, sealed, entries, { hmacKey, rebase: buildIncremental }) : entries;
     await syncIssueDriftStatuses(pk, [issueKey], latestLedger, config, { background, workItemsByKey: new Map([[issueKey, item]]) });
+    if (sealed.length) {
+      await maybeWriteCheckpoint(pk, config, latestLedger, 'incremental-update', by, null);
+    }
     return { ok: true, mode: 'o1_incremental', issueKey, findingCount: nextMap.size, updatedEntries: sealed.length };
   }
 
@@ -1166,8 +1207,9 @@ function createService(deps = {}) {
           if (matched) {
             const origKey = matched.finding.workItemKey;
             const reqId = matched.finding.requirementId;
-            const cache = await store.getReqCache(pk);
-            const req = ((cache && cache.requirements) || []).filter((r) => r && r.id === reqId).sort((a, b) => (b.version || 0) - (a.version || 0))[0];
+            const [cache, demoReqs] = await Promise.all([store.getReqCache(pk), demoRequirements(pk)]);
+            const pool = [...((cache && cache.requirements) || []), ...(demoReqs || [])];
+            const req = pool.filter((r) => r && r.id === reqId).sort((a, b) => (b.version || 0) - (a.version || 0))[0];
             if (req) {
               const targetEv = (matched.finding.evidence || []).find((e) => e && e.field === 'requirementVersion');
               const expectedVer = targetEv && Number.isFinite(Number(targetEv.expected)) ? Number(targetEv.expected) : null;
@@ -1405,13 +1447,14 @@ function createService(deps = {}) {
     const hmacKey = await ensureSiteHmacKey(store);
     let entries = await store.readLedger(pk, { fresh: true });
     const now = clock();
+    const cleanNote = note === undefined ? undefined : note === null ? null : String(note).slice(0, 500);
     const touchedItems = new Set();
     const batch = [];
     for (const fid of ids) {
       const virtual = [...entries, ...batch];
       const st = engine.replay(virtual, { now }).get(fid);
       if (!st || st.status === 'resolved') continue;
-      const add = engine.acknowledge(virtual, fid, { by, note, now, expiresAt, reasonCode, hmacKey });
+      const add = engine.acknowledge(virtual, fid, { by, note: cleanNote, now, expiresAt, reasonCode, hmacKey });
       if (add.length) {
         batch.push(...add);
         if (st.finding && st.finding.workItemKey) touchedItems.add(st.finding.workItemKey);
@@ -1430,6 +1473,9 @@ function createService(deps = {}) {
     const pk = await authorizeProjectAdmin(projectKey);
     const prev = await store.getConfig(pk);
     const parsed = normalizeConfig({ confluencePageIds, notionDatabaseId, notionDatabaseIds, packs, watchedFields, reqIdPrefixes, syncLabels, ignoreOrphans, autoScan, auditCheckpointIssueKey, autoRebaselineOnFixDone });
+    if (parsed.auditCheckpointIssueKey && projectKeyOf(parsed.auditCheckpointIssueKey) !== pk) {
+      throw new Error(`Audit checkpoint issue ${parsed.auditCheckpointIssueKey} must belong to project ${pk}.`);
+    }
     const now = clock();
     const policyChanged =
       !prev ||
@@ -1687,6 +1733,9 @@ function createService(deps = {}) {
     }
     const config = await getConfig(pk);
     await syncIssueDriftStatuses(pk, [key], entries, config, { background: false });
+    if (resolves.length) {
+      await maybeWriteCheckpoint(pk, config, entries, 'unlink-requirement', by, null);
+    }
     return { ok: true, issueKey: key };
   }
 
@@ -1722,8 +1771,90 @@ function createService(deps = {}) {
       entries = await store.appendLedger(pk, engine.attachHashChain(resolves, entries, { hmacKey }), entries, { hmacKey });
       const config = await getConfig(pk);
       await syncIssueDriftStatuses(pk, [...updatedSet], entries, config, { background: false });
+      await maybeWriteCheckpoint(pk, config, entries, 'bulk-no-req', by, null);
     }
     return { ok: true, updated: [...updatedSet] };
+  }
+
+  /** Shared helper to apply batch snapshot links/re-baselines with single-write ledger, single gate sync & single checkpoint. */
+  async function applyBatchSnapshots(pk, pairRequests, { by = null, reason = 'batch-link', allReqs = [], config: cfgArg = null } = {}) {
+    if (!pairRequests.length) return { updatedKeys: [], entries: await store.readLedger(pk, { fresh: true }) };
+    const config = cfgArg || (await getConfig(pk));
+    const now = clock();
+    const hmacKey = await ensureSiteHmacKey(store);
+    const prepared = [];
+    await mapLimit(pairRequests, 5, async ({ workItemKey, req, note }) => {
+      const prevLink = typeof jira().getLink === 'function' ? await jira().getLink(workItemKey).catch(() => null) : null;
+      const snapshot = buildSnapshot(req, now);
+      await jira().setLink(workItemKey, {
+        requirementId: req.id,
+        snapshot,
+        requirementSource: req.source || null,
+        observedVersion: req.version,
+        linkedAt: now,
+        linkedBy: by || null,
+      });
+      const fetchedItem = typeof jira().getWorkItem === 'function' ? await jira().getWorkItem(workItemKey).catch(() => null) : null;
+      prepared.push({ workItemKey, req, note, prevLink, snapshot, fetchedItem });
+    });
+    const reqPool = Array.isArray(allReqs) && allReqs.length ? allReqs : prepared.map((p) => p.req);
+    const baseEntries = await store.readLedger(pk, { fresh: true });
+    const buildBatchLedger = (curEntries) => {
+      const state = engine.replay(curEntries, { now });
+      let seq = engine.lastSeq ? engine.lastSeq(curEntries) : curEntries.reduce((m, e) => Math.max(m, e.seq || 0), 0);
+      const rawBatch = [];
+      for (const p of prepared) {
+        const defaultNote =
+          p.prevLink && p.prevLink.requirementId === p.req.id
+            ? `Re-baselined ${p.req.id} to v${p.req.version}`
+            : `Linked ${p.workItemKey} to ${p.req.id} v${p.req.version}`;
+        rawBatch.push({
+          seq: ++seq,
+          at: now,
+          type: engine.ENTRY_TYPES.REBASELINED,
+          findingId: null,
+          workItemKey: p.workItemKey,
+          requirementId: p.req.id,
+          fromVersion: p.prevLink && p.prevLink.observedVersion ? p.prevLink.observedVersion : null,
+          toVersion: p.req.version,
+          by: by || 'drift-ledger',
+          note: p.note || defaultNote,
+        });
+        if (p.fetchedItem && p.fetchedItem.key) {
+          const evalItem = { ...p.fetchedItem, requirementId: p.req.id, snapshot: p.snapshot };
+          const traceRes = engine.trace(p.workItemKey, {
+            workItems: [evalItem],
+            requirements: reqPool,
+            packs: config.packs,
+            watchedFields: config.watchedFields || [],
+            ignoreOrphans: Boolean(config.ignoreOrphans),
+            now,
+            scanFn: (input) => engine.scan({ ...input, watchedFields: config.watchedFields || [], ignoreOrphans: Boolean(config.ignoreOrphans) }),
+          });
+          const activeForItem = new Map(traceRes.findings.filter((f) => f.ruleId !== 'UNCOVERED_REQUIREMENT').map((f) => [f.id, f]));
+          for (const [id, f] of activeForItem) {
+            const s = state.get(id);
+            if (!s || s.status === 'resolved') {
+              rawBatch.push({ seq: ++seq, at: now, type: engine.ENTRY_TYPES.OPENED, findingId: id, by: by || 'drift-ledger', note: 'detected on batch link/re-baseline', finding: f });
+            }
+          }
+          for (const s of state.values()) {
+            if (s && s.status !== 'resolved' && s.finding && s.finding.workItemKey === p.workItemKey && !activeForItem.has(s.findingId)) {
+              rawBatch.push({ seq: ++seq, at: now, type: engine.ENTRY_TYPES.RESOLVED, findingId: s.findingId, workItemKey: p.workItemKey, by: by || 'drift-ledger', note: 'resolved on batch link/re-baseline' });
+            }
+          }
+        }
+      }
+      return rawBatch.length ? engine.attachHashChain(rawBatch, curEntries, { hmacKey }) : [];
+    };
+    const sealed = buildBatchLedger(baseEntries);
+    const updatedLedger = sealed.length ? await store.appendLedger(pk, sealed, baseEntries, { hmacKey, rebase: buildBatchLedger }) : baseEntries;
+    const workItemsByKey = new Map(prepared.filter((p) => p.fetchedItem && p.fetchedItem.key).map((p) => [p.workItemKey, { ...p.fetchedItem, requirementId: p.req.id, snapshot: p.snapshot }]));
+    const updatedKeys = prepared.map((p) => p.workItemKey);
+    await syncIssueDriftStatuses(pk, updatedKeys, updatedLedger, config, { background: false, workItemsByKey });
+    await maybeWriteCheckpoint(pk, config, updatedLedger, reason, by, null);
+    await buildAndSavePortfolioProject(pk, updatedLedger, [], now);
+    return { updatedKeys, entries: updatedLedger };
   }
 
   async function batchAutoLink({ projectKey, dryRun = true }, { by } = {}) {
@@ -1758,14 +1889,58 @@ function createService(deps = {}) {
     if (isDry || !matches.length) {
       return { ok: true, dryRun: true, count: matches.length, matches, linked: [] };
     }
-    const linked = [];
-    for (const m of matches.slice(0, 50)) {
-      const req = availableMap.get(m.requirementId);
-      if (!req) continue;
-      await applyLinkSnapshot(pk, m.issueKey, req, { by, note: `Batch auto-linked (${m.matchedBy})`, allReqs: availableList, config });
-      linked.push(m.issueKey);
+    const batchSize = 50;
+    const slice = matches.slice(0, batchSize);
+    const pairRequests = slice
+      .map((m) => ({ workItemKey: m.issueKey, req: availableMap.get(m.requirementId), note: `Batch auto-linked (${m.matchedBy})` }))
+      .filter((p) => p.req);
+    const { updatedKeys } = await applyBatchSnapshots(pk, pairRequests, { by, reason: 'batch-auto-link', allReqs: availableList, config });
+    const remainingCount = Math.max(0, matches.length - slice.length);
+    return {
+      ok: true,
+      dryRun: false,
+      count: updatedKeys.length,
+      totalMatched: matches.length,
+      remainingCount,
+      partial: remainingCount > 0,
+      matches,
+      linked: updatedKeys,
+    };
+  }
+
+  async function bulkRebaselineFindings({ projectKey, findingIds }, { by } = {}) {
+    const pk = await authorizeEditIssues(projectKey);
+    const ids = [...new Set((Array.isArray(findingIds) ? findingIds : []).map((id) => assertFindingId(id)))].slice(0, 50);
+    if (!ids.length) return { ok: true, count: 0, updatedWorkItems: [] };
+    const [config, entries, { requirements }] = await Promise.all([
+      getConfig(pk),
+      store.readLedger(pk, { fresh: true }),
+      cachedRequirements(pk),
+    ]);
+    const latestReqMap = new Map();
+    for (const r of requirements || []) {
+      if (!r || !r.id) continue;
+      const id = String(r.id).trim().toUpperCase();
+      if (!latestReqMap.has(id) || (Number(r.version) || 1) >= (latestReqMap.get(id).version || 1)) {
+        latestReqMap.set(id, r);
+      }
     }
-    return { ok: true, dryRun: false, count: linked.length, matches, linked };
+    const state = engine.replay(entries, { now: clock() });
+    const pairByKey = new Map();
+    for (const fid of ids) {
+      const s = state.get(fid);
+      if (!s || s.status === 'resolved' || !s.finding) continue;
+      const wk = s.finding.workItemKey;
+      const reqId = s.finding.requirementId ? String(s.finding.requirementId).trim().toUpperCase() : null;
+      if (!wk || !reqId || pairByKey.has(wk)) continue;
+      const req = latestReqMap.get(reqId);
+      if (!req) continue;
+      pairByKey.set(wk, { workItemKey: wk, req, note: `Bulk re-baselined (${s.finding.ruleId || 'drift'})` });
+    }
+    const pairs = [...pairByKey.values()];
+    if (!pairs.length) return { ok: true, count: 0, updatedWorkItems: [] };
+    const { updatedKeys } = await applyBatchSnapshots(pk, pairs, { by, reason: 'bulk-rebaseline', allReqs: [...latestReqMap.values()], config });
+    return { ok: true, count: updatedKeys.length, updatedWorkItems: updatedKeys };
   }
 
   async function getOfflineAuditBundle({ projectKey, filtered = false }) {
@@ -1783,8 +1958,18 @@ function createService(deps = {}) {
     });
   }
 
-  async function getPortfolioSummary() {
-    const raw = typeof store.getPortfolioSummary === 'function' ? await store.getPortfolioSummary() : {};
+  async function getPortfolioSummary({ limit = 50, offset = 0 } = {}) {
+    const lim = Math.max(1, Math.min(50, Number.parseInt(limit, 10) || 50));
+    const off = Math.max(0, Number.parseInt(offset, 10) || 0);
+    const allKeys =
+      typeof store.getPortfolioProjectKeys === 'function'
+        ? await store.getPortfolioProjectKeys()
+        : Object.keys((typeof store.getPortfolioSummary === 'function' ? await store.getPortfolioSummary() : {}) || {});
+    const pageKeys = allKeys.slice(off, off + lim);
+    const raw =
+      typeof store.getPortfolioSummary === 'function'
+        ? await store.getPortfolioSummary(allKeys.length ? { projectKeys: pageKeys } : undefined)
+        : {};
     const entries = Object.values(raw || {}).filter((x) => x && x.projectKey);
     const visible = [];
     await mapLimit(entries, 5, async (item) => {
@@ -1795,13 +1980,26 @@ function createService(deps = {}) {
       }
     });
     visible.sort((a, b) => (b.openHigh || 0) - (a.openHigh || 0) || (a.scoreValue || 100) - (b.scoreValue || 100));
-    return { projects: visible, totalProjects: visible.length, totalOpenHigh: visible.reduce((s, p) => s + (p.openHigh || 0), 0), totalExpiringSoon: visible.reduce((s, p) => s + (p.ackExpiringSoon || 0), 0) };
+    return {
+      projects: visible,
+      totalIndexed: allKeys.length,
+      limit: lim,
+      offset: off,
+      hasMore: off + lim < allKeys.length,
+      totalProjects: visible.length,
+      totalOpenHigh: visible.reduce((s, p) => s + (p.openHigh || 0), 0),
+      totalExpiringSoon: visible.reduce((s, p) => s + (p.ackExpiringSoon || 0), 0),
+    };
   }
 
   async function getSiteAuditLog() {
     await assertAdmin();
-    const deletions = await getSiteDeletionAudit(store);
-    return { deletions: [...deletions].reverse() };
+    const [hmacKey, deletions] = await Promise.all([
+      readSiteHmacKey(store),
+      typeof store.getSiteDeletions === 'function' ? store.getSiteDeletions({ includeArchive: true }) : getSiteDeletionAudit(store),
+    ]);
+    const verification = verifyDeletionAuditLog(deletions, hmacKey);
+    return { deletions: [...deletions].reverse(), verification };
   }
 
   async function refreshSingleRequirement({ issueKey }) {
@@ -1811,7 +2009,9 @@ function createService(deps = {}) {
     if (item && item.requirementId) {
       const cache = (await store.getReqCache(pk)) || { at: clock(), requirements: [], warnings: [] };
       const existingReq = (cache.requirements || []).find((r) => r && r.id === item.requirementId);
-      const token = configNotionDbIds(config).length ? await notionAuth.resolveToken().catch(() => null) : null;
+      const hasNotionDbs = configNotionDbIds(config).length > 0;
+      const { allowed: notionAllowed } = hasNotionDbs ? await getNotionAllowlistPolicy(pk) : { allowed: false };
+      const token = hasNotionDbs && notionAllowed ? await notionAuth.resolveToken().catch(() => null) : null;
       let refreshed = null;
       if (existingReq && existingReq.source === 'notion' && existingReq.pageId && token && typeof notion().fetchNotionPageRequirement === 'function') {
         const prefix = normalizeReqIdPrefixes(config.reqIdPrefixes);
@@ -1907,10 +2107,11 @@ function createService(deps = {}) {
       const add = engine.recordFixTask(latestEntries, f.id, { fixIssueKey: issueKey, by, note: `Fix task ${issueKey} created`, now: clock(), hmacKey });
       if (add.length) {
         const updatedLedger = await store.appendLedger(pk, add, latestEntries, { hmacKey });
+        const config = await getConfig(pk);
         if (f.workItemKey) {
-          const config = await getConfig(pk);
           await syncIssueDriftStatuses(pk, [f.workItemKey], updatedLedger, config, { background: false });
         }
+        await maybeWriteCheckpoint(pk, config, updatedLedger, 'create-fix-task', by, null);
       }
     }
     return { issueKey, linkedTo, linked, ...(linkWarning ? { linkWarning } : {}) };
@@ -2036,7 +2237,7 @@ function createService(deps = {}) {
       const pk = assertProjectKey(String(item).trim().toUpperCase());
       if (!out.includes(pk)) out.push(pk);
     }
-    return out.slice(0, 50);
+    return out.slice(0, 500);
   }
 
   async function getAdminSettings() {
@@ -2285,6 +2486,7 @@ function createService(deps = {}) {
     markNoReq,
     bulkMarkNoReq,
     batchAutoLink,
+    bulkRebaselineFindings,
     getOfflineAuditBundle,
     getPortfolioSummary,
     getSiteAuditLog,

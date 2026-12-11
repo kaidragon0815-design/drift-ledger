@@ -73,7 +73,9 @@ function AdminPageApp() {
   const [policyError, setPolicyError] = useState(null);
   const [autoscanHealth, setAutoscanHealth] = useState(null);
   const [portfolio, setPortfolio] = useState(null);
+  const [portfolioLoadingMore, setPortfolioLoadingMore] = useState(false);
   const [deletionAudit, setDeletionAudit] = useState([]);
+  const [deletionVerification, setDeletionVerification] = useState(null);
 
   // Token input — intentionally never prefilled and always cleared after save.
   const [tokenInput, setTokenInput] = useState('');
@@ -110,11 +112,14 @@ function AdminPageApp() {
       setAllowedProjectsInput(Array.isArray(res?.defaults?.allowedProjects) ? res.defaults.allowedProjects.join(', ') : '');
       setAutoscanHealth(res?.autoscanHealth || null);
       const [pRes, logRes] = await Promise.all([
-        invoke('getPortfolioSummary', {}).catch(() => null),
+        invoke('getPortfolioSummary', { limit: 50, offset: 0 }).catch(() => null),
         invoke('getSiteAuditLog', {}).catch(() => null),
       ]);
       if (pRes) setPortfolio(pRes);
-      if (logRes && Array.isArray(logRes.deletions)) setDeletionAudit(logRes.deletions);
+      if (logRes && Array.isArray(logRes.deletions)) {
+        setDeletionAudit(logRes.deletions);
+        setDeletionVerification(logRes.verification || null);
+      }
     } catch (err) {
       setLoadError(errorMessage(err, 'Failed to load Drift Ledger admin settings.'));
     } finally {
@@ -125,6 +130,26 @@ function AdminPageApp() {
   useEffect(() => {
     loadSettings();
   }, [loadSettings]);
+
+  const handleLoadMorePortfolio = async () => {
+    if (!portfolio || portfolioLoadingMore || !portfolio.hasMore) return;
+    setPortfolioLoadingMore(true);
+    try {
+      const nextOffset = (portfolio.offset || 0) + (portfolio.limit || 50);
+      const more = await invoke('getPortfolioSummary', { limit: 50, offset: nextOffset });
+      if (more && Array.isArray(more.projects)) {
+        setPortfolio((prev) => ({
+          ...more,
+          projects: [...((prev && prev.projects) || []), ...more.projects],
+          totalProjects: ((prev && prev.projects) || []).length + more.projects.length,
+          totalOpenHigh: (prev?.totalOpenHigh || 0) + (more.totalOpenHigh || 0),
+          totalExpiringSoon: (prev?.totalExpiringSoon || 0) + (more.totalExpiringSoon || 0),
+        }));
+      }
+    } finally {
+      setPortfolioLoadingMore(false);
+    }
+  };
 
   const handleSaveToken = async () => {
     const trimmed = tokenInput.trim();
@@ -586,6 +611,13 @@ function AdminPageApp() {
                       </Inline>
                     </Box>
                   ))}
+                  {portfolio.hasMore ? (
+                    <Box>
+                      <Button appearance="default" spacing="compact" isDisabled={portfolioLoadingMore} onClick={handleLoadMorePortfolio}>
+                        {portfolioLoadingMore ? 'Loading more projects...' : `Load next projects (${portfolio.projects.length}/${portfolio.totalIndexed || '?'})`}
+                      </Button>
+                    </Box>
+                  ) : null}
                 </Stack>
               ) : (
                 <Text size="small" color="color.text.subtle">
@@ -597,7 +629,14 @@ function AdminPageApp() {
 
           <Box xcss={cardStyle}>
             <Stack space="space.150">
-              <Heading size="medium">Immutable deletion audit log</Heading>
+              <Inline spread="space-between" alignBlock="center" shouldWrap>
+                <Heading size="medium">Immutable deletion audit log</Heading>
+                {deletionVerification ? (
+                  <Lozenge appearance={deletionVerification.verified ? 'success' : 'removed'}>
+                    {deletionVerification.verified ? `Chain verified (${deletionVerification.count || 0})` : 'Chain mismatch'}
+                  </Lozenge>
+                ) : null}
+              </Inline>
               {deletionAudit.length > 0 ? (
                 <Stack space="space.075">
                   {deletionAudit.slice(0, 10).map((d, idx) => (

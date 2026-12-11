@@ -819,7 +819,7 @@ export function extractWordDiff(oldVal, newVal) {
 
 /** Parse currency, percentages, plain numbers, and mm/μm engineering tolerances into comparable floats. */
 export function parseQuantitativeValue(raw) {
-  if (typeof raw === 'number') return Number.isFinite(raw) ? { value: raw, unit: '' } : null;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? { value: raw, unit: '', currency: '' } : null;
   const s = String(raw == null ? '' : raw).normalize('NFC').trim();
   if (!s) return null;
   const tol = /^(±|\+\/-)?\s*(\d+(?:\.\d+)?)\s*(mm|μm|um|cm)$/i.exec(s);
@@ -828,15 +828,17 @@ export function parseQuantitativeValue(raw) {
     if (!Number.isFinite(val)) return null;
     const unit = tol[3].toLowerCase();
     const mm = unit === 'cm' ? val * 10 : unit === 'um' || unit === 'μm' ? val / 1000 : val;
-    return { value: Number(mm.toFixed(6)), unit: 'mm', isTolerance: Boolean(tol[1]) };
+    return { value: Number(mm.toFixed(6)), unit: 'mm', currency: '', isTolerance: Boolean(tol[1]) };
   }
+  const curMatch = /\b(TWD|USD|EUR|JPY|HKD|GBP)\b|NT\$|US\$|HK\$|[$€¥£]/i.exec(s);
+  const currency = curMatch ? curMatch[0].toUpperCase() : '';
   const cleaned = s
-    .replace(/(?:NT\$|US\$|HK\$|TWD|USD|EUR|JPY|[$€¥£,])/gi, '')
+    .replace(/(?:NT\$|US\$|HK\$|TWD|USD|EUR|JPY|HKD|GBP|[$€¥£,])/gi, '')
     .replace(/%$/, '')
     .trim();
   if (!/^-?\d+(?:\.\d+)?$/.test(cleaned)) return null;
   const num = Number(cleaned);
-  return Number.isFinite(num) ? { value: num, unit: /%$/.test(s) ? '%' : '' } : null;
+  return Number.isFinite(num) ? { value: num, unit: /%$/.test(s) ? '%' : '', currency } : null;
 }
 
 /**
@@ -850,17 +852,23 @@ export function estimateReworkExposure(finding) {
     if (!ev || typeof ev.field !== 'string') continue;
     const pOld = parseQuantitativeValue(ev.actual);
     const pNew = parseQuantitativeValue(ev.expected);
-    if (!pOld || !pNew || pOld.value === pNew.value) continue;
+    if (!pOld || !pNew) continue;
+    const label = formatFieldName(ev.field);
+    if (pOld.currency && pNew.currency && pOld.currency !== pNew.currency) {
+      notes.push(`${label} currency changed (${displayValue(ev.actual)} → ${displayValue(ev.expected)}) — verify cross-currency financial exposure.`);
+      continue;
+    }
+    if (pOld.value === pNew.value) continue;
     const oldN = pOld.value;
     const newN = pNew.value;
     const diff = Number((newN - oldN).toFixed(4));
     const sign = diff > 0 ? '+' : '';
     const pct = oldN !== 0 ? ` (${sign}${(((newN - oldN) / Math.abs(oldN)) * 100).toFixed(1)}%)` : '';
-    const label = formatFieldName(ev.field);
     if (/discount|pct/i.test(ev.field)) {
       notes.push(`${label} shifted by ${sign}${diff} percentage points (${oldN}% → ${newN}%) — check pricing & margin before ship.`);
     } else if (/tolerance/i.test(ev.field) || pOld.unit === 'mm' || pNew.unit === 'mm') {
-      notes.push(`${label} tolerance shifted${pct}: ${oldN}mm → ${newN}mm — verify CNC/tooling scrap & QA risk.`);
+      const tolPrefix = /tolerance/i.test(label) ? label : `${label} tolerance`;
+      notes.push(`${tolPrefix} shifted${pct}: ${oldN}mm → ${newN}mm — verify CNC/tooling scrap & QA risk.`);
     } else if (/price|limit|deductible|budget|cost/i.test(ev.field)) {
       notes.push(`${label} variance: ${sign}${diff}${pct} (${displayValue(ev.actual)} → ${displayValue(ev.expected)}) — verify financial exposure.`);
     } else if (/quantity|qty/i.test(ev.field)) {

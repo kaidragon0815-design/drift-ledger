@@ -80,6 +80,7 @@ import {
   summarizeFindingsForFilter,
   toggleExpanded,
   trendText,
+  truncateText,
 } from './helpers.jsx';
 import { DiffDetailModal } from './DiffDetailModal.jsx';
 import { EvidenceCell } from './issueTrace.jsx';
@@ -788,16 +789,36 @@ function ProjectPageApp() {
     try {
       const res = await invoke('batchAutoLink', { projectKey, dryRun: false });
       setBatchAutoPreview(null);
+      const remNote = res?.remainingCount ? ` ${res.remainingCount} more match(es) remain — click Auto-link matched again to continue.` : '';
       setBanner({
         appearance: 'success',
         title: `Auto-linked ${res?.count || 0} work item(s)`,
-        body: `Matched exact requirement IDs / Notion & Confluence URLs and recorded baseline snapshots.`,
+        body: `Matched exact requirement IDs / Notion & Confluence URLs and recorded baseline snapshots.${remNote}`,
       });
       await loadOverview({ silent: true });
     } catch (err) {
       setError(errorMessage(err, 'Failed to batch auto-link items.'));
     } finally {
       setBatchAutoLoading(false);
+    }
+  };
+
+  const handleBulkRebaseline = async () => {
+    if (!projectKey || bulkBusy || !selectedFindingIds.length) return;
+    setBulkBusy(true);
+    try {
+      const res = await invoke('bulkRebaselineFindings', { projectKey, findingIds: selectedFindingIds });
+      setSelectedFindingIds([]);
+      setBanner({
+        appearance: 'success',
+        title: `Bulk re-baselined ${res?.count || 0} work item(s)`,
+        body: `Updated baseline snapshots to latest requirements and refreshed Ship Gate statuses.`,
+      });
+      await loadOverview({ silent: true });
+    } catch (err) {
+      setError(errorMessage(err, 'Failed to bulk re-baseline findings.'));
+    } finally {
+      setBulkBusy(false);
     }
   };
 
@@ -1027,7 +1048,6 @@ function ProjectPageApp() {
     Boolean(reqIdFilter) ||
     myItemsOnly ||
     hideToDo;
-  const hasActiveFilters = hasNarrowingFilters || (statusFilter?.value || 'all') !== 'all';
 
   const filteredFindings = filterFindings(activeFindings, {
     query: searchQuery,
@@ -1038,6 +1058,8 @@ function ProjectPageApp() {
     assigneeAccountId: myItemsOnly && currentAccountId ? currentAccountId : '',
     hideToDo,
   });
+
+  const hasActiveFilters = hasNarrowingFilters || ((statusFilter?.value || 'all') !== 'all' && filteredFindings.length < activeFindings.length);
 
   // Synchronize KPIs, Drift Score, chart & Impact Radar to active filter scope (including My items / Hide To Do).
   const scopedBaseFindings = hasActiveFilters ? filteredFindings : activeFindings;
@@ -1062,6 +1084,40 @@ function ProjectPageApp() {
   const selectedOrphanCount = activeFindings.filter(
     (f) => selectedFindingIds.includes(f.id) && f.ruleId === 'ORPHAN_WORK_ITEM' && f.workItemKey,
   ).length;
+  const selectedRebaselineCount = [
+    ...new Set(
+      activeFindings
+        .filter((f) => selectedFindingIds.includes(f.id) && f.workItemKey && f.requirementId && f.status !== 'resolved')
+        .map((f) => f.workItemKey),
+    ),
+  ].length;
+  const visibleFindingIds = filteredFindings.map((f) => f?.id).filter(Boolean);
+  const allVisibleSelected = visibleFindingIds.length > 0 && visibleFindingIds.every((id) => selectedFindingIds.includes(id));
+  const toggleAllVisibleFindings = () => {
+    if (!visibleFindingIds.length) return;
+    if (allVisibleSelected) {
+      const visibleSet = new Set(visibleFindingIds);
+      setSelectedFindingIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+    } else {
+      setSelectedFindingIds((prev) => [...new Set([...prev, ...visibleFindingIds])]);
+    }
+  };
+  const findingsTableHead = {
+    cells: [
+      {
+        key: 'select',
+        content: (
+          <Checkbox
+            name="select-all-visible"
+            label=""
+            isChecked={allVisibleSelected}
+            onChange={toggleAllVisibleFindings}
+          />
+        ),
+      },
+      ...FINDINGS_HEAD.cells.slice(1),
+    ],
+  };
 
   const handleBulkNoReq = async (explicitKeys = null) => {
     if (!projectKey || bulkBusy) return;
@@ -1813,16 +1869,30 @@ function ProjectPageApp() {
                     Finds unlinked Jira issues mentioning exact REQ IDs, Notion links, or Confluence page URLs and links them in one batch.
                   </Text>
                   {batchAutoPreview ? (
-                    <Inline space="space.100" alignBlock="center" shouldWrap>
-                      <Lozenge appearance={batchAutoPreview.count > 0 ? 'inprogress' : 'default'}>
-                        {`${batchAutoPreview.count || 0} exact match(es) ready`}
-                      </Lozenge>
-                      {batchAutoPreview.count > 0 ? (
-                        <Button appearance="primary" spacing="compact" isDisabled={batchAutoLoading || !canEditIssues} onClick={handleApplyBatchAutoLink}>
-                          {`Link all ${batchAutoPreview.count}`}
-                        </Button>
+                    <Stack space="space.075">
+                      <Inline space="space.100" alignBlock="center" shouldWrap>
+                        <Lozenge appearance={batchAutoPreview.count > 0 ? 'inprogress' : 'default'}>
+                          {`${batchAutoPreview.count || 0} exact match(es) ready`}
+                        </Lozenge>
+                        {batchAutoPreview.count > 0 ? (
+                          <Button appearance="primary" spacing="compact" isDisabled={batchAutoLoading || !canEditIssues} onClick={handleApplyBatchAutoLink}>
+                            {batchAutoPreview.count > 50 ? 'Link first 50 matches' : `Link all ${batchAutoPreview.count}`}
+                          </Button>
+                        ) : null}
+                      </Inline>
+                      {Array.isArray(batchAutoPreview.matches) && batchAutoPreview.matches.length > 0 ? (
+                        <Stack space="space.025">
+                          {batchAutoPreview.matches.slice(0, 8).map((m) => (
+                            <Text key={`autolink-${m.issueKey}`} size="small" color="color.text.subtle">
+                              {`${m.issueKey} → ${m.requirementId} (${m.matchedBy}) — ${truncateText(m.summary || '', 48)}`}
+                            </Text>
+                          ))}
+                          {batchAutoPreview.matches.length > 8 ? (
+                            <Text size="small" color="color.text.subtle">{`… and ${batchAutoPreview.matches.length - 8} more match(es)`}</Text>
+                          ) : null}
+                        </Stack>
                       ) : null}
-                    </Inline>
+                    </Stack>
                   ) : null}
                 </Stack>
               </Box>
@@ -2359,6 +2429,15 @@ function ProjectPageApp() {
                                   >
                                     {groupedView ? 'Grouped by issue' : 'Flat list'}
                                   </Button>
+                                  {!isPreviewMode && canEditIssues ? (
+                                    <Button
+                                      appearance="default"
+                                      isDisabled={batchAutoLoading}
+                                      onClick={handlePreviewBatchAutoLink}
+                                    >
+                                      {batchAutoLoading ? 'Scanning matches...' : 'Auto-link matched'}
+                                    </Button>
+                                  ) : null}
                                   {hasActiveFilters ? (
                                     <Button appearance="subtle" onClick={resetAllFilters}>
                                       Show all
@@ -2366,6 +2445,45 @@ function ProjectPageApp() {
                                   ) : null}
                                 </Inline>
                             </Grid>
+
+                            {batchAutoPreview ? (
+                              <Box xcss={checklistBoxStyle}>
+                                <Stack space="space.075">
+                                  <Inline spread="space-between" alignBlock="center" shouldWrap>
+                                    <Inline space="space.075" alignBlock="center">
+                                      <Text weight="semibold">Auto-link candidate preview</Text>
+                                      <Lozenge appearance={batchAutoPreview.count > 0 ? 'inprogress' : 'default'}>
+                                        {`${batchAutoPreview.count || 0} match(es)`}
+                                      </Lozenge>
+                                    </Inline>
+                                    <Inline space="space.075">
+                                      {batchAutoPreview.count > 0 ? (
+                                        <Button appearance="primary" spacing="compact" isDisabled={batchAutoLoading || !canEditIssues} onClick={handleApplyBatchAutoLink}>
+                                          {batchAutoPreview.count > 50 ? 'Link first 50 matches' : `Link all ${batchAutoPreview.count}`}
+                                        </Button>
+                                      ) : null}
+                                      <Button appearance="subtle" spacing="compact" onClick={() => setBatchAutoPreview(null)}>
+                                        Dismiss
+                                      </Button>
+                                    </Inline>
+                                  </Inline>
+                                  {Array.isArray(batchAutoPreview.matches) && batchAutoPreview.matches.length > 0 ? (
+                                    <Stack space="space.025">
+                                      {batchAutoPreview.matches.slice(0, 8).map((m) => (
+                                        <Text key={`toolbar-autolink-${m.issueKey}`} size="small" color="color.text.subtle">
+                                          {`${m.issueKey} → ${m.requirementId} (${m.matchedBy}) — ${truncateText(m.summary || '', 56)}`}
+                                        </Text>
+                                      ))}
+                                      {batchAutoPreview.matches.length > 8 ? (
+                                        <Text size="small" color="color.text.subtle">{`… and ${batchAutoPreview.matches.length - 8} more match(es)`}</Text>
+                                      ) : null}
+                                    </Stack>
+                                  ) : (
+                                    <Text size="small" color="color.text.subtle">No unlinked issues with exact REQ IDs, Notion URLs, or Confluence links found.</Text>
+                                  )}
+                                </Stack>
+                              </Box>
+                            ) : null}
 
                             {reqIdFilter || hasActiveFilters ? (
                               <Inline space="space.100" alignBlock="center" shouldWrap>
@@ -2387,15 +2505,17 @@ function ProjectPageApp() {
                             <BulkActionBar
                               selectedCount={selectedFindingIds.length}
                               orphanCount={selectedOrphanCount}
+                              rebaselineCount={selectedRebaselineCount}
                               canEditIssues={!isPreviewMode && canEditIssues}
                               submitting={bulkBusy}
                               onBulkAck={openBulkAckModal}
                               onBulkNoReq={() => handleBulkNoReq()}
+                              onBulkRebaseline={handleBulkRebaseline}
                               onClear={() => setSelectedFindingIds([])}
                             />
 
                             <DynamicTable
-                              head={FINDINGS_HEAD}
+                              head={findingsTableHead}
                               rows={rows}
                               rowsPerPage={15}
                               isLoading={scanning}
@@ -2732,7 +2852,9 @@ function ProjectPageApp() {
         {ackTarget ? (
           <Modal onClose={closeAckModal} width="medium">
             <ModalHeader>
-              <ModalTitle>{ackTarget.note ? 'Edit acknowledgement note' : 'Acknowledge drift finding'}</ModalTitle>
+              <ModalTitle>
+                {bulkAckMode ? 'Bulk acknowledge drift findings' : ackTarget.note ? 'Edit acknowledgement note' : 'Acknowledge drift finding'}
+              </ModalTitle>
             </ModalHeader>
             <ModalBody>
               <Stack space="space.150">
@@ -2781,7 +2903,7 @@ function ProjectPageApp() {
                 Cancel
               </Button>
               <Button appearance="primary" isDisabled={ackSubmitting} onClick={handleAcknowledge}>
-                {ackSubmitting ? 'Saving...' : ackTarget.note ? 'Save note' : 'Acknowledge finding'}
+                {ackSubmitting ? 'Saving...' : bulkAckMode ? 'Acknowledge selected' : ackTarget.note ? 'Save note' : 'Acknowledge finding'}
               </Button>
             </ModalFooter>
           </Modal>

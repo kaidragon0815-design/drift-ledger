@@ -125,12 +125,18 @@ function parseRequirementTable(body, pageMeta = {}, opts = {}) {
     // Support Confluence Page Properties 2-column vertical Key | Value tables (e.g. hardware/ECO specs).
     const twoCol = rows.length >= 2 && rows.every((r) => Array.isArray(r) && r.length === 2);
     if (twoCol) {
-      const hasIdKey = rows.some(
+      const cleanRows = rows.filter((r, rIdx) => {
+        if (rIdx > 0) return true;
+        const kTxt = String(Array.isArray(r[0]) ? r[0].join(' ') : r[0] || '').trim();
+        const vTxt = String(Array.isArray(r[1]) ? r[1].join(' ') : r[1] || '').trim();
+        return !(/^(property|field|key|attribute|項目|欄位|屬性|名稱)$/i.test(kTxt) && /^(value|content|details|val|值|內容|數值)$/i.test(vTxt));
+      });
+      const hasIdKey = cleanRows.some(
         (r) => isHeaderRow([r[0], r[1]]) || ['id', 'iD'].includes(toFieldKey(Array.isArray(r[0]) ? r[0].join(' ') : r[0])),
       );
-      if (hasIdKey) {
-        const kvHeader = rows.map((r) => (Array.isArray(r[0]) ? r[0].join(' ') : String(r[0] || '')));
-        const kvRow = rows.map((r) => r[1]);
+      if (hasIdKey && cleanRows.length >= 1) {
+        const kvHeader = cleanRows.map((r) => (Array.isArray(r[0]) ? r[0].join(' ') : String(r[0] || '')));
+        const kvRow = cleanRows.map((r) => r[1]);
         const parsed = rowsToRequirements(kvHeader, [kvRow], base, { reqIdPrefixes: opts.reqIdPrefixes });
         if (parsed.length > 0) {
           if (Array.isArray(parsed.parseWarnings)) parseWarnings.push(...parsed.parseWarnings);

@@ -57,6 +57,8 @@ async function writeJiraCheckpoint({ jira, issueKey, projectKey, seq = 0, totalE
 
 async function recordSiteDeletionAudit(store, record, hmacKey = null) {
   if (!store || typeof store.appendSiteDeletion !== 'function') return null;
+  const existing = typeof store.getSiteDeletions === 'function' ? await store.getSiteDeletions().catch(() => []) : [];
+  const prev = Array.isArray(existing) && existing.length ? existing[existing.length - 1] : null;
   const payload = {
     projectKey: record.projectKey,
     by: record.by || null,
@@ -65,6 +67,7 @@ async function recordSiteDeletionAudit(store, record, hmacKey = null) {
     lastSeq: Number(record.lastSeq) || 0,
     deletedHeadHash: record.deletedHeadHash || null,
     clearLinks: Boolean(record.clearLinks),
+    prevDigest: (prev && prev.digest) || null,
   };
   const sigInput = JSON.stringify(payload);
   const digest = crypto.createHash('sha256').update(sigInput).digest('hex');
@@ -72,6 +75,43 @@ async function recordSiteDeletionAudit(store, record, hmacKey = null) {
   const entry = { ...payload, digest, ...(hmac ? { hmacPrefix: hmac.slice(0, 16) } : {}) };
   await store.appendSiteDeletion(entry);
   return entry;
+}
+
+function verifyDeletionAuditLog(entries, hmacKey = null) {
+  const list = Array.isArray(entries) ? entries : [];
+  if (!list.length) return { verified: true, count: 0, reason: null };
+  let expectedPrev = null;
+  for (let i = 0; i < list.length; i += 1) {
+    const e = list[i];
+    if (!e || typeof e !== 'object' || !e.digest) {
+      return { verified: false, count: list.length, brokenAtIndex: i, reason: `Missing deletion digest at index ${i}` };
+    }
+    const payload = {
+      projectKey: e.projectKey,
+      by: e.by || null,
+      at: e.at || null,
+      deletedEntries: Number(e.deletedEntries) || 0,
+      lastSeq: Number(e.lastSeq) || 0,
+      deletedHeadHash: e.deletedHeadHash || null,
+      clearLinks: Boolean(e.clearLinks),
+      prevDigest: e.prevDigest || null,
+    };
+    const expectedDigest = crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+    if (e.digest !== expectedDigest) {
+      return { verified: false, count: list.length, brokenAtIndex: i, reason: `Deletion audit digest mismatch at index ${i}` };
+    }
+    if (i > 0 && expectedPrev && e.prevDigest !== expectedPrev) {
+      return { verified: false, count: list.length, brokenAtIndex: i, reason: `Broken deletion audit chain at index ${i}` };
+    }
+    if (hmacKey && e.hmacPrefix) {
+      const expectedPrefix = crypto.createHmac('sha256', String(hmacKey)).update(e.digest).digest('hex').slice(0, 16);
+      if (e.hmacPrefix !== expectedPrefix) {
+        return { verified: false, count: list.length, brokenAtIndex: i, reason: `Deletion audit HMAC mismatch at index ${i}` };
+      }
+    }
+    expectedPrev = e.digest;
+  }
+  return { verified: true, count: list.length, reason: null };
 }
 
 async function getSiteDeletionAudit(store) {
@@ -109,6 +149,7 @@ module.exports = {
   ensureSiteHmacKey,
   writeJiraCheckpoint,
   recordSiteDeletionAudit,
+  verifyDeletionAuditLog,
   getSiteDeletionAudit,
   buildOfflineAuditBundle,
 };

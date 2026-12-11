@@ -63,6 +63,13 @@ const SPECIAL = {
   version: 'version', ver: 'version', 版本: 'version',
   status: 'status', 狀態: 'status',
   acceptance: 'acceptance', acceptanceCriteria: 'acceptance', 驗收條件: 'acceptance',
+  // Traditional Chinese PLM / mold-eco domain synonyms mapped directly to canonical pack fields
+  公差: 'tolerance',
+  材質: 'material', 材料: 'material',
+  圖面版次: 'drawingRev', 版次: 'drawingRev',
+  圖檔: 'drawingFile',
+  eco編號: 'ecoNumber', 設變編號: 'ecoNumber',
+  生效日: 'revEffectiveDate', 版次生效日: 'revEffectiveDate',
 };
 
 /** Fields that hold versions / revisions / identifiers: always kept as strings. */

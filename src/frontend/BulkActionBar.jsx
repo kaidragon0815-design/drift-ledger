@@ -14,7 +14,17 @@ const bulkBarStyle = xcss({
   padding: 'space.150',
 });
 
-export function BulkActionBar({ selectedCount = 0, orphanCount = 0, canEditIssues = false, submitting = false, onBulkAck, onBulkNoReq, onClear }) {
+export function BulkActionBar({
+  selectedCount = 0,
+  orphanCount = 0,
+  rebaselineCount = 0,
+  canEditIssues = false,
+  submitting = false,
+  onBulkAck,
+  onBulkNoReq,
+  onBulkRebaseline,
+  onClear,
+}) {
   if (!selectedCount) return null;
   return (
     <Box xcss={bulkBarStyle}>
@@ -24,6 +34,11 @@ export function BulkActionBar({ selectedCount = 0, orphanCount = 0, canEditIssue
           <Button appearance="primary" spacing="compact" isDisabled={!canEditIssues || submitting} onClick={onBulkAck}>
             Bulk Acknowledge
           </Button>
+          {rebaselineCount > 0 && typeof onBulkRebaseline === 'function' ? (
+            <Button appearance="default" spacing="compact" isDisabled={!canEditIssues || submitting} onClick={onBulkRebaseline}>
+              {`Bulk Re-baseline (${rebaselineCount})`}
+            </Button>
+          ) : null}
           {orphanCount > 0 ? (
             <Button appearance="default" spacing="compact" isDisabled={!canEditIssues || submitting} onClick={onBulkNoReq}>
               {`Mark ${orphanCount} as no-req`}

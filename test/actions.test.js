@@ -89,6 +89,7 @@ test('resolver handlers use extension context and default loadDemo to dryRun', a
       'batchAutoLink',
       'bulkAcknowledgeFindings',
       'bulkMarkNoReq',
+      'bulkRebaselineFindings',
       'clearProjectData',
       'createFixTask',
       'createNotionDemoItems',

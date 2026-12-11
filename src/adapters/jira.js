@@ -170,10 +170,12 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
     let truncated = false;
     let skippedSecurity = 0;
     if (twoPhase) {
+      const linkedMaxIssues = Math.max(maxIssues, 1500);
+      const linkedMaxPages = Math.max(maxPages, 30);
       try {
         const s1 = await runPagedJql(`project = "${key}" AND issue.property["${LINK_PROPERTY}"].requirementId IS NOT EMPTY ORDER BY updated DESC`, {
-          maxIssues,
-          maxPages,
+          maxIssues: linkedMaxIssues,
+          maxPages: linkedMaxPages,
           seenKeys,
           items,
         });
@@ -184,9 +186,19 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
         if (!e || e.status !== 400) throw e;
       }
     }
-    if (items.length < maxIssues) {
+    if (!twoPhase && items.length < maxIssues) {
       const s2 = await runPagedJql(`project = "${key}" ORDER BY updated DESC`, {
         maxIssues,
+        maxPages,
+        seenKeys,
+        items,
+      });
+      if (s2.truncated) truncated = true;
+      skippedSecurity += s2.skippedSecurity;
+    } else if (twoPhase) {
+      const phase2Target = Math.max(maxIssues, items.length + 250);
+      const s2 = await runPagedJql(`project = "${key}" ORDER BY updated DESC`, {
+        maxIssues: phase2Target,
         maxPages,
         seenKeys,
         items,

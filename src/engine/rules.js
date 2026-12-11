@@ -35,6 +35,30 @@ function fileStem(base) {
   return dot > 0 ? base.slice(0, dot) : base;
 }
 
+function fileExt(base) {
+  const dot = base.lastIndexOf('.');
+  return dot > 0 ? base.slice(dot + 1).toLowerCase() : '';
+}
+
+const EQUIVALENT_EXT_GROUPS = [
+  new Set(['step', 'stp']),
+  new Set(['igs', 'iges']),
+  new Set(['jpg', 'jpeg']),
+  new Set(['tif', 'tiff']),
+  new Set(['doc', 'docx']),
+];
+
+function fileMatchesExpected(attBase, expectedBase) {
+  if (!attBase || !expectedBase) return false;
+  if (attBase === expectedBase) return true;
+  const expExt = fileExt(expectedBase);
+  const attExt = fileExt(attBase);
+  if (!expExt) return fileStem(attBase) === fileStem(expectedBase);
+  if (fileStem(attBase) !== fileStem(expectedBase)) return false;
+  if (attExt === expExt) return true;
+  return EQUIVALENT_EXT_GROUPS.some((grp) => grp.has(expExt) && grp.has(attExt));
+}
+
 /** R1 REQ_CHANGED_AFTER_START: requirement re-versioned after work started/finished. */
 function reqChangedAfterStart(ctx) {
   const ruleId = RULE_IDS.R1;
@@ -183,14 +207,15 @@ function keyFieldMismatch(ctx) {
     for (const fileField of requiredFileFields) {
       if (skipFields.has(fileField) || !isSet(req.fields[fileField])) continue;
       if (checks.some((c) => c.field === fileField)) continue;
-      const expectedRaw = Array.isArray(req.fields[fileField]) ? req.fields[fileField][0] : req.fields[fileField];
-      const expectedBase = normFileBase(expectedRaw);
-      if (!expectedBase) continue;
+      const expectedList = (Array.isArray(req.fields[fileField]) ? req.fields[fileField] : [req.fields[fileField]])
+        .map((x) => (x == null ? '' : String(x).trim()))
+        .filter((x) => normFileBase(x));
+      if (!expectedList.length) continue;
       if (itemAttachments.length === 0) {
         if (item.statusCategory !== 'new') {
           checks.push({
             field: fileField,
-            expected: expectedRaw,
+            expected: expectedList.join(', '),
             actual: '(no attachments)',
             source: 'jira',
             watched: true,
@@ -199,19 +224,23 @@ function keyFieldMismatch(ctx) {
         }
         continue;
       }
-      const expectedStem = fileStem(expectedBase);
-      const expectedHasRejectWord = REJECTED_FILE_TOKEN_RE.test(expectedBase);
-      const matched = itemAttachments.some((a) => {
-        if (a.size !== undefined && a.size !== null && Number(a.size) === 0) return false;
-        const attBase = normFileBase(a.filename);
-        if (!attBase) return false;
-        if (!expectedHasRejectWord && REJECTED_FILE_TOKEN_RE.test(attBase)) return false;
-        return attBase === expectedBase || fileStem(attBase) === expectedStem;
-      });
-      if (!matched) {
+      const missingFiles = [];
+      for (const expRaw of expectedList) {
+        const expectedBase = normFileBase(expRaw);
+        const expectedHasRejectWord = REJECTED_FILE_TOKEN_RE.test(expectedBase);
+        const matched = itemAttachments.some((a) => {
+          if (a.size !== undefined && a.size !== null && Number(a.size) === 0) return false;
+          const attBase = normFileBase(a.filename);
+          if (!attBase) return false;
+          if (!expectedHasRejectWord && REJECTED_FILE_TOKEN_RE.test(attBase)) return false;
+          return fileMatchesExpected(attBase, expectedBase);
+        });
+        if (!matched) missingFiles.push(expRaw);
+      }
+      if (missingFiles.length) {
         checks.push({
           field: fileField,
-          expected: expectedRaw,
+          expected: missingFiles.length === expectedList.length ? expectedList.join(', ') : `Missing: ${missingFiles.join(', ')}`,
           actual: itemAttachments.map((a) => (Number(a.size) === 0 ? `${a.filename} (0 bytes)` : a.filename)).slice(0, 5).join(', '),
           source: 'jira',
           watched: true,

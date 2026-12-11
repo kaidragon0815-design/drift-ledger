@@ -203,22 +203,45 @@ function attachHashChain(newEntries, priorEntries, { hmacKey } = {}) {
   let prevHash = sortedPrior.length && sortedPrior[sortedPrior.length - 1].hash ? sortedPrior[sortedPrior.length - 1].hash : null;
   const sealed = [];
   for (const raw of newEntries || []) {
-    const preDigest = computeEvidenceDigest(raw);
-    const copy = boundEntryForStorage({ ...raw, evidenceDigest: preDigest }, 1150);
-    copy.evidenceDigest = preDigest;
-    copy.storedDigest = computeStoredDigest(copy);
-    if (prevHash) copy.prevHash = prevHash;
-    else delete copy.prevHash;
-    copy.hash = computeEntryHash(copy, prevHash);
-    if (hmacKey) copy.hmac = computeEntryHmac(copy.hash, hmacKey);
+    const cleanRaw = { ...(raw || {}) };
+    delete cleanRaw.storedDigest;
+    delete cleanRaw.prevHash;
+    delete cleanRaw.hash;
+    delete cleanRaw.hmac;
+    const preDigest = cleanRaw.truncated && cleanRaw.evidenceDigest ? cleanRaw.evidenceDigest : computeEvidenceDigest(cleanRaw);
+    // Reserve ~245B (no HMAC) or ~320B (with HMAC) for storedDigest, prevHash, hash and hmac; fall back to 680B only if sealed exceeds 1150B.
+    const rawBudget = hmacKey ? 830 : 905;
+    let copy = boundEntryForStorage({ ...cleanRaw, evidenceDigest: preDigest }, rawBudget);
+    const sealEntry = (target) => {
+      target.evidenceDigest = preDigest;
+      target.storedDigest = computeStoredDigest(target);
+      if (prevHash) target.prevHash = prevHash;
+      else delete target.prevHash;
+      target.hash = computeEntryHash(target, prevHash);
+      if (hmacKey) target.hmac = computeEntryHmac(target.hash, hmacKey);
+      return target;
+    };
+    sealEntry(copy);
+    if (Buffer.byteLength(JSON.stringify(copy), 'utf8') > 1150) {
+      copy = sealEntry(boundEntryForStorage({ ...cleanRaw, evidenceDigest: preDigest }, 680));
+    }
     prevHash = copy.hash;
     sealed.push(copy);
   }
   return sealed;
 }
 
+function timingSafeHexEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
 /** Verify tamper-evident 256-bit SHA-256 hash chain, stored digests (including truncated entries), and optional HMAC. */
-function verifyLedgerIntegrity(entries, { hmacKey } = {}) {
+function verifyLedgerIntegrity(entries, { hmacKey, allowUnsignedHmac = false } = {}) {
   const list = sortedEntries(entries);
   if (!list.length) {
     return { verified: false, status: 'empty', totalEntries: 0, hashedEntries: 0, brokenAtSeq: null, reason: 'Ledger has no entries yet' };
@@ -228,6 +251,7 @@ function verifyLedgerIntegrity(entries, { hmacKey } = {}) {
     return { verified: false, status: 'unverified_legacy', totalEntries: list.length, hashedEntries: 0, brokenAtSeq: null, reason: 'Legacy unhashed entries only' };
   }
   let started = false;
+  let seenHmac = false;
   let prevHash = null;
   let legacyCount = 0;
   let truncatedCount = 0;
@@ -317,8 +341,22 @@ function verifyLedgerIntegrity(entries, { hmacKey } = {}) {
         reason: `Hash mismatch at seq ${e.seq}`,
       };
     }
+    if (seenHmac && !e.hmac) {
+      return {
+        verified: false,
+        status: 'tampered',
+        totalEntries: list.length,
+        hashedEntries: hashed.length,
+        legacyCount,
+        truncatedCount,
+        brokenAtSeq: e.seq,
+        reason: `HMAC stripped after HMAC-signed entry at seq ${e.seq}`,
+      };
+    }
+    if (e.hmac) seenHmac = true;
     if (hmacKey && e.hmac) {
-      if (e.hmac !== computeEntryHmac(e.hash, hmacKey)) {
+      const expectedHmac = computeEntryHmac(e.hash, hmacKey);
+      if (!timingSafeHexEqual(e.hmac, expectedHmac)) {
         return {
           verified: false,
           status: 'tampered',
@@ -348,6 +386,22 @@ function verifyLedgerIntegrity(entries, { hmacKey } = {}) {
       lastSeq: list[list.length - 1].seq || 0,
       brokenAtSeq: null,
       reason: `${legacyCount} legacy unhashed prefix entry(ies) before hash chain start`,
+    };
+  }
+  if (hmacKey && !allowUnsignedHmac && hmacVerifiedCount < hashed.length) {
+    return {
+      verified: false,
+      chainIntact: true,
+      status: 'hmac_missing',
+      totalEntries: list.length,
+      hashedEntries: hashed.length,
+      legacyCount: 0,
+      truncatedCount,
+      hmacVerifiedCount,
+      headHash: prevHash,
+      lastSeq: list[list.length - 1].seq || 0,
+      brokenAtSeq: null,
+      reason: `Site HMAC key active, but ${hashed.length - hmacVerifiedCount} hashed entry(ies) lack HMAC signature`,
     };
   }
   return {

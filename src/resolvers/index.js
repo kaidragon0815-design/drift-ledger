@@ -141,9 +141,18 @@ function buildHandlers(serviceFactory = () => createService()) {
         { projectKey: projectKeyFrom(payload, context), dryRun: !(payload && payload.dryRun === false) },
         who(context),
       ),
+    bulkRebaselineFindings: async ({ payload, context, svc }) =>
+      svc().bulkRebaselineFindings(
+        { projectKey: projectKeyFrom(payload, context), findingIds: payload && payload.findingIds },
+        who(context),
+      ),
     getOfflineAuditBundle: async ({ payload, context, svc }) =>
       svc().getOfflineAuditBundle({ projectKey: projectKeyFrom(payload, context), filtered: Boolean(payload && payload.filtered) }),
-    getPortfolioSummary: async ({ svc }) => svc().getPortfolioSummary(),
+    getPortfolioSummary: async ({ payload, svc }) =>
+      svc().getPortfolioSummary({
+        limit: payload && payload.limit,
+        offset: payload && payload.offset,
+      }),
     getSiteAuditLog: async ({ svc }) => svc().getSiteAuditLog(),
     refreshSingleRequirement: async ({ payload, context, svc }) =>
       svc().refreshSingleRequirement({ issueKey: issueKeyFrom(payload, context) }),

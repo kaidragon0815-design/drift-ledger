@@ -1,40 +1,62 @@
 // Drift Ledger — zero-dependency offline SOC 2 / ledger JSON bundle verifier. Created 2026-12-06.
-// Usage: node scripts/verify-bundle.js <bundle.json>
+// Usage: node scripts/verify-bundle.js <bundle.json> [--expected-head <hash>] [--hmac-key <hex>]
 'use strict';
 
 const fs = require('node:fs');
 const { verifyLedgerIntegrity } = require('../src/engine/ledger');
 
-function verifyBundleObject(bundle) {
+function parseCliArgs(argv) {
+  const out = { file: null, expectedHead: null, hmacKey: null };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--expected-head' && argv[i + 1]) {
+      out.expectedHead = argv[++i];
+    } else if (a === '--hmac-key' && argv[i + 1]) {
+      out.hmacKey = argv[++i];
+    } else if (!a.startsWith('-') && !out.file) {
+      out.file = a;
+    }
+  }
+  return out;
+}
+
+function verifyBundleObject(bundle, { expectedHead = null, hmacKey = null } = {}) {
   if (!bundle || !Array.isArray(bundle.entries)) {
     return { ok: false, error: 'Invalid audit bundle: missing entries array' };
   }
-  const integrity = verifyLedgerIntegrity(bundle.entries);
+  const integrity = verifyLedgerIntegrity(bundle.entries, hmacKey ? { hmacKey } : {});
   const last = bundle.entries.length ? [...bundle.entries].sort((a, b) => (a.seq || 0) - (b.seq || 0)).at(-1) : null;
   const declaredHead = bundle.summary && bundle.summary.headHash ? bundle.summary.headHash : null;
-  const headMatches = !declaredHead || (last && last.hash === declaredHead);
+  const headMatches = bundle.entries.length === 0 ? !declaredHead : Boolean(declaredHead && last && last.hash === declaredHead);
+  const checkpointMatches = !expectedHead || Boolean(last && last.hash === expectedHead);
+  const actualHmacCount = bundle.entries.filter((e) => Boolean(e && e.hmac)).length;
+  const declaredHmacCount =
+    bundle.summary && typeof bundle.summary.hmacProtectedCount === 'number' ? bundle.summary.hmacProtectedCount : null;
+  const hmacCountMatches = declaredHmacCount === null || actualHmacCount >= declaredHmacCount;
   return {
-    ok: integrity.verified && headMatches,
+    ok: integrity.verified && headMatches && checkpointMatches && hmacCountMatches,
     projectKey: bundle.projectKey || null,
     schema: bundle.schema || null,
     partialExport: Boolean(bundle.partialExport),
     checkpointIssueKey: bundle.checkpointIssueKey || null,
     headHash: (last && last.hash) || null,
     headMatches,
+    checkpointMatches,
+    hmacCountMatches,
     integrity,
   };
 }
 
 if (require.main === module) {
-  const file = process.argv[2];
+  const { file, expectedHead, hmacKey } = parseCliArgs(process.argv.slice(2));
   if (!file) {
-    console.error('Usage: node scripts/verify-bundle.js <bundle.json>');
+    console.error('Usage: node scripts/verify-bundle.js <bundle.json> [--expected-head <hash>] [--hmac-key <hex>]');
     process.exit(2);
   }
   const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-  const result = verifyBundleObject(raw);
+  const result = verifyBundleObject(raw, { expectedHead, hmacKey });
   console.log(JSON.stringify(result, null, 2));
   process.exit(result.ok ? 0 : 1);
 }
 
-module.exports = { verifyBundleObject };
+module.exports = { verifyBundleObject, parseCliArgs };
