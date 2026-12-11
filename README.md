@@ -3,7 +3,7 @@
 
 > **An append-only, evidence-backed ledger of where Jira work items have drifted from the requirement they were built against — 100% deterministic, zero AI guesswork.**
 
-Built on **Atlassian Forge** (`v3.6.0`, MIT License) for **Codegeist 2026** (Category: *Apps for Business Teams*).
+Built on **Atlassian Forge** (`v3.6.1`, MIT License) for **Codegeist 2026** (Category: *Apps for Business Teams*).
 
 ---
 
@@ -24,7 +24,7 @@ Business teams rarely fail because nobody wrote the requirement down. They fail 
 
 - **Tamper-Evident Dual-Digest + Secret HMAC Hash-Chained Ledger & Offline Verifier:** Current finding state is derived deterministically by replaying immutable ledger entries (`FINDING_OPENED`, `FINDING_UPDATED`, `FINDING_ACKNOWLEDGED`, `FINDING_RESOLVED`, `REBASELINED`, `SCAN`) protected by a 256-bit SHA-256 chain (`prevHash` → `hash`), pre-truncation `evidenceDigest`, persisted `storedDigest` (even on compressed `truncated: true` entries), per-site encrypted `kvs.setSecret('ledger:hmac-key')` HMAC signatures (fail-closed against HMAC stripping), CAS optimistic retry (`ledgerhead:<pk>`), optional external Jira Comment Audit Checkpoints (`[DRIFT-LEDGER-CHECKPOINT v1]`), forward hash-chained site deletion audit (`siteaudit:deletions`), and a zero-dependency CLI verifier (`scripts/verify-bundle.js --expected-head <hash> --hmac-key <hex>`).
 - **Native Jira Workflow Ship Gates & O(1) Jira Automation (`jira:workflowValidator` + `jira:entityProperty`):** Pre-registers two zero-cold-start Jira Expression validators (`Drift Ledger — Block open high-risk drift` and `Strict compliance gate`) reading `issue.properties['drift-ledger.status']` synchronized via Delta Gate (>100 issues, auto-unlock on `RESOLVED`), plus `jira:entityProperty` index (`drift-ledger.link`) for two-phase JQL, O(1) incremental updates, closed-loop `Fix-task Done` auto-rebaselining (`Won't Do` safely ignored), and optional interactive `drift-high` label syncing.
-- **100% Deterministic Rule Engine (No Forge LLM):** Pure JavaScript engine (`src/engine/`) with zero `@forge/*` dependencies and zero external AI calls (`@forge/llm` is never used). Designed as the deterministic System of Record complementing probabilistic AI copilots, verified by **`209` automated tests** via `node --test` (`0` ESLint errors, `0` `forge lint` warnings) plus end-to-end Rovo/MCP verification (`npm run verify:rovo`). See [docs/STATUS_LEDGER.md](docs/STATUS_LEDGER.md) for the complete verification & benchmark ledger.
+- **100% Deterministic Rule Engine (No Forge LLM):** Pure JavaScript engine (`src/engine/`) with zero `@forge/*` dependencies and zero external AI calls (`@forge/llm` is never used). Designed as the deterministic System of Record complementing probabilistic AI copilots, verified by **`210` automated tests** via `node --test` (`0` ESLint errors, `0` `forge lint` warnings) plus end-to-end Rovo/MCP verification (`npm run verify:rovo`). See [docs/STATUS_LEDGER.md](docs/STATUS_LEDGER.md) for the complete verification & benchmark ledger.
 - **7 Core Rules (`R1`–`R7`) + 4 Business Rule Packs (`11` rules total):** Out-of-the-box support for cosmetics e-commerce campaigns (`campaign`), precision mold ECOs (`mold-eco`), print & packaging proofs (`print-proof`), and insurance broker policy terms (`insurance`), plus custom project-level high-risk watched fields (`watchedFields`).
 - **One Engine, Three Doors:**
   1. **Jira UI Kit (`@forge/react`, 4 modules):**

@@ -11,7 +11,7 @@ const { PACKS_BY_KEY } = require('./engine/packs');
 const { createStore, createMemoKvs } = require('./storage');
 const { createTimings } = require('./timing');
 const { createJiraClient, assertProjectKey, assertIssueKey, projectKeyOf } = require('./adapters/jira');
-const { FORBIDDEN_FIELD_KEYS, buildReqIdRegex, normalizeReqIdPrefixes } = require('./adapters/text');
+const { isForbiddenFieldKey, buildReqIdRegex, normalizeReqIdPrefixes } = require('./adapters/text');
 // Lazy requires: the Confluence / Notion adapters and the demo loader (with its fixtures) are only needed
 // by scans, config sources and demo loading. Requiring them on first use keeps module evaluation during a
 // cold start (e.g. the latency-critical issue panel) smaller. Node caches the module after the first call.
@@ -208,7 +208,7 @@ function normalizeConfig(input = {}) {
           .filter(Boolean);
     const watchedFields = [...new Set(rawWatched.map((f) => String(f).trim()).filter(Boolean))];
     for (const f of watchedFields) {
-      if (!/^[\p{L}\p{N}][\p{L}\p{N}_.-]{0,49}$/u.test(f) || FORBIDDEN_FIELD_KEYS.has(f)) {
+      if (!/^[\p{L}\p{N}][\p{L}\p{N}_.-]{0,49}$/u.test(f) || isForbiddenFieldKey(f)) {
         throw new Error('Invalid custom watched field name (letters, digits, _, ., - only)');
       }
     }
@@ -241,7 +241,7 @@ function normalizeConfig(input = {}) {
       const dst = String(v || '').trim();
       if (!src || !dst) continue;
       if (src.length > 60 || dst.length > 60) throw new Error('Custom field alias name exceeds 60 characters');
-      if (FORBIDDEN_FIELD_KEYS.has(src) || FORBIDDEN_FIELD_KEYS.has(dst) || FORBIDDEN_FIELD_KEYS.has(src.toLowerCase()) || FORBIDDEN_FIELD_KEYS.has(dst.toLowerCase())) {
+      if (isForbiddenFieldKey(src) || isForbiddenFieldKey(dst)) {
         throw new Error('Invalid custom field alias key');
       }
       if (Object.keys(cleanAliases).length >= 30) throw new Error('At most 30 custom field aliases are supported');
@@ -1797,10 +1797,10 @@ function createService(deps = {}) {
     return { ok: true, count: lastBuiltCount };
   }
 
-  async function saveConfig({ projectKey, confluencePageIds, notionDatabaseId, notionDatabaseIds, packs, watchedFields, reqIdPrefixes, syncLabels, ignoreOrphans, autoScan, auditCheckpointIssueKey, autoRebaselineOnFixDone }, { by } = {}) {
+  async function saveConfig({ projectKey, confluencePageIds, notionDatabaseId, notionDatabaseIds, packs, watchedFields, fieldAliases, reqIdPrefixes, syncLabels, ignoreOrphans, autoScan, auditCheckpointIssueKey, autoRebaselineOnFixDone }, { by } = {}) {
     const pk = await authorizeProjectAdmin(projectKey);
     const prev = await store.getConfig(pk);
-    const parsed = normalizeConfig({ confluencePageIds, notionDatabaseId, notionDatabaseIds, packs, watchedFields, reqIdPrefixes, syncLabels, ignoreOrphans, autoScan, auditCheckpointIssueKey, autoRebaselineOnFixDone });
+    const parsed = normalizeConfig({ confluencePageIds, notionDatabaseId, notionDatabaseIds, packs, watchedFields, fieldAliases, reqIdPrefixes, syncLabels, ignoreOrphans, autoScan, auditCheckpointIssueKey, autoRebaselineOnFixDone });
     if (parsed.auditCheckpointIssueKey && projectKeyOf(parsed.auditCheckpointIssueKey) !== pk) {
       throw new Error(`Audit checkpoint issue ${parsed.auditCheckpointIssueKey} must belong to project ${pk}.`);
     }
@@ -1813,6 +1813,7 @@ function createService(deps = {}) {
       JSON.stringify(normalizeReqIdPrefixes(prev.reqIdPrefixes)) !== JSON.stringify(normalizeReqIdPrefixes(parsed.reqIdPrefixes)) ||
       JSON.stringify(prev.packs || []) !== JSON.stringify(parsed.packs || []) ||
       JSON.stringify(prev.watchedFields || []) !== JSON.stringify(parsed.watchedFields || []) ||
+      JSON.stringify(prev.fieldAliases || {}) !== JSON.stringify(parsed.fieldAliases || {}) ||
       Boolean(prev.ignoreOrphans) !== Boolean(parsed.ignoreOrphans) ||
       Boolean(prev.syncLabels) !== Boolean(parsed.syncLabels) ||
       Boolean(prev.autoScan) !== Boolean(parsed.autoScan) ||
@@ -1894,7 +1895,15 @@ function createService(deps = {}) {
 
     const token = await notionAuth.resolveToken();
     if (!token) throw new Error('No Notion token is set (Jira settings → Apps → Drift Ledger settings).');
-    const meta = await timings.track('sources', fetchNotion(config.notionDatabaseId, token)).catch((e) => ({ failed: notionErrorMessage(e, token) }));
+    const meta = await timings
+      .track(
+        'sources',
+        fetchNotion(config.notionDatabaseId, token, {
+          reqIdPrefixes: normalizeReqIdPrefixes(config.reqIdPrefixes),
+          fieldAliases: config.fieldAliases,
+        }),
+      )
+      .catch((e) => ({ failed: notionErrorMessage(e, token) }));
     if (meta.failed) throw new Error(`Notion database: ${meta.failed}`);
     const h = await applyNotionHistory(pk, meta.requirements, { persist: !isDry });
     const notionReqs = h.requirements.map((r) => ({ ...r, source: r.source || 'notion' }));
@@ -2367,7 +2376,7 @@ function createService(deps = {}) {
       let refreshed = null;
       if (existingReq && existingReq.source === 'notion' && existingReq.pageId && token && typeof notion().fetchNotionPageRequirement === 'function') {
         const prefix = normalizeReqIdPrefixes(config.reqIdPrefixes);
-        const fetched = await notion().fetchNotionPageRequirement(existingReq.pageId, { token, reqIdPrefixes: prefix }).catch(() => null);
+        const fetched = await notion().fetchNotionPageRequirement(existingReq.pageId, { token, reqIdPrefixes: prefix, fieldAliases: config.fieldAliases }).catch(() => null);
         if (fetched) {
           const hist = await applyNotionHistory(pk, [fetched], { persist: true, skipPrune: true, reqIdPrefixes: prefix });
           refreshed = hist.requirements[0] || fetched;
@@ -2375,7 +2384,7 @@ function createService(deps = {}) {
       } else if (existingReq && existingReq.source === 'confluence') {
         const m = /^confluence:(\d{1,20})/.exec(String(existingReq.sourceRef || ''));
         if (m) {
-          const pageReqs = await confluence().fetchRequirementsFromPage(m[1], { asApp: Boolean(deps.asApp), reqIdPrefixes: normalizeReqIdPrefixes(config.reqIdPrefixes) }).catch(() => []);
+          const pageReqs = await confluence().fetchRequirementsFromPage(m[1], { asApp: Boolean(deps.asApp), reqIdPrefixes: normalizeReqIdPrefixes(config.reqIdPrefixes), fieldAliases: config.fieldAliases }).catch(() => []);
           const found = (Array.isArray(pageReqs) ? pageReqs : []).find((r) => r && r.id === item.requirementId);
           if (found) refreshed = found;
         }

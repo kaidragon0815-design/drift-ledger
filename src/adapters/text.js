@@ -55,7 +55,7 @@ function buildReqIdRegex(prefixes) {
 }
 
 const LIST_FIELDS = new Set(['skuList', 'channels']);
-const SPECIAL = {
+const SPECIAL = Object.assign(Object.create(null), {
   reqId: 'id', requirementId: 'id', controlId: 'id', ecoId: 'id', sowId: 'id', specId: 'id', id: 'id', iD: 'id',
   需求編號: 'id', 規格編號: 'id', 需求代號: 'id',
   title: 'title', name: 'title', 標題: 'title', 需求名稱: 'title',
@@ -90,7 +90,7 @@ const SPECIAL = {
   保額: 'coverageLimit', 承保限額: 'coverageLimit', 保障額度: 'coverageLimit',
   自負額: 'deductible', 免賠額: 'deductible',
   保單生效日: 'effectiveDate',
-};
+});
 
 const FORBIDDEN_FIELD_KEYS = new Set([
   '__proto__',
@@ -103,6 +103,11 @@ const FORBIDDEN_FIELD_KEYS = new Set([
   'propertyIsEnumerable',
   'toLocaleString',
 ]);
+const FORBIDDEN_FIELD_KEYS_LOWER = new Set([...FORBIDDEN_FIELD_KEYS].map((k) => k.toLowerCase()));
+
+function isForbiddenFieldKey(key) {
+  return FORBIDDEN_FIELD_KEYS_LOWER.has(String(key || '').trim().toLowerCase());
+}
 
 const PACK_DISAMBIGUATION = {
   生效日: { 'mold-eco': 'revEffectiveDate' },
@@ -121,8 +126,8 @@ function buildAliasMap(fieldAliases) {
     const src = String(k || '').trim();
     const dst = String(v || '').trim();
     if (!src || !dst) continue;
-    const canonDst = SPECIAL[toFieldKey(dst)] || (FORBIDDEN_FIELD_KEYS.has(dst) ? '' : dst);
-    if (!canonDst || FORBIDDEN_FIELD_KEYS.has(canonDst.toLowerCase())) continue;
+    const canonDst = SPECIAL[toFieldKey(dst)] || (isForbiddenFieldKey(dst) ? '' : dst);
+    if (!canonDst || isForbiddenFieldKey(canonDst)) continue;
     map.set(src.toLowerCase(), canonDst);
     const stripped = stripTrailingUnitParens(src);
     if (stripped) map.set(stripped.toLowerCase(), canonDst);
@@ -134,24 +139,25 @@ function buildAliasMap(fieldAliases) {
 
 function canonicalFieldKey(rawHeaderOrKey, pack, fieldAliases = null) {
   const rawStr = String(Array.isArray(rawHeaderOrKey) ? rawHeaderOrKey.join(' ') : rawHeaderOrKey || '').trim();
-  if (!rawStr) return '';
+  if (!rawStr || isForbiddenFieldKey(rawStr)) return '';
   const stripped = stripTrailingUnitParens(rawStr);
+  if (isForbiddenFieldKey(stripped)) return '';
   if (fieldAliases) {
     const aliasMap = fieldAliases instanceof Map ? fieldAliases : buildAliasMap(fieldAliases);
     const hit =
       aliasMap.get(rawStr.toLowerCase()) ||
       aliasMap.get(stripped.toLowerCase()) ||
       aliasMap.get(toFieldKey(stripped).toLowerCase());
-    if (hit) return FORBIDDEN_FIELD_KEYS.has(hit) ? '' : hit;
+    if (hit) return isForbiddenFieldKey(hit) ? '' : hit;
   }
   const k = SPECIAL[rawStr] ? rawStr : SPECIAL[stripped] ? stripped : toFieldKey(stripped);
-  if (!k) return '';
+  if (!k || isForbiddenFieldKey(k)) return '';
   const cleanPack = String(pack || '').trim().toLowerCase();
   if (cleanPack && PACK_DISAMBIGUATION[k] && PACK_DISAMBIGUATION[k][cleanPack]) {
     return PACK_DISAMBIGUATION[k][cleanPack];
   }
   const mapped = SPECIAL[k] || k;
-  return FORBIDDEN_FIELD_KEYS.has(mapped) ? '' : mapped;
+  return isForbiddenFieldKey(mapped) ? '' : mapped;
 }
 
 /** Fields that hold versions / revisions / identifiers: always kept as strings. */
@@ -208,7 +214,7 @@ function rowsToRequirements(header, rows, base, opts = {}) {
     const rec = { fields: {}, acceptance: [] };
     keys.forEach((k, i) => {
       const cell = row[i] === undefined ? '' : row[i];
-      if (!k || FORBIDDEN_FIELD_KEYS.has(k)) return;
+      if (!k || isForbiddenFieldKey(k)) return;
       if (k === 'id' || k === 'title' || k === 'pack' || k === 'status') {
         rec[k] = (Array.isArray(cell) ? cell.join(' ') : String(cell)).replace(/\s+/g, ' ').trim().slice(0, 500);
       } else if (k === 'version') {
@@ -258,4 +264,4 @@ function rowsToRequirements(header, rows, base, opts = {}) {
   return out;
 }
 
-module.exports = { decodeEntities, toFieldKey, canonicalFieldKey, coerceCell, rowsToRequirements, normalizeReqIdPrefixes, buildReqIdRegex, LIST_FIELDS, STRING_FIELDS, FORBIDDEN_FIELD_KEYS, SPECIAL };
+module.exports = { decodeEntities, toFieldKey, canonicalFieldKey, coerceCell, rowsToRequirements, normalizeReqIdPrefixes, buildReqIdRegex, LIST_FIELDS, STRING_FIELDS, FORBIDDEN_FIELD_KEYS, isForbiddenFieldKey, SPECIAL };

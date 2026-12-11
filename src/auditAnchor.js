@@ -98,7 +98,7 @@ async function recordSiteDeletionAudit(store, record, hmacKey = null) {
     clearLinks: Boolean(record.clearLinks),
     prevDigest: (prev && prev.digest) || null,
   };
-  const sigInput = JSON.stringify(payload);
+  const sigInput = stableJson(payload);
   const digest = crypto.createHash('sha256').update(sigInput).digest('hex');
   const hmac = hmacKey ? crypto.createHmac('sha256', String(hmacKey)).update(digest).digest('hex') : null;
   const entry = { ...payload, digest, ...(hmac ? { hmacPrefix: hmac.slice(0, 16) } : {}) };
@@ -128,7 +128,7 @@ function verifyDeletionAuditLog(entries, hmacKey = null, { allowUnsignedHmac = f
       clearLinks: Boolean(e.clearLinks),
       prevDigest: e.prevDigest || null,
     };
-    const expectedDigest = crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+    const expectedDigest = crypto.createHash('sha256').update(stableJson(payload)).digest('hex');
     if (!timingSafeHexEqual(e.digest, expectedDigest)) {
       return { verified: false, count: list.length, brokenAtIndex: i, reason: `Deletion audit digest mismatch at index ${i}` };
     }

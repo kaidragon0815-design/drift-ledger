@@ -83,6 +83,7 @@ function buildHandlers(serviceFactory = () => createService()) {
           notionDatabaseIds: payload && payload.notionDatabaseIds,
           packs: payload && payload.packs,
           watchedFields: payload && payload.watchedFields,
+          fieldAliases: payload && payload.fieldAliases,
           reqIdPrefixes: payload && payload.reqIdPrefixes,
           syncLabels: payload && payload.syncLabels,
           ignoreOrphans: payload && payload.ignoreOrphans,
@@ -180,10 +181,19 @@ function buildHandlers(serviceFactory = () => createService()) {
     getAdminSettings: async ({ svc }) => svc().getAdminSettings(),
     saveNotionToken: async ({ payload, context, svc }) =>
       svc().saveNotionToken(
-        { token: payload && payload.token, verify: Boolean(payload && payload.verify), allowedProjects: payload && payload.allowedProjects },
+        {
+          token: payload && payload.token,
+          verify: Boolean(payload && payload.verify),
+          allowedProjects: payload && payload.allowedProjects,
+          strictAllowlist: payload && payload.strictAllowlist,
+        },
         who(context),
       ),
-    saveAdminPolicy: async ({ payload, svc }) => svc().saveAdminPolicy({ allowedProjects: payload && payload.allowedProjects }),
+    saveAdminPolicy: async ({ payload, svc }) =>
+      svc().saveAdminPolicy({
+        allowedProjects: payload && payload.allowedProjects,
+        strictAllowlist: payload && payload.strictAllowlist,
+      }),
     clearNotionToken: async ({ svc }) => svc().clearNotionToken(),
     testNotionConnection: async ({ payload, svc }) =>
       svc().testNotionConnection({ databaseId: payload && payload.databaseId, setAsDefault: Boolean(payload && payload.setAsDefault) }),

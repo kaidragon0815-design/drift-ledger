@@ -21,6 +21,31 @@ async function verifyRovoAndMcp() {
   const mcpTools = [...mcpBlock.matchAll(/^\s+- ([a-z-]+)$/gm)].map((m) => m[1]);
   assert.deepEqual(mcpTools, ['list-drift', 'explain-drift', 'trace-issue', 'portfolio-summary']);
 
+  // Parse and cross-check all 8 Rovo action keys and declared input schemas in manifest.yml
+  const actionSection = '\n' + manifest.split('  action:\n')[1].split('  scheduledTrigger:')[0];
+  const actionBlocks = actionSection.split(/\n {4}- key: /).slice(1);
+  const declaredInputs = {};
+  for (const rawBlock of actionBlocks) {
+    const key = rawBlock.split('\n')[0].trim();
+    const inputSection = rawBlock.split('\n      inputs:\n')[1] || '';
+    const keys = [...inputSection.matchAll(/^ {8}([a-zA-Z0-9_]+):$/gm)].map((m) => m[1]);
+    declaredInputs[key] = keys;
+  }
+  const expectedSchema = {
+    'list-drift': ['projectKey', 'severity', 'status', 'pack', 'limit', 'offset'],
+    'explain-drift': ['findingId', 'projectKey'],
+    'trace-issue': ['issueKey'],
+    'link-requirement': ['issueKey', 'requirementId', 'confirmed'],
+    'create-fix-task': ['findingId', 'projectKey', 'workItemKey', 'confirmed'],
+    'acknowledge-drift': ['findingId', 'projectKey', 'workItemKey', 'note', 'expiresAt', 'confirmed'],
+    'portfolio-summary': ['limit', 'offset'],
+    'run-scan': ['projectKey', 'confirmed'],
+  };
+  assert.deepEqual(Object.keys(declaredInputs).sort(), Object.keys(expectedSchema).sort());
+  for (const [k, cols] of Object.entries(expectedSchema)) {
+    assert.deepEqual(declaredInputs[k], cols, `manifest inputs schema mismatch for ${k}`);
+  }
+
   const clock = makeClock('2026-12-12T00:00:00.000Z');
   const kvs = createMemoryKvs();
   const jira = createFakeJira(clock);
@@ -53,15 +78,21 @@ async function verifyRovoAndMcp() {
 
   actions.setServiceFactory(() => svc);
   try {
-    // 1. Prompt injection / Context-Mismatch guard
+    // 1. Prompt injection / Context-Mismatch guard & string-confirm forgery guard ("true" !== true)
     const injected = await actions.listDrift({ projectKey: 'OTHER', context: { jira: { projectKey: 'DL' } } });
     assert.equal(injected.ok, false);
     assert.equal(injected.errorCode, 'CONTEXT_MISMATCH');
+    const crossExplain = await actions.explainDrift({ findingId: 'F-000000000000', projectKey: 'OTHER', context: { jira: { projectKey: 'DL' } } });
+    assert.equal(crossExplain.ok, false);
+    assert.equal(crossExplain.errorCode, 'CONTEXT_MISMATCH');
 
-    // 2. Link requirement (unconfirmed -> confirmationRequired, then confirmed: true)
+    // 2. Link requirement (unconfirmed + string "true" forgery -> confirmationRequired, then boolean confirmed: true)
     const linkGate = await actions.linkRequirement({ issueKey, requirementId: 'REQ-C01', context: { jira: { issueKey } } });
     assert.equal(linkGate.confirmationRequired, true);
     assert.equal(linkGate.written, false);
+    const linkForged = await actions.linkRequirement({ issueKey, requirementId: 'REQ-C01', confirmed: 'true', context: { jira: { issueKey } } });
+    assert.equal(linkForged.confirmationRequired, true);
+    assert.equal(linkForged.written, false);
     const linkDone = await actions.linkRequirement({ issueKey, requirementId: 'REQ-C01', confirmed: true, context: { jira: { issueKey }, accountId: 'acc-1' } });
     assert.equal(linkDone.ok, true);
 
@@ -115,6 +146,7 @@ async function verifyRovoAndMcp() {
 
     return {
       ok: true,
+      manifestActionSchemasVerified: Object.keys(expectedSchema).length,
       mcpToolsVerified: mcpTools,
       rovoActionsVerified: [
         'list-drift',
@@ -127,6 +159,7 @@ async function verifyRovoAndMcp() {
         'create-fix-task',
       ],
       promptInjectionBlocked: true,
+      stringConfirmForgeryBlocked: true,
       confirmationGatesVerified: 4,
       createdFixIssueKey: fixDone.issueKey,
     };

@@ -16,7 +16,8 @@ const { rowsToRequirements, canonicalFieldKey } = require('../src/adapters/text'
 const { parseRequirementTable } = require('../src/adapters/confluence');
 const { parseNotionRows } = require('../src/adapters/notion');
 const { createService, normalizeConfig } = require('../src/service');
-const { createMemoryKvs } = require('../src/storage');
+const { createMemoryKvs, createStore } = require('../src/storage');
+const { buildHandlers } = require('../src/resolvers');
 const { createFakeJira, makeClock } = require('./helpers/fakeJira');
 const { verifyRovoAndMcp } = require('../scripts/verify-rovo-actions');
 
@@ -143,6 +144,8 @@ test('v3.6.0 admin strictAllowlist fail-closed & oldest-first autoScan priority'
 test('v3.6.0 offline Rovo & MCP verifier passes end-to-end and modular UI Kit stays zero-inline-style', async () => {
   const rovoRes = await verifyRovoAndMcp();
   assert.equal(rovoRes.ok, true);
+  assert.equal(rovoRes.manifestActionSchemasVerified, 8);
+  assert.equal(rovoRes.stringConfirmForgeryBlocked, true);
   assert.equal(rovoRes.mcpToolsVerified.length, 4);
   assert.equal(rovoRes.rovoActionsVerified.length, 8);
   assert.equal(rovoRes.promptInjectionBlocked, true);
@@ -168,4 +171,94 @@ test('v3.6.0 offline Rovo & MCP verifier passes end-to-end and modular UI Kit st
   }
   const pageLines = fs.readFileSync(path.join(feDir, 'projectPage.jsx'), 'utf8').split('\n').length;
   assert.ok(pageLines < 2200, `projectPage.jsx modularized to ${pageLines} lines (< 2200)`);
+});
+
+test('v3.6.1 resolver end-to-end wiring: fieldAliases, strictAllowlist, case-insensitive prototype guard & gen-sharded reqcache', async () => {
+  const clock = makeClock('2026-12-12T00:00:00.000Z');
+  const kvs = createMemoryKvs();
+  const jira = createFakeJira(clock);
+  jira.admin = true;
+  let capturedAliases;
+  const svc = createService({
+    kvs,
+    jira,
+    confluence: {
+      async fetchRequirementsFromPage(_pid, opts) {
+        capturedAliases = (opts && opts.fieldAliases) || null;
+        return [{ id: 'REQ-1', source: 'confluence', sourceRef: 'confluence:100', title: 'T', version: 2, status: 'active', pack: 'campaign', fields: { offerPrice: 1200 }, acceptance: [] }];
+      },
+    },
+    notion: {
+      isEnabled: () => true,
+      async fetchNotionPageRequirement(_pid, opts) {
+        capturedAliases = (opts && opts.fieldAliases) || null;
+        return { id: 'REQ-1', source: 'notion', pageId: '11111111-1111-1111-1111-111111111111', title: 'T', version: 2, status: 'active', pack: 'campaign', fields: { offerPrice: 1200 }, acceptance: [] };
+      },
+    },
+    clock,
+  });
+  const handlers = buildHandlers(() => svc);
+  const ctx = { accountId: 'acc-admin', extension: { project: { key: 'DL' } } };
+
+  // 1) saveConfig forwards fieldAliases through Resolver and allows clearing with {}
+  const savedCfg = await handlers.saveConfig({
+    payload: { projectKey: 'DL', confluencePageIds: ['100'], packs: ['campaign'], fieldAliases: { 'Epic Ref': 'id', 折扣價: 'offerPrice' } },
+    context: ctx,
+  });
+  assert.equal(savedCfg.ok, true);
+  assert.deepEqual(savedCfg.config.fieldAliases, { 'Epic Ref': 'id', 折扣價: 'offerPrice' });
+
+  // refreshSingleRequirement must pass config.fieldAliases to adapters
+  const issueKey = await jira.createIssue({ projectKey: 'DL', summary: 'Banner [REQ-1]' });
+  await svc.linkRequirement({ issueKey, requirementId: 'REQ-1' });
+  await svc.runScan({ projectKey: 'DL' });
+  capturedAliases = null;
+  await handlers.refreshSingleRequirement({ payload: { issueKey }, context: ctx });
+  assert.deepEqual(capturedAliases, { 'Epic Ref': 'id', 折扣價: 'offerPrice' });
+
+  // Clearing fieldAliases via {} removes stale mapping cleanly
+  const clearedCfg = await handlers.saveConfig({
+    payload: { projectKey: 'DL', confluencePageIds: ['100'], packs: ['campaign'], fieldAliases: {} },
+    context: ctx,
+  });
+  assert.equal(clearedCfg.config.fieldAliases, undefined);
+
+  // 2) saveAdminPolicy & saveNotionToken forward strictAllowlist through Resolver
+  const pol = await handlers.saveAdminPolicy({ payload: { allowedProjects: ['DL'], strictAllowlist: true }, context: ctx });
+  assert.equal(pol.ok, true);
+  assert.equal(pol.defaults.strictAllowlist, true);
+  const tokRes = await handlers.saveNotionToken({
+    payload: { token: 'ntn_' + 'a'.repeat(30), allowedProjects: [], strictAllowlist: true },
+    context: ctx,
+  });
+  assert.equal(tokRes.ok, true);
+  assert.equal((await handlers.getAdminSettings({ payload: {}, context: ctx })).defaults.strictAllowlist, true);
+
+  // 3) Case-insensitive prototype-key defense across helpers, adapters & normalizeConfig
+  const { parseWatchedFields, parseFieldAliases } = await helpers();
+  assert.deepEqual(parseWatchedFields('Constructor, toString, ValueOf, __proto__, offerPrice'), ['offerPrice']);
+  assert.deepEqual(parseFieldAliases('A=Constructor, ToString=bad, Epic Ref=id'), { 'Epic Ref': 'id' });
+  assert.equal(canonicalFieldKey('Constructor', 'core'), '');
+  assert.equal(canonicalFieldKey('ToString', 'core', { Alias: 'Constructor' }), '');
+  assert.throws(() => normalizeConfig({ watchedFields: ['Constructor'] }), /Invalid custom watched field/);
+
+  // 4) Gen-sharded reqcache writes atomic generation shards and cleans up old generation
+  const store = createStore(kvs);
+  const bigReqs = Array.from({ length: 700 }, (_, i) => ({
+    id: `REQ-${i}`,
+    title: `Requirement ${i} ` + 'x'.repeat(300),
+    version: 1,
+    fields: { note: 'y'.repeat(100) },
+  }));
+  await store.setReqCache('DLGEN', { at: '2026-12-12T00:00:00Z', requirements: bigReqs });
+  const h1 = await kvs.get('reqcache:DLGEN');
+  assert.equal(h1.sharded, true);
+  assert.equal(h1.gen, 1);
+  assert.ok(h1.shards >= 2);
+  await store.setReqCache('DLGEN', { at: '2026-12-12T01:00:00Z', requirements: bigReqs.slice(0, 680) });
+  const h2 = await kvs.get('reqcache:DLGEN');
+  assert.equal(h2.gen, 2);
+  assert.equal(await kvs.get('reqcache:DLGEN:v1:shard:0'), undefined, 'gen 1 shard cleaned up');
+  const loadedGen2 = await store.getReqCache('DLGEN');
+  assert.equal(loadedGen2.requirements.length, 680);
 });

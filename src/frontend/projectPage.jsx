@@ -902,7 +902,7 @@ function ProjectPageApp() {
         reqIdPrefixes,
         packs: selectedPacks,
         watchedFields,
-        ...(Object.keys(fieldAliases).length ? { fieldAliases } : {}),
+        fieldAliases,
         syncLabels: syncLabelsEnabled,
         ignoreOrphans: ignoreOrphansEnabled,
         autoScan: autoScanEnabled,

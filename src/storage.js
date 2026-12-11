@@ -364,8 +364,10 @@ function createStore(kvsArg) {
       const base = await kvs().get(`reqcache:${projectKey}`);
       if (!base) return null;
       if (!base.sharded || !Number.isInteger(base.shards) || base.shards <= 0) return base;
+      const gen = Number.isInteger(base.gen) && base.gen > 0 ? base.gen : 0;
+      const shardPrefix = gen ? `reqcache:${projectKey}:v${gen}:shard:` : `reqcache:${projectKey}:shard:`;
       const shardIndices = Array.from({ length: base.shards }, (_, i) => i);
-      const parts = await mapLimit(shardIndices, 6, (i) => kvs().get(`reqcache:${projectKey}:shard:${i}`));
+      const parts = await mapLimit(shardIndices, 6, (i) => kvs().get(`${shardPrefix}${i}`));
       const requirements = [];
       for (const p of parts) {
         if (Array.isArray(p)) requirements.push(...p);
@@ -373,6 +375,7 @@ function createStore(kvsArg) {
       const header = { ...base };
       delete header.sharded;
       delete header.shards;
+      delete header.gen;
       return { ...header, requirements };
     },
     async setReqCache(projectKey, cache) {
@@ -382,13 +385,17 @@ function createStore(kvsArg) {
       }
       const prev = await kvs().get(`reqcache:${projectKey}`).catch(() => null);
       const prevShards = prev && prev.sharded && Number.isInteger(prev.shards) ? prev.shards : 0;
+      const prevGen = prev && Number.isInteger(prev.gen) && prev.gen > 0 ? prev.gen : 0;
+      const prevPrefix = prevGen ? `reqcache:${projectKey}:v${prevGen}:shard:` : `reqcache:${projectKey}:shard:`;
       if (Buffer.byteLength(JSON.stringify(cache), 'utf8') <= REQCACHE_SHARD_LIMIT) {
         await kvs().set(`reqcache:${projectKey}`, cache);
         if (prevShards > 0) {
-          await mapLimit(Array.from({ length: prevShards }, (_, i) => i), DELETE_CONCURRENCY, (i) => kvs().delete(`reqcache:${projectKey}:shard:${i}`).catch(() => {}));
+          await mapLimit(Array.from({ length: prevShards }, (_, i) => i), DELETE_CONCURRENCY, (i) => kvs().delete(`${prevPrefix}${i}`).catch(() => {}));
         }
         return;
       }
+      const nextGen = prevGen + 1;
+      const nextPrefix = `reqcache:${projectKey}:v${nextGen}:shard:`;
       const reqs = Array.isArray(cache.requirements) ? cache.requirements : [];
       const shards = [];
       let cur = [];
@@ -408,14 +415,13 @@ function createStore(kvsArg) {
       await mapLimit(
         shards.map((s, i) => [i, s]),
         5,
-        ([i, s]) => kvs().set(`reqcache:${projectKey}:shard:${i}`, s),
+        ([i, s]) => kvs().set(`${nextPrefix}${i}`, s),
       );
       const header = { ...cache };
       delete header.requirements;
-      await kvs().set(`reqcache:${projectKey}`, { ...header, sharded: true, shards: shards.length });
-      if (prevShards > shards.length) {
-        const stale = Array.from({ length: prevShards - shards.length }, (_, i) => shards.length + i);
-        await mapLimit(stale, DELETE_CONCURRENCY, (i) => kvs().delete(`reqcache:${projectKey}:shard:${i}`).catch(() => {}));
+      await kvs().set(`reqcache:${projectKey}`, { ...header, gen: nextGen, sharded: true, shards: shards.length });
+      if (prevShards > 0) {
+        await mapLimit(Array.from({ length: prevShards }, (_, i) => i), DELETE_CONCURRENCY, (i) => kvs().delete(`${prevPrefix}${i}`).catch(() => {}));
       }
     },
     async getGateCache(projectKey) {
@@ -706,7 +712,9 @@ function createStore(kvsArg) {
       const rc = await kvs().get(`reqcache:${projectKey}`).catch(() => null);
       dataKeys.push(`reqcache:${projectKey}`);
       if (rc && rc.sharded && Number.isInteger(rc.shards)) {
-        for (let i = 0; i < rc.shards; i++) dataKeys.push(`reqcache:${projectKey}:shard:${i}`);
+        const rcGen = Number.isInteger(rc.gen) && rc.gen > 0 ? rc.gen : 0;
+        const shardPrefix = rcGen ? `reqcache:${projectKey}:v${rcGen}:shard:` : `reqcache:${projectKey}:shard:`;
+        for (let i = 0; i < rc.shards; i++) dataKeys.push(`${shardPrefix}${i}`);
       }
       await deleteShardedValue(`gatecache:${projectKey}`);
       await deleteShardedValue(`scanstatus:${projectKey}`);

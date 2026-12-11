@@ -431,6 +431,9 @@ test('frontend wiring: every invoke() name exists in the resolver, with the expe
   assert.match(admin, /invoke\('saveNotionToken', \{ token: trimmed \}\)/);
   assert.match(admin, /invoke\('testNotionConnection', \{ databaseId: dbId \}\)/);
   assert.match(admin, /notionTestSummary\(testResult\)/, 'hasMore is shown');
+  const resolverSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'resolvers', 'index.js'), 'utf8');
+  assert.match(resolverSrc, /fieldAliases:\s*payload\s*&&\s*payload\.fieldAliases/, 'saveConfig forwards fieldAliases');
+  assert.match(resolverSrc, /strictAllowlist:\s*payload\s*&&\s*payload\.strictAllowlist/, 'admin resolvers forward strictAllowlist');
 });
 
 test('admin page: the password Textfield is never prefilled from the server and is cleared after save', () => {

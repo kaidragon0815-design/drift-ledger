@@ -191,7 +191,17 @@ export function parseNotionDatabaseIds(raw) {
   return [...new Set(out)].slice(0, 8);
 }
 
-const UNSAFE_WATCHED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const UNSAFE_WATCHED_KEYS = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+  'tostring',
+  'valueof',
+  'hasownproperty',
+  'isprototypeof',
+  'propertyisenumerable',
+  'tolocalestring',
+]);
 
 /**
  * Parse custom watched field names separated by commas or newlines.
@@ -228,7 +238,7 @@ export function parseWatchedFields(raw) {
           .join('');
       }
     }
-    if (!key || UNSAFE_WATCHED_KEYS.has(key) || seen.has(key)) continue;
+    if (!key || UNSAFE_WATCHED_KEYS.has(key.toLowerCase()) || seen.has(key)) continue;
     seen.add(key);
     out.push(key);
   }
