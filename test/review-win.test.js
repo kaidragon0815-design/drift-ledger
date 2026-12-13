@@ -1,5 +1,5 @@
 /**
- * Drift Ledger tests — fixes for docs/review-backend-win-by-antigravity.md (High 1–3, Medium 1–5, Lows).
+ * Drift Ledger tests — backend integrity, concurrency & reliability regression tests.
  * Created 2026-12-06.
  */
 'use strict';

@@ -1,5 +1,5 @@
 // Drift Ledger — offline full manifest validation using the Forge CLI's bundled @forge/manifest (no login needed). Created 2026-12-06.
-// Usage: source env.sh && node scripts/validate-manifest-offline.js
+// Usage: node scripts/validate-manifest-offline.js
 'use strict';
 const path = require('node:path');
 const { execSync } = require('node:child_process');

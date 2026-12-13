@@ -1,5 +1,5 @@
 /**
- * Drift Ledger v3.2.0 — Red-Team architectural closure & Zero-Touch UX tests.
+ * Drift Ledger v3.2.0 — architectural hardening & zero-touch UX tests.
  * Covers active-first JQL, attachment mismatch detection, 256-bit evidenceDigest + truncation survival,
  * background Ship Gate property sync (label-safe), ignoreOrphans, auto-link detection,
  * URL ID extraction, word diff & rework exposure helpers.

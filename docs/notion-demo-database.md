@@ -1,7 +1,7 @@
 <!-- Drift Ledger — Notion demo database: exact schema, seed rows and the drift edit. Created 2026-12-06. -->
 # Notion demo database
 
-Drift Ledger reads requirements from one Notion database per Jira project, as an optional source next to Confluence. Machine-readable seed: [`scripts/notion-seed.json`](../scripts/notion-seed.json). It contains the schema, five rows and the edits that produce drift. Another agent can create the database through the Notion API or the Notion connector from that file. `test/upgrade.test.js` round-trips the seed through the real parser, so the property names below are checked against the code.
+Drift Ledger reads requirements from one Notion database per Jira project, as an optional source next to Confluence. Machine-readable seed: [`scripts/notion-seed.json`](../scripts/notion-seed.json). It contains the schema, five rows and the edits that produce drift. Any script or Notion API client can create the database from that file. `test/upgrade.test.js` round-trips the seed through the real parser, so the property names below are checked against the code.
 
 ## API used by Drift Ledger
 

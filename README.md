@@ -3,7 +3,7 @@
 
 > **An append-only, evidence-backed ledger of where Jira work items have drifted from the requirement they were built against — 100% deterministic, zero AI guesswork.**
 
-Built on **Atlassian Forge** (`v3.9.0`, MIT License) for **Codegeist 2026** (Category: *Apps for Business Teams*).
+Built on **Atlassian Forge** (`v3.9.1`, MIT License) for **Codegeist 2026** (Category: *Apps for Business Teams*).
 
 ---
 
@@ -24,7 +24,7 @@ Business teams rarely fail because nobody wrote the requirement down. They fail 
 
 - **Tamper-Evident Dual-Digest + Secret HMAC Hash-Chained Ledger, RFC 6962 Merkle Proofs & Sublinear Consistency Verifier:** Current finding state is derived deterministically by replaying immutable ledger entries (`FINDING_OPENED`, `FINDING_UPDATED`, `FINDING_ACKNOWLEDGED`, `FINDING_RESOLVED`, `REBASELINED`, `SCAN`) protected by a 256-bit SHA-256 chain (`prevHash` → `hash`), pre-truncation `evidenceDigest`, persisted `storedDigest` (even on compressed `truncated: true` entries), strict RFC 6962 §2.1 `MTH` `merkleRoot` + single-entry inclusion proofs + $O(\log n)$ sublinear consistency proofs (`buildConsistencyProof`/`verifyConsistencyProof`), per-site encrypted `kvs.setSecret('ledger:hmac-key')` HMAC signatures (timing-safe verified & fail-closed against HMAC stripping), CAS optimistic retry (`ledgerhead:<pk>`), optional external Jira Comment Audit Checkpoints (`[DRIFT-LEDGER-CHECKPOINT v1]`), forward hash-chained site deletion audit (`siteaudit:deletions`), and a zero-dependency CLI verifier (`scripts/verify-bundle.js --expected-head <hash> --hmac-key <hex> --prev-seq <n> --prev-head <hash> --prev-size <n> --prev-root <hex>`) with CT-style rollback/fork detection.
 - **Native Jira Workflow Ship Gates & O(1) Jira Automation (`jira:workflowValidator` + `jira:entityProperty`):** Pre-registers two zero-cold-start Jira Expression validators (`Drift Ledger — Block open high-risk drift` and `Strict compliance gate`) reading `issue.properties['drift-ledger.status']` synchronized via Delta Gate (>100 issues, auto-unlock on `RESOLVED`), plus `jira:entityProperty` index (`drift-ledger.link`) for two-phase JQL, O(1) incremental updates, closed-loop `Fix-task Done` auto-rebaselining (`Won't Do` safely ignored), live `POST /rest/api/3/issue/bulkfetch` work-item status refresh (up to 500 items per overview load, immediately spotting issues marked `Done` after the last scan), and optional interactive `drift-high` label syncing.
-- **100% Deterministic Rule Engine (No Forge LLM):** Pure JavaScript engine (`src/engine/`) with zero `@forge/*` dependencies and zero external AI calls (`@forge/llm` is never used). Designed as the deterministic System of Record complementing probabilistic AI copilots (`100%` invariant match across `16` semantically equivalent format perturbations spanning all `4/4` industry packs in `npm run benchmark`), verified by **`224` automated tests** via `node --test` (`0` ESLint errors, `0` `forge lint` warnings) plus end-to-end Rovo/MCP verification (`npm run verify:rovo`) and self-audit benchmark (`npm run benchmark`). See [docs/STATUS_LEDGER.md](docs/STATUS_LEDGER.md) for the complete verification & benchmark ledger.
+- **100% Deterministic Rule Engine (No Forge LLM):** Pure JavaScript engine (`src/engine/`) with zero `@forge/*` dependencies and zero external AI calls (`@forge/llm` is never used). Designed as the deterministic System of Record complementing probabilistic AI copilots (`100%` invariant match across `16` semantically equivalent format perturbations spanning all `4/4` industry packs in `npm run benchmark`), verified by **`227` automated tests** via `node --test` (`0` ESLint errors, `0` `forge lint` warnings) plus end-to-end Rovo/MCP verification (`npm run verify:rovo`) and self-audit benchmark (`npm run benchmark`). See [docs/STATUS_LEDGER.md](docs/STATUS_LEDGER.md) for the complete verification & benchmark ledger.
 - **7 Core Rules (`R1`–`R7`) + 4 Business Rule Packs (`11` rules total):** Out-of-the-box support for cosmetics e-commerce campaigns (`campaign`), precision mold ECOs (`mold-eco`), print & packaging proofs (`print-proof`), and insurance broker policy terms (`insurance`), plus custom project-level high-risk watched fields (`watchedFields`).
 - **One Engine, Three Doors:**
   1. **Jira UI Kit (`@forge/react`, 4 modules):**
@@ -155,11 +155,12 @@ Copy the numeric Confluence page ID into **Jira Project → Drift Ledger → Set
 
 ## First-time setup in a new Jira project
 
-`jira:projectPage` adds the app to a project's horizontal navigation ([module reference](https://developer.atlassian.com/platform/forge/manifest-reference/modules/jira-project-page/)). In **team-managed projects**, add it once per project:
+`jira:projectPage` adds the app to a project's horizontal navigation ([module reference](https://developer.atlassian.com/platform/forge/manifest-reference/modules/jira-project-page/)). In **team-managed** or **company-managed** projects, add or open it per project:
 
-1. In the project's tab bar click **+** → **Apps** → **Drift Ledger** → **Add to navigation**. (The deep app URL returns 404 until added.)
-2. Open the **Drift Ledger** tab (team-managed **Scrum** or **Kanban** project recommended).
+1. In team-managed projects, click **+** in the project's tab bar → **Apps** → **Drift Ledger** → **Add to navigation**. (The deep app URL returns 404 until added.)
+2. Open the **Drift Ledger** tab (**Scrum** or **Kanban** project supported).
 3. On any Jira issue, the compact **Drift Ledger** context card (`jira:issueContext`) appears on the right-hand sidebar; click **View app actions → Drift Ledger** for the full `jira:issuePanel`.
+4. **Workflow Ship Gates (`jira:workflowValidator`):** Attaching the custom Forge workflow validators (**Drift Ledger — Block open high-risk drift** / **Strict compliance gate**) directly to a workflow transition requires a **company-managed** Jira project. Team-managed Jira workflows expose Jira's 12 built-in rules only, where enforcement still operates via the Issue Panel **Ship gate: Blocked** badge and Jira Automation reading `issue.properties['drift-ledger.status']`.
 
 ---
 

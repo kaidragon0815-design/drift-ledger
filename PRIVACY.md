@@ -1,7 +1,7 @@
 <!-- Drift Ledger — Privacy Policy. Created 2026-12-06. -->
 # Drift Ledger — Privacy Policy
 
-**Last updated:** 2026-12-11
+**Last updated:** 2026-12-13
 
 Drift Ledger is an Atlassian Forge app that detects requirement drift between Confluence / Notion requirement specifications and Jira work items.
 

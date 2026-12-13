@@ -4,3 +4,4 @@ node_modules/
 .forge/
 coverage/
 .agentlogs/
+env.sh

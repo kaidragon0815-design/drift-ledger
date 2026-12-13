@@ -1,5 +1,5 @@
 /**
- * Drift Ledger v3.5.0 tests — beat 5-year Codegeist winners across rules, concurrency, UX & Rovo/MCP.
+ * Drift Ledger v3.5.0 — cross-pack rules, concurrency, UX & Rovo/MCP tests.
  * Created 2026-12-06.
  */
 'use strict';

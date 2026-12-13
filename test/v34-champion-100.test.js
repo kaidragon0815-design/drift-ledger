@@ -1,5 +1,5 @@
 /**
- * Drift Ledger v3.4.0 — Road-to-100 Champion Polish verification suite.
+ * Drift Ledger v3.4.0 — ledger verification, UX polish & consistency suite.
  * Created 2026-12-06.
  */
 'use strict';
@@ -59,7 +59,7 @@ function makeFakeJira(overrides = {}) {
   };
 }
 
-test('v3.4.0 road-to-100: deletion HMAC fail-closed, 200-entry archive batching, snapHmac, pre-ack gate, imperial/asym tolerances, currency alias & real-time gate ISO', async () => {
+test('v3.4.0 enterprise audit: deletion HMAC fail-closed, 200-entry archive batching, snapHmac, pre-ack gate, imperial/asym tolerances, currency alias & real-time gate ISO', async () => {
   // 1) Deletion audit timingSafeEqual, stripping fail-closed & 200-entry batch archival (zero 1-entry fragmentation)
   const delKvs = createMemoryKvs();
   const delStore = createStore(delKvs);

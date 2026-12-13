@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Drift Ledger — deploy helper. Created 2026-12-06.
-# DOCUMENTED ONLY: run this manually AFTER `forge login`. It is never executed by CI or agents.
+# Run manually after `forge login` (never executed automatically by CI).
 #
 # Usage: scripts/deploy-after-login.sh <your-site>.atlassian.net
-#  1. Loads the private Node/Forge toolchain from env.sh.
+#  1. Optionally loads local Node/Forge toolchain overrides from ./env.sh if present.
 #  2. Registers the app (replaces the placeholder app.id in manifest.yml).
 #  3. Deploys to the development environment.
 #  4. Installs into Jira, then Confluence (Confluence is optional; needed for requirement pages).
@@ -24,8 +24,10 @@ if [[ -z "$SITE" ]]; then
 fi
 
 cd "$(dirname "$0")/.."
-# shellcheck disable=SC1091
-source ./env.sh
+if [[ -f ./env.sh ]]; then
+  # shellcheck disable=SC1091
+  source ./env.sh
+fi
 
 forge whoami >/dev/null || { echo "Run 'forge login' first." >&2; exit 1; }
 

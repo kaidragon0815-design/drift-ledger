@@ -1,5 +1,5 @@
 /**
- * Drift Ledger tests — fixes from docs/review-backend-by-antigravity.md (trusted context, authorization,
+ * Drift Ledger tests — backend security & authorization hardening fixes (trusted context, authorization,
  * confirmation gate, version strings, read-only GET, trademarks, R2/dangling links, deploy script,
  * error sanitising). Created 2026-12-06.
  */

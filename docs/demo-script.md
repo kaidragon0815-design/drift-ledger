@@ -1,11 +1,11 @@
-<!-- Drift Ledger — demo video script, story version (target 4:15, hard limit < 5:00). Created 2026-12-06. English voice-over + burned-in captions. Fictional brands only (Lumina Skin, Kestrel Molds, Inkwell Print, Harbor Mutual). -->
-# Demo video script — "The 12.12 discount nobody told design about" (≈4:15)
+<!-- Drift Ledger — demo video script & shot reference. Created 2026-12-06, updated 2026-12-13. Final rendered master: drift-ledger-demo-v391.mp4 (~3:20, 1920×1080 pixel-locked jitter-free H.264/AAC, well under the 5:00 Codegeist limit). The ~4:15 table below serves as the narrative shot-list structure reference. English voice-over + burned-in captions. Fictional brands only (Lumina Skin, Kestrel Molds, Inkwell Print, Harbor Mutual). -->
+# Demo video script — "The 12.12 discount nobody told design about" (Final render: ~3:20 · Reference outline: ~4:15)
 
 ## Before recording (warm-up, hides Forge cold start)
 1. Open `https://driftledger417.atlassian.net` signed in as the demo user. Open project `DL` → **Drift Ledger** tab and wait for initial render; open `DL-14` issue panel once so Forge functions are warm.
 2. In **Settings & Demo**, ensure the Notion database ID is saved and click **Create work items for Notion requirements** (type `CONFIRM`) against the baseline v1 Notion brief (`REQ-N01`: `discountPct` = 20, `offerPrice` = 1280, `launchDate` = `2026-12-12`).
 3. Verify `Run scan` shows `In sync` (0 findings) on the newly linked Notion items (`DL-13`–`DL-18`), and keep one unlinked Jira issue whose summary mentions `[REQ-N02]` ready so the `0:20–0:35` cut can demonstrate `issuePanel.jsx` **One-click link**.
-4. Close unrelated tabs/notifications, hide bookmarks bar, set 1920×1080 resolution and 110% browser zoom, and confirm **Drift Ledger — Block open high-risk drift** is added to project `DL`'s workflow transition to **Done** (**Project settings → Workflows**).
+4. Close unrelated tabs/notifications, hide bookmarks bar, set 1920×1080 resolution and 110% browser zoom. Note on Workflow Ship Gates: custom Forge `jira:workflowValidator` rules attach directly on **company-managed** Jira workflows, whereas team-managed Jira workflows (such as `DL`) expose Jira's 12 built-in rules only—the `v391` video transparently discloses this platform constraint and demonstrates the live Issue Panel **Ship gate: Blocked** badge and `issue.properties['drift-ledger.status']` enforcement state.
 
 ## Shot list (Golden Path + Visual Source Ledger)
 

@@ -1,5 +1,5 @@
 /**
- * Drift Ledger v3.3.0 — Red-Team 92+ & Enterprise Champion comprehensive regression suite.
+ * Drift Ledger v3.3.0 — enterprise security, RBAC & workflow regression suite.
  * Created 2026-12-06.
  * Covers tamper-evident dual-digest/HMAC ledger, Jira checkpoints, offline CLI verifier,
  * CAS concurrency retries, resetDemo/clearProjectData protections, replay expiry,
