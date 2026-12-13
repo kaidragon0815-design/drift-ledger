@@ -225,7 +225,7 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
    * Live status/summary/assignee for many issues in at most ceil(n/100) calls (Jira bulk fetch, as the calling user).
    * Keys the caller cannot see or that no longer exist are simply absent from the result (reported in `missing`).
    */
-  async function getWorkItemsByKeys(issueKeys, { max = 200 } = {}) {
+  async function getWorkItemsByKeys(issueKeys, { max = 500 } = {}) {
     const keys = [...new Set((issueKeys || []).map((k) => String(k || '').trim().toUpperCase()).filter((k) => ISSUE_KEY_RE.test(k)))].slice(0, max);
     const items = [];
     const missing = [];

@@ -184,50 +184,182 @@ function adfTables(doc) {
   return tables;
 }
 
-/** Extract heading + bullet/ordered list specification sections from ADF when tables yield no requirements. */
-function parseAdfHeadingSections(doc, base, opts = {}) {
-  if (!doc || typeof doc !== 'object' || !Array.isArray(doc.content)) return [];
+/** Extract deterministic inline spec key/value pairs from prose sentences without LLMs. */
+function extractInlineSpecPairs(text, packHint = '') {
+  const s = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!s) return [];
+  const pairs = [];
+  const seen = new Set();
+  const add = (key, val) => {
+    const clean = String(val || '').replace(/[,，]+$/, '').trim();
+    if (!key || !clean || seen.has(key)) return;
+    seen.add(key);
+    pairs.push([key, clean]);
+  };
+  const specs = [
+    ['discountPct', /(?:折扣率|優惠折扣|折扣|discount)\s*(?:為|改為|調整為|調為|is|to|:|：)?\s*([０-９0-9]+(?:\.[０-９0-9]+)?\s*[%％])/i],
+    ['offerPrice', /(?:促銷價|特價|優惠價|售價|活動價|offer\s*price|promo\s*price)\s*(?:為|改為|調整為|is|to|:|：)?\s*((?:NT\$|NTD|TWD|US\$|USD|HK\$|HKD|S\$|SGD|A\$|AUD|CA\$|CAD|JP¥|JPY|€|EUR|£|GBP)\s*(?:[０-９0-9]+(?:[,，][０-９0-9]{3})+|[０-９0-9]+)(?:\.[０-９0-9]+)?)/i],
+    ['tolerance', /(?:尺寸公差|公差|tolerance)\s*(?:為|改為|控制於|控制在|is|to|:|：)?\s*((?:±|\+\/-|[+-])?\s*[０-９0-9]+(?:\.[０-９0-9]+)?\s*(?:mm|μm|um|cm|mil|in)(?:\s*\/\s*[+-]?\s*[０-９0-9]+(?:\.[０-９0-9]+)?\s*(?:mm|μm|um|cm|mil|in))?)/i],
+    ['drawingRev', /(?:圖面版次|圖版|版次|drawing\s*rev(?:ision)?)\s*(?:為|改為|升版至|is|to|:|：)?\s*(Rev\s*[A-Za-z0-9.]+|[A-Z]\d+(?:\.\d+)?)/i],
+    ['approvedProofVersion', /(?:核准打樣版次|核准打樣|打樣版次|確認打樣|approved\s*proof(?:\s*version)?)\s*(?:為|改為|is|to|:|：)?\s*(v\d+(?:\.\d+)?|[A-Za-z0-9._-]+\.(?:ai|pdf|eps|psd|step|stp|dwg|dxf))/i],
+    ['termsVersion', /(?:保單條款|條款版次|條款版本|terms\s*version)\s*(?:為|改為|is|to|:|：)?\s*(\d{4}(?:[.-]Q?[1-4]|\.\d+)?)/i],
+    ['coverageLimit', /(?:承保限額|保障額度|保額|coverage\s*limit)\s*(?:為|改為|調整為|is|to|:|：)?\s*((?:NT\$|NTD|TWD|US\$|USD|HK\$|HKD|€|EUR|£|GBP)\s*(?:[０-９0-9]+(?:[,，][０-９0-9]{3})+|[０-９0-9]+)(?:\.[０-９0-9]+)?)/i],
+    [packHint === 'mold-eco' ? 'revEffectiveDate' : 'effectiveDate', /(?:保單生效日|版次生效日|生效日|effective\s*date)\s*(?:為|改為|is|to|:|：)?\s*(\d{4}[-/]\d{2}[-/]\d{2})/i],
+    ['launchDate', /(?:開賣日|上市日|活動開始日|launch\s*date)\s*(?:為|改為|is|to|:|：)?\s*(\d{4}[-/]\d{2}[-/]\d{2})/i],
+  ];
+  for (const [key, re] of specs) {
+    const m = re.exec(s);
+    if (m && m[1]) add(key, m[1]);
+  }
+  return pairs;
+}
+
+/** Shared structured prose/heading block collector for both ADF and storage XHTML fallback. */
+function collectStructuredBlocks(blocks, base, opts = {}) {
   const prefixes = normalizeReqIdPrefixes(opts.reqIdPrefixes);
   const esc = prefixes.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
-  const headingIdRe = new RegExp(`^((?:${esc})-[A-Za-z0-9_-]+)(?:\\s*[:\\-–—]\\s*|\\s+)?(.*)$`, 'i');
+  const headingIdRe = new RegExp(`^\\[?((?:${esc})-[A-Za-z0-9_-]+)\\]?(?:\\s*[:\\-–—]\\s*|\\s+)?(.*)$`, 'i');
+  const paraStartRe = new RegExp(`^(?:\\[((?:${esc})-[A-Za-z0-9_-]+)\\](?:\\s*[:\\-–—]\\s*|\\s*)?(.*)|((?:${esc})-[A-Za-z0-9_-]+)\\s*(?::|：|—|–)\\s*(.*))$`, 'i');
   const out = [];
   let current = null;
   const flush = () => {
     if (!current) return;
     const headers = ['REQ-ID', 'Title', ...current.kv.map(([k]) => k)];
     const values = [current.id, current.title || current.id, ...current.kv.map(([, v]) => v)];
+    if (current.acceptance.length && !current.kv.some(([k]) => /^(acceptance|acceptancecriteria|驗收條件|驗收標準)$/i.test(k))) {
+      headers.push('Acceptance');
+      values.push(current.acceptance);
+    }
     const parsed = rowsToRequirements(headers, [values], base, opts);
     if (parsed.length) out.push(...parsed);
     current = null;
   };
-  for (const node of doc.content) {
-    if (!node || typeof node !== 'object') continue;
-    if (node.type === 'heading') {
-      const text = adfText(node).replace(/\s+/g, ' ').trim();
+  for (const blk of blocks) {
+    const text = String(blk.text || '').replace(/\s+/g, ' ').trim();
+    if (!text) continue;
+    if (blk.kind === 'heading') {
       const m = headingIdRe.exec(text);
       if (m) {
         flush();
-        current = { id: m[1].toUpperCase(), title: (m[2] || '').trim(), kv: [] };
+        current = { id: m[1].toUpperCase(), title: (m[2] || '').trim(), kv: [], acceptance: [], packHint: '', inAcceptance: false };
       } else if (current) {
         flush();
       }
       continue;
     }
-    if (!current) continue;
-    if (node.type === 'bulletList' || node.type === 'orderedList') {
-      for (const li of node.content || []) {
-        const line = adfText(li).replace(/\s+/g, ' ').trim();
-        const kv = /^([^:：]{1,60})[:：]\s*(.+)$/.exec(line);
-        if (kv) current.kv.push([kv[1].trim(), kv[2].trim()]);
+    if (blk.kind === 'para') {
+      const pm = paraStartRe.exec(text);
+      if (pm) {
+        flush();
+        const rawId = pm[1] || pm[3];
+        const rawRest = (pm[2] || pm[4] || '').trim();
+        current = { id: rawId.toUpperCase(), title: rawRest.slice(0, 120), kv: [], acceptance: [], packHint: '', inAcceptance: false };
+        if (rawRest) {
+          for (const [ik, iv] of extractInlineSpecPairs(rawRest, current.packHint)) {
+            current.kv.push([ik, iv]);
+          }
+        }
+        continue;
       }
-    } else if (node.type === 'paragraph') {
-      const line = adfText(node).replace(/\s+/g, ' ').trim();
-      const kv = /^([^:：]{1,60})[:：]\s*(.+)$/.exec(line);
-      if (kv) current.kv.push([kv[1].trim(), kv[2].trim()]);
+    }
+    if (!current) continue;
+    if (/^(?:acceptance(?:\s*criteria)?|驗收條件|驗收標準)\s*[:：]?$/i.test(text)) {
+      current.inAcceptance = true;
+      continue;
+    }
+    const kv = /^([^:：]{1,60})[:：]\s*(.+)$/.exec(text);
+    if (kv) {
+      const rawKey = kv[1].trim();
+      const rawVal = kv[2].trim();
+      if (/^(?:acceptance(?:\s*criteria)?|驗收條件|驗收標準)$/i.test(rawKey)) {
+        current.acceptance.push(rawVal);
+        current.inAcceptance = true;
+      } else {
+        current.inAcceptance = false;
+        current.kv.push([rawKey, rawVal]);
+        if (/^(?:pack|套件|領域包)$/i.test(rawKey)) current.packHint = rawVal.toLowerCase();
+      }
+      continue;
+    }
+    if (blk.kind === 'listItem' && current.inAcceptance) {
+      current.acceptance.push(text);
+      continue;
+    }
+    current.inAcceptance = false;
+    const inlinePairs = extractInlineSpecPairs(text, current.packHint);
+    for (const [ik, iv] of inlinePairs) {
+      if (!current.kv.some(([existing]) => existing === ik)) current.kv.push([ik, iv]);
     }
   }
   flush();
   return out;
+}
+
+/** Extract heading + panel/prose/list specification sections from ADF when tables yield no requirements. */
+function parseAdfHeadingSections(doc, base, opts = {}) {
+  if (!doc || typeof doc !== 'object' || !Array.isArray(doc.content)) return [];
+  const blocks = [];
+  const walkNodes = (nodes) => {
+    for (const node of nodes || []) {
+      if (!node || typeof node !== 'object' || node.type === 'table') continue;
+      if (node.type === 'heading') {
+        blocks.push({ kind: 'heading', text: adfText(node) });
+      } else if (node.type === 'paragraph') {
+        blocks.push({ kind: 'para', text: adfText(node) });
+      } else if (node.type === 'bulletList' || node.type === 'orderedList') {
+        for (const li of node.content || []) {
+          blocks.push({ kind: 'listItem', text: adfText(li) });
+        }
+      } else if (Array.isArray(node.content)) {
+        walkNodes(node.content);
+      }
+    }
+  };
+  walkNodes(doc.content);
+  return collectStructuredBlocks(blocks, base, opts);
+}
+
+/** Strip top-level <table>...</table> blocks so non-table XHTML prose sections are parsed cleanly without duplicates. */
+function stripTopLevelTables(xhtml) {
+  const src = String(xhtml || '');
+  const tableTagRe = /<table\b[^>]*>|<\/table>/gi;
+  let depth = 0;
+  let cutStart = -1;
+  let out = '';
+  let last = 0;
+  let m;
+  while ((m = tableTagRe.exec(src))) {
+    if (m[0][1] !== '/') {
+      if (depth === 0) {
+        out += src.slice(last, m.index);
+        cutStart = m.index;
+      }
+      depth += 1;
+    } else if (depth > 0) {
+      depth -= 1;
+      if (depth === 0 && cutStart !== -1) {
+        last = m.index + m[0].length;
+        cutStart = -1;
+      }
+    }
+  }
+  return out + src.slice(last);
+}
+
+/** Extract heading + paragraph/list specification blocks from Storage XHTML when tables yield no requirements. */
+function parseStorageStructuredSections(xhtml, base, opts = {}) {
+  const cleanXhtml = stripTopLevelTables(xhtml);
+  if (!cleanXhtml.trim()) return [];
+  const blocks = [];
+  const blockRe = /<(h[1-6]|p|li)\b[^>]*>([\s\S]*?)<\/\1>/gi;
+  let m;
+  while ((m = blockRe.exec(cleanXhtml))) {
+    const tag = m[1].toLowerCase();
+    const text = stripTags(m[2]);
+    if (!text) continue;
+    blocks.push({ kind: tag.startsWith('h') ? 'heading' : tag === 'li' ? 'listItem' : 'para', text });
+  }
+  return collectStructuredBlocks(blocks, base, opts);
 }
 
 /** Move `idCol` to index 0 so rowsToRequirements treats it cleanly as the REQ-ID column. */
@@ -320,9 +452,16 @@ function parseRequirementTable(body, pageMeta = {}, opts = {}) {
     }
     if (horizWarnings.length) parseWarnings.push(...horizWarnings);
   }
-  if (out.length === 0 && adfDoc) {
-    const fromSections = parseAdfHeadingSections(adfDoc, base, { reqIdPrefixes: opts.reqIdPrefixes, fieldAliases: opts.fieldAliases });
-    if (fromSections.length > 0) out.push(...fromSections);
+  if (out.length === 0) {
+    const fromSections = adfDoc
+      ? parseAdfHeadingSections(adfDoc, base, { reqIdPrefixes: opts.reqIdPrefixes, fieldAliases: opts.fieldAliases })
+      : typeof body === 'string'
+        ? parseStorageStructuredSections(body, base, { reqIdPrefixes: opts.reqIdPrefixes, fieldAliases: opts.fieldAliases })
+        : [];
+    if (fromSections.length > 0) {
+      out.push(...fromSections);
+      parseWarnings.push(`Parsed ${fromSections.length} requirement(s) from structured prose/heading blocks (non-table fallback).`);
+    }
   }
   if (out.length === 0 && tables.length > 0 && parseWarnings.length === 0) {
     parseWarnings.push(
@@ -368,4 +507,4 @@ async function fetchRequirementsFromPage(pageId, { asApp = false, reqIdPrefixes,
   return parseRequirementTable(body, meta, { reqIdPrefixes, fieldAliases });
 }
 
-module.exports = { parseRequirementTable, fetchRequirementsFromPage, storageTables, adfTables };
+module.exports = { parseRequirementTable, fetchRequirementsFromPage, storageTables, adfTables, extractInlineSpecPairs };

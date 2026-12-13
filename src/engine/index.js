@@ -84,6 +84,8 @@ module.exports = {
   computeMerkleRoot: ledger.computeMerkleRoot,
   buildMerkleProof: ledger.buildMerkleProof,
   verifyMerkleProof: ledger.verifyMerkleProof,
+  buildConsistencyProof: ledger.buildConsistencyProof,
+  verifyConsistencyProof: ledger.verifyConsistencyProof,
   verifyConsistencyPrefix: ledger.verifyConsistencyPrefix,
   computeRuleHealth: ledger.computeRuleHealth,
   lastScanAt: ledger.lastScanAt,

@@ -3,13 +3,16 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 const { performance } = require('node:perf_hooks');
 
 const timing = require('../src/timing');
 timing.setTimingSink(() => {});
 
 const engine = require('../src/engine');
+const { buildOfflineAuditBundle } = require('../src/auditAnchor');
 const { buildDemoDataset } = require('../src/demo/loader');
 const { verifyBundleObject } = require('./verify-bundle');
 const { verifyRovoAndMcp } = require('./verify-rovo-actions');
@@ -103,7 +106,7 @@ function runBenchmark() {
   const rulesCovered = ALL_RULES.filter((r) => (coverageRes.summary.byRule[r] || 0) >= 1);
   const allElevenRulesCovered = rulesCovered.length === ALL_RULES.length;
 
-  // 2. Cryptographic dual-digest + HMAC ledger applyScan + offline tamper + Merkle + CT consistency test (200 findings)
+  // 2. Cryptographic dual-digest + HMAC ledger applyScan + offline tamper + RFC 6962 Merkle & sublinear consistency + CLI test
   const hmacKey = '0123456789abcdef'.repeat(4);
   const sampleFindings = scanRes.findings.slice(0, 200);
   const t1 = performance.now();
@@ -120,12 +123,48 @@ function runBenchmark() {
   );
   const checkpointIdx = Math.min(100, entries.length) - 1;
   const checkpoint = checkpointIdx >= 0 ? { seq: entries[checkpointIdx].seq, headHash: entries[checkpointIdx].hash } : null;
+  const firstSize = checkpointIdx >= 0 ? checkpointIdx + 1 : 0;
+  const prevRoot = firstSize >= 1 ? engine.computeMerkleRoot(entries.slice(0, firstSize)) : null;
+  const consistencyProof = firstSize >= 1 ? engine.buildConsistencyProof(entries, firstSize) : null;
+  const rfc6962ConsistencyVerified = Boolean(
+    consistencyProof &&
+      prevRoot &&
+      merkleRoot &&
+      engine.verifyConsistencyProof(consistencyProof, prevRoot, merkleRoot) &&
+      !engine.verifyConsistencyProof(consistencyProof, '0'.repeat(64), merkleRoot),
+  );
   const consistencyOk = checkpoint ? engine.verifyConsistencyPrefix(entries, checkpoint) : { consistent: false };
   const rollbackCheck =
     checkpoint && checkpointIdx > 10
       ? engine.verifyConsistencyPrefix(entries.slice(0, 10), checkpoint)
       : { consistent: true };
-  const cleanVerify = verifyBundleObject({ projectKey: 'BENCH', summary: { headHash, merkleRoot }, entries }, { hmacKey, ...(checkpoint ? { prevSeq: checkpoint.seq, prevHead: checkpoint.headHash } : {}) });
+  const bundleObj = buildOfflineAuditBundle({
+    projectKey: 'BENCH',
+    entries,
+    integrity: engine.verifyLedgerIntegrity(entries, { hmacKey }),
+  });
+  const cleanVerify = verifyBundleObject(
+    bundleObj,
+    { hmacKey, ...(checkpoint ? { prevSeq: checkpoint.seq, prevHead: checkpoint.headHash, prevSize: firstSize, prevRoot } : {}) },
+  );
+  let cliBundleVerifierPassed = false;
+  const tmpBundlePath = path.join(os.tmpdir(), `drift-ledger-bench-${process.pid}-${Date.now()}.json`);
+  try {
+    fs.writeFileSync(tmpBundlePath, JSON.stringify(bundleObj), 'utf8');
+    const cliArgs = [
+      path.join(__dirname, 'verify-bundle.js'),
+      tmpBundlePath,
+      '--expected-head',
+      headHash,
+      '--hmac-key',
+      hmacKey,
+      ...(checkpoint ? ['--prev-seq', String(checkpoint.seq), '--prev-head', checkpoint.headHash, '--prev-size', String(firstSize), '--prev-root', prevRoot] : []),
+    ];
+    const cliOut = JSON.parse(execFileSync(process.execPath, cliArgs, { encoding: 'utf8' }));
+    cliBundleVerifierPassed = Boolean(cliOut.ok && cliOut.merkleMatches && cliOut.consistencyMatches && cliOut.rfc6962ConsistencyMatches);
+  } finally {
+    if (fs.existsSync(tmpBundlePath)) fs.unlinkSync(tmpBundlePath);
+  }
   const tamperedEntries = entries.map((e, idx) => (idx === 0 ? { ...e, finding: { ...e.finding, title: 'tampered' } } : e));
   const forkRecomputed = engine.attachHashChain(
     tamperedEntries.map((e) => {
@@ -141,7 +180,7 @@ function runBenchmark() {
   const forkCheck = checkpoint ? engine.verifyConsistencyPrefix(forkRecomputed, checkpoint) : { consistent: true };
   const tamperVerify = verifyBundleObject({ projectKey: 'BENCH', summary: { headHash, merkleRoot }, entries: tamperedEntries }, { hmacKey });
 
-  // 2b. T7 Perturbation Robustness benchmark: 8 semantically equivalent format perturbations must yield 100% identical finding IDs & severities
+  // 2b. T7 Perturbation Robustness benchmark: 16 semantically equivalent format perturbations across ALL 4 industry packs
   const basePerturbReqs = [
     {
       id: 'REQ-P1',
@@ -162,6 +201,26 @@ function runBenchmark() {
       pack: 'mold-eco',
       fields: { tolerance: '±0.05 mm', revEffectiveDate: '2026-12-12' },
       acceptance: ['CNC cavity within 0.05 mm'],
+    },
+    {
+      id: 'REQ-P3',
+      source: 'confluence',
+      title: 'Serum Carton Print Proof',
+      version: 4,
+      status: 'active',
+      pack: 'print-proof',
+      fields: { approvedProofVersion: 'v4', quantity: 5000, spotColor: 'Pantone 2026C' },
+      acceptance: ['Use approved v4 dieline'],
+    },
+    {
+      id: 'REQ-P4',
+      source: 'notion',
+      title: 'SME Policy 2026.2',
+      version: 2,
+      status: 'active',
+      pack: 'insurance',
+      fields: { termsVersion: '2026-Q4', effectiveDate: '2026-12-01', coverageLimit: 'TWD 8,000,000', deductible: 'TWD 50,000' },
+      acceptance: ['Quote under 2026-Q4 terms'],
     },
   ];
   const basePerturbItems = [
@@ -191,62 +250,142 @@ function runBenchmark() {
         acceptance: ['CNC cavity within 0.05 mm'],
       },
     },
+    {
+      key: 'DL-903',
+      summary: 'Carton print plate',
+      status: 'In Progress',
+      statusCategory: 'indeterminate',
+      requirementId: 'REQ-P3',
+      snapshot: {
+        requirementVersion: 3,
+        capturedAt: '2026-12-01T00:00:00Z',
+        fields: { approvedProofVersion: 'v3', quantity: 4000, spotColor: 'Pantone 2026C' },
+        acceptance: ['Use approved v4 dieline'],
+      },
+    },
+    {
+      key: 'DL-904',
+      summary: 'SME policy renewal',
+      status: 'In Progress',
+      statusCategory: 'indeterminate',
+      requirementId: 'REQ-P4',
+      snapshot: {
+        requirementVersion: 1,
+        capturedAt: '2026-12-01T00:00:00Z',
+        fields: { termsVersion: '2026-Q3', coverageLimit: 'TWD 5,000,000', deductible: 'TWD 50,000' },
+        acceptance: ['Quote under 2026-Q4 terms'],
+      },
+    },
   ];
-  const perturbSig = (res) => res.findings.map((f) => `${f.id}|${f.ruleId}|${f.severity}`).sort().join(';;');
-  const baseSig = perturbSig(engine.scan({ requirements: basePerturbReqs, workItems: basePerturbItems, packs: ['campaign', 'mold-eco'], now: '2026-12-12T00:00:00Z' }));
+  const perturbSig = (res) => res.findings.map((f) => `${f.id}|${f.ruleId}|${f.severity}|${f.pack}`).sort().join(';;');
+  const basePerturbScan = engine.scan({ requirements: basePerturbReqs, workItems: basePerturbItems, packs: packs, now: '2026-12-12T00:00:00Z' });
+  const baseSig = perturbSig(basePerturbScan);
+  const allFourPacksInPerturb = packs.every((p) => (basePerturbScan.summary.byPack[p] || 0) >= 1);
   const cloneData = (r, w) => ({ reqs: JSON.parse(JSON.stringify(r)), items: JSON.parse(JSON.stringify(w)) });
   const variants = [
     () => {
-      const { reqs, items } = cloneData(basePerturbReqs, basePerturbItems);
+      const { reqs, items: it } = cloneData(basePerturbReqs, basePerturbItems);
       reqs[0].fields.discountPct = '２５％';
-      items[0].snapshot.fields.discountPct = '２０％';
-      return { reqs, items };
+      it[0].snapshot.fields.discountPct = '２０％';
+      return { reqs, items: it };
     },
     () => {
-      const { reqs, items } = cloneData(basePerturbReqs, basePerturbItems);
+      const { reqs, items: it } = cloneData(basePerturbReqs, basePerturbItems);
       reqs[0].fields.discountPct = '  25 % \n';
-      items[0].snapshot.fields.offerPrice = '  TWD 1,280.00  ';
-      return { reqs, items };
+      it[0].snapshot.fields.offerPrice = '  TWD 1,280.00  ';
+      return { reqs, items: it };
     },
     () => {
-      const { reqs, items } = cloneData(basePerturbReqs, basePerturbItems);
+      const { reqs, items: it } = cloneData(basePerturbReqs, basePerturbItems);
       reqs[1].fields.tolerance = '±50 μm';
-      items[1].snapshot.fields.tolerance = '+0.10mm / -0.10mm';
-      return { reqs, items };
+      it[1].snapshot.fields.tolerance = '+0.10mm / -0.10mm';
+      return { reqs, items: it };
     },
     () => {
-      const { reqs, items } = cloneData(basePerturbReqs, basePerturbItems);
+      const { reqs, items: it } = cloneData(basePerturbReqs, basePerturbItems);
       reqs[0].fields.offerPrice = 'NT$ 1200.00';
-      items[0].snapshot.fields.offerPrice = '1280 TWD';
-      return { reqs, items };
+      it[0].snapshot.fields.offerPrice = '1280 TWD';
+      return { reqs, items: it };
     },
     () => {
-      const { reqs, items } = cloneData(basePerturbReqs, basePerturbItems);
+      const { reqs, items: it } = cloneData(basePerturbReqs, basePerturbItems);
       reqs[0].fields.launchDate = '2026/12/12';
-      items[0].snapshot.fields.launchDate = '2026-12-12T00:00:00.000Z';
-      return { reqs, items };
+      it[0].snapshot.fields.launchDate = '2026-12-12T00:00:00.000Z';
+      return { reqs, items: it };
     },
     () => {
-      const { reqs, items } = cloneData(basePerturbReqs, basePerturbItems);
+      const { reqs, items: it } = cloneData(basePerturbReqs, basePerturbItems);
       reqs[0].fields.skuList = ['SKU-B', 'SKU-A'];
-      items[0].snapshot.fields.skuList = ['SKU-B', 'SKU-A'];
-      return { reqs, items };
+      it[0].snapshot.fields.skuList = ['SKU-B', 'SKU-A'];
+      return { reqs, items: it };
     },
     () => {
-      const { reqs, items } = cloneData(basePerturbReqs, basePerturbItems);
-      return { reqs: reqs.reverse(), items: items.reverse() };
+      const { reqs, items: it } = cloneData(basePerturbReqs, basePerturbItems);
+      reqs[2].fields.quantity = '5,000';
+      it[2].snapshot.fields.quantity = '  4,000 ';
+      return { reqs, items: it };
     },
     () => {
-      const { reqs, items } = cloneData(basePerturbReqs, basePerturbItems);
+      const { reqs, items: it } = cloneData(basePerturbReqs, basePerturbItems);
+      reqs[2].fields.quantity = '５,０００';
+      reqs[2].fields.approvedProofVersion = '  v4  ';
+      it[2].snapshot.fields.approvedProofVersion = 'v3 ';
+      return { reqs, items: it };
+    },
+    () => {
+      const { reqs, items: it } = cloneData(basePerturbReqs, basePerturbItems);
+      reqs[3].fields.coverageLimit = 'NT$ 8,000,000.00';
+      it[3].snapshot.fields.coverageLimit = '5000000 TWD';
+      return { reqs, items: it };
+    },
+    () => {
+      const { reqs, items: it } = cloneData(basePerturbReqs, basePerturbItems);
+      reqs[3].fields.deductible = 'NT$ ５０,０００';
+      it[3].snapshot.fields.deductible = '50000 TWD';
+      return { reqs, items: it };
+    },
+    () => {
+      const { reqs, items: it } = cloneData(basePerturbReqs, basePerturbItems);
+      reqs[3].fields.effectiveDate = '2026/12/01';
+      return { reqs, items: it };
+    },
+    () => {
+      const { reqs, items: it } = cloneData(basePerturbReqs, basePerturbItems);
+      reqs[3].fields.termsVersion = '  2026-Q4  ';
+      it[3].snapshot.fields.termsVersion = '2026-Q3\n';
+      return { reqs, items: it };
+    },
+    () => {
+      const { reqs, items: it } = cloneData(basePerturbReqs, basePerturbItems);
       reqs[1].fields.tolerance = '+50 um / -50 μm';
       reqs[0].fields.offerPrice = 'nt$   1,200';
-      return { reqs, items };
+      return { reqs, items: it };
+    },
+    () => {
+      const { reqs, items: it } = cloneData(basePerturbReqs, basePerturbItems);
+      return { reqs: reqs.reverse(), items: it.reverse() };
+    },
+    () => {
+      const { reqs, items: it } = cloneData(basePerturbReqs, basePerturbItems);
+      reqs[0].fields.discountPct = '25.0%';
+      reqs[2].fields.spotColor = 'Pantone   2026C';
+      reqs[3].fields.coverageLimit = '8,000,000 NT$';
+      reqs[3].fields.effectiveDate = '2026-12-01T00:00:00Z';
+      return { reqs, items: it };
+    },
+    () => {
+      const { reqs, items: it } = cloneData(basePerturbReqs, basePerturbItems);
+      reqs[0].fields.skuList = ['SKU-B', 'SKU-A'];
+      reqs[1].fields.tolerance = '+0.05mm / -0.05mm';
+      reqs[2].fields.quantity = '５０００';
+      reqs[3].fields.deductible = 'NT$ 50,000.00';
+      return { reqs: reqs.reverse(), items: it.reverse() };
     },
   ];
   let exactInvariantMatches = 0;
   for (const buildVariant of variants) {
     const { reqs, items: vItems } = buildVariant();
-    const vRes = engine.scan({ requirements: reqs, workItems: vItems, packs: ['campaign', 'mold-eco'], now: '2026-12-12T00:00:00Z' });
+    const vRes = engine.scan({ requirements: reqs, workItems: vItems, packs, now: '2026-12-12T00:00:00Z' });
     if (perturbSig(vRes) === baseSig) exactInvariantMatches += 1;
   }
   const invariantMatchRate = Math.round((exactInvariantMatches / variants.length) * 1000) / 1000;
@@ -276,9 +415,12 @@ function runBenchmark() {
       cleanVerify.ok === true &&
       tamperVerify.ok === false &&
       merkleProofVerified === true &&
+      rfc6962ConsistencyVerified === true &&
+      cliBundleVerifierPassed === true &&
       consistencyOk.consistent === true &&
       rollbackCheck.consistent === false &&
       forkCheck.consistent === false &&
+      allFourPacksInPerturb === true &&
       invariantMatchRate === 1 &&
       rovo.ok === true &&
       rovo.confirmationTicketSecurityVerified === true &&
@@ -300,6 +442,8 @@ function runBenchmark() {
         engineMs,
       },
       perturbationRobustness: {
+        packsCovered: packs.length,
+        allFourPacksInPerturb,
         variantsTested: variants.length,
         exactInvariantMatches,
         invariantMatchRate,
@@ -313,9 +457,12 @@ function runBenchmark() {
         entriesSealed: entries.length,
         ledgerMs,
         bundleVerified: cleanVerify.ok,
+        cliBundleVerifierPassed,
         tamperDetected: !tamperVerify.ok,
         merkleRootComputed: Boolean(merkleRoot),
         merkleProofVerified,
+        rfc6962ConsistencyVerified,
+        rfc6962ProofSize: consistencyProof ? consistencyProof.proof.length : null,
         consistencyVerified: consistencyOk.consistent === true,
         rollbackDetected: rollbackCheck.reason === 'LEDGER_ROLLBACK_DETECTED',
         forkRewriteDetected: forkCheck.reason === 'LEDGER_FORK_OR_REWRITE_DETECTED',

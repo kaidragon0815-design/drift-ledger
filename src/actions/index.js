@@ -121,9 +121,24 @@ function cleanUntrustedText(v, max = 500) {
   for (let i = 0; i < v.length; i += 1) {
     const code = v.charCodeAt(i);
     const isUnsafeCtrl = (code <= 31 && code !== 9 && code !== 10 && code !== 13) || code === 127;
+    const isBidiOrZeroWidth =
+      (code >= 0x200b && code <= 0x200f) ||
+      (code >= 0x202a && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x2069) ||
+      code === 0xfeff;
+    if (isBidiOrZeroWidth) continue;
     cleaned += isUnsafeCtrl ? ' ' : v[i];
   }
   return cleaned.length > max ? `${cleaned.slice(0, max)}…` : cleaned;
+}
+
+function sanitizeProofChain(pc) {
+  if (!pc || typeof pc !== 'object') return pc;
+  return {
+    ...pc,
+    ...(typeof pc.summary === 'string' ? { summary: cleanUntrustedText(pc.summary, 400) } : {}),
+    ...(Array.isArray(pc.facts) ? { facts: pc.facts.slice(0, 5).map((item) => cleanUntrustedText(String(item || ''), 300)) } : {}),
+  };
 }
 
 function sanitizeFindingForAgent(f) {
@@ -132,6 +147,9 @@ function sanitizeFindingForAgent(f) {
     ...f,
     ...(typeof f.title === 'string' ? { title: cleanUntrustedText(f.title, 300) } : {}),
     ...(typeof f.workItemSummary === 'string' ? { workItemSummary: cleanUntrustedText(f.workItemSummary, 300) } : {}),
+    ...(typeof f.requirementTitle === 'string' ? { requirementTitle: cleanUntrustedText(f.requirementTitle, 300) } : {}),
+    ...(typeof f.suggestedFix === 'string' ? { suggestedFix: cleanUntrustedText(f.suggestedFix, 400) } : {}),
+    ...(f.proofChain ? { proofChain: sanitizeProofChain(f.proofChain) } : {}),
     ...(Array.isArray(f.evidence)
       ? {
           evidence: f.evidence.map((e) =>
@@ -150,7 +168,20 @@ function sanitizeFindingForAgent(f) {
 
 function withUntrustedNotice(res) {
   if (!res || typeof res !== 'object' || res.ok === false) return res;
-  return { ...res, untrustedDataNotice: UNTRUSTED_DATA_NOTICE };
+  const scrub = (val, depth = 0) => {
+    if (depth > 8) return val;
+    if (typeof val === 'string') return cleanUntrustedText(val, 4000);
+    if (Array.isArray(val)) return val.map((x) => scrub(x, depth + 1));
+    if (val && typeof val === 'object') {
+      const copy = {};
+      for (const [k, v] of Object.entries(val)) {
+        copy[k] = scrub(v, depth + 1);
+      }
+      return copy;
+    }
+    return val;
+  };
+  return { ...scrub(res), untrustedDataNotice: UNTRUSTED_DATA_NOTICE };
 }
 
 async function listDrift(payload, runtimeContext) {
@@ -182,6 +213,8 @@ async function explainDrift(payload) {
     return withUntrustedNotice({
       ...raw,
       ...(raw.finding ? { finding: sanitizeFindingForAgent(raw.finding) } : {}),
+      ...(raw.proofChain ? { proofChain: sanitizeProofChain(raw.proofChain) } : {}),
+      ...(typeof raw.suggestedFix === 'string' ? { suggestedFix: cleanUntrustedText(raw.suggestedFix, 400) } : {}),
       ...(typeof raw.explanation === 'string' ? { explanation: cleanUntrustedText(raw.explanation, 2000) } : {}),
     });
   });
@@ -201,33 +234,49 @@ async function traceIssue(payload) {
     if (out.workItem && typeof out.workItem.summary === 'string') {
       out.workItem = { ...out.workItem, summary: cleanUntrustedText(out.workItem.summary, 300) };
     }
-    if (out.requirement && Array.isArray(out.requirement.history)) {
-      const h = out.requirement.history;
-      out.requirement = {
+    if (out.requirement && typeof out.requirement === 'object') {
+      const reqObj = {
         ...out.requirement,
         ...(typeof out.requirement.title === 'string' ? { title: cleanUntrustedText(out.requirement.title, 300) } : {}),
-        historyCount: h.length,
-        history: h.slice(-3).map((v) => ({ version: v.version, at: v.at || null, by: v.by || null })),
+        ...(Array.isArray(out.requirement.acceptance)
+          ? { acceptance: out.requirement.acceptance.map((a) => cleanUntrustedText(String(a || ''), 400)) }
+          : {}),
+        ...(out.requirement.fields && typeof out.requirement.fields === 'object'
+          ? {
+              fields: Object.fromEntries(
+                Object.entries(out.requirement.fields).map(([k, v]) => [k, typeof v === 'string' ? cleanUntrustedText(v, 400) : v]),
+              ),
+            }
+          : {}),
       };
-    } else if (out.requirement && typeof out.requirement.title === 'string') {
-      out.requirement = { ...out.requirement, title: cleanUntrustedText(out.requirement.title, 300) };
+      if (Array.isArray(out.requirement.history)) {
+        const h = out.requirement.history;
+        reqObj.historyCount = h.length;
+        reqObj.history = h.slice(-3).map((v) => ({ version: v.version, at: v.at || null, by: v.by || null }));
+      }
+      out.requirement = reqObj;
     }
     if (Array.isArray(out.availableRequirements)) {
       out.availableRequirementsCount = out.availableRequirements.length;
       delete out.availableRequirements;
     }
+    if (out.suggestedRequirement && typeof out.suggestedRequirement.title === 'string') {
+      out.suggestedRequirement = { ...out.suggestedRequirement, title: cleanUntrustedText(out.suggestedRequirement.title, 300) };
+    }
     if (Array.isArray(out.suggestedCandidates)) {
-      out.suggestedCandidates = out.suggestedCandidates.slice(0, 3);
+      out.suggestedCandidates = out.suggestedCandidates.slice(0, 3).map((c) =>
+        c && typeof c === 'object' && typeof c.title === 'string' ? { ...c, title: cleanUntrustedText(c.title, 300) } : c,
+      );
     }
     if (Array.isArray(out.findings)) {
       out.findings = out.findings.map((f) => {
         const sanitized = sanitizeFindingForAgent(f);
-        const pc = sanitized.proofChain || proofChain(sanitized);
-        const boundedPc = pc && Array.isArray(pc.facts) ? { ...pc, facts: pc.facts.slice(0, 5) } : pc;
+        const pc = sanitizeProofChain(sanitized.proofChain || proofChain(sanitized));
+        const rawFix = sanitized.suggestedFix || suggestFix(sanitized);
         return {
           ...sanitized,
-          suggestedFix: sanitized.suggestedFix || suggestFix(sanitized),
-          proofChain: boundedPc,
+          suggestedFix: typeof rawFix === 'string' ? cleanUntrustedText(rawFix, 400) : rawFix,
+          proofChain: pc,
         };
       });
     }
@@ -337,12 +386,29 @@ async function acknowledgeDrift(payload, runtimeContext) {
 }
 
 async function portfolioSummary(payload) {
-  return safe('portfolioSummary', async (svc) =>
-    svc().getPortfolioSummary({
+  return safe('portfolioSummary', async (svc) => {
+    const raw = await svc().getPortfolioSummary({
       limit: payload && payload.limit,
       offset: payload && payload.offset,
-    }),
-  );
+    });
+    if (!raw || typeof raw !== 'object' || raw.ok === false) return raw;
+    return withUntrustedNotice({
+      ...raw,
+      ...(Array.isArray(raw.projects)
+        ? {
+            projects: raw.projects.map((p) =>
+              p && typeof p === 'object'
+                ? {
+                    ...p,
+                    ...(typeof p.projectName === 'string' ? { projectName: cleanUntrustedText(p.projectName, 200) } : {}),
+                    ...(typeof p.topBlockerTitle === 'string' ? { topBlockerTitle: cleanUntrustedText(p.topBlockerTitle, 300) } : {}),
+                  }
+                : p,
+            ),
+          }
+        : {}),
+    });
+  });
 }
 
 async function runScan(payload, runtimeContext) {

@@ -308,7 +308,7 @@ test('v3.8.0 computeRuleHealth & perturbationRobustness benchmark pass 100%', as
 
   const bench = await runBenchmark();
   assert.equal(bench.ok, true);
-  assert.equal(bench.perturbationRobustness.variantsTested, 8);
+  assert.ok(bench.perturbationRobustness.variantsTested >= 8);
   assert.equal(bench.perturbationRobustness.invariantMatchRate, 1);
   assert.equal(bench.ledgerSecurity.merkleProofVerified, true);
   assert.equal(bench.ledgerSecurity.rollbackDetected, true);

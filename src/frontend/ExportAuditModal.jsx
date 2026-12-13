@@ -87,6 +87,8 @@ export function ExportAuditModal({
                         <Lozenge appearance="success">
                           {`Hash-chain verified (${ledgerIntegrity.hashedEntries || 0} entries)`}
                         </Lozenge>
+                      ) : ledgerIntegrity?.status === 'unverified_legacy' || ledgerIntegrity?.status === 'partial_legacy' ? (
+                        <Lozenge appearance="moved">Legacy unhashed entries</Lozenge>
                       ) : null}
                       {headShort ? <Lozenge appearance="default">{`Head ${headShort}`}</Lozenge> : null}
                     </Inline>
@@ -131,9 +133,16 @@ export function ExportAuditModal({
                 </Text>
               </Inline>
               {auditFormat === 'json' ? (
-                <Text size="small" color="color.text.subtle">
-                  {`Verify independently offline: node scripts/verify-bundle.js <bundle.json>${headShort ? ` --expected-head ${ledgerIntegrity.headHash}` : ''}`}
-                </Text>
+                <Stack space="space.050">
+                  <Text size="small" color="color.text.subtle">
+                    {`Verify independently offline: node scripts/verify-bundle.js <bundle.json>${headShort ? ` --expected-head ${ledgerIntegrity.headHash}` : ''} [--prev-seq <n> --prev-head <hash>] [--prev-size <n> --prev-root <merkleRoot>]`}
+                  </Text>
+                  {ledgerIntegrity?.status === 'unverified_legacy' || ledgerIntegrity?.status === 'partial_legacy' ? (
+                    <Text size="small" color="color.text.subtle">
+                      Legacy entries predate hash chaining. Project admins can clear &amp; re-scan in Settings to start a full HMAC + RFC 6962 Merkle chain.
+                    </Text>
+                  ) : null}
+                </Stack>
               ) : null}
               {auditBundleLoading && auditFormat === 'json' ? (
                 <Inline space="space.100" alignBlock="center">

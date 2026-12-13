@@ -1231,6 +1231,9 @@ function ProjectPageApp() {
               {!focusMode && overview?.ledgerIntegrity?.status === 'partial_legacy' ? (
                 <Lozenge appearance="moved">Partial legacy chain</Lozenge>
               ) : null}
+              {!focusMode && overview?.ledgerIntegrity?.status === 'unverified_legacy' ? (
+                <Lozenge appearance="moved">Legacy ledger — re-scan after reset for HMAC</Lozenge>
+              ) : null}
               {onboarding.demoLoaded ? <Lozenge appearance="new">Demo loaded</Lozenge> : null}
               {isPreviewMode ? <Lozenge appearance="moved">Preview mode</Lozenge> : null}
             </Inline>

@@ -279,7 +279,8 @@ function verifyLedgerIntegrity(entries, { hmacKey, allowUnsignedHmac = false } =
     started = true;
     if (e.truncated) truncatedCount += 1;
     const expectedPrev = prevHash;
-    if ((e.prevHash || null) !== expectedPrev) {
+    const prevOk = expectedPrev === null ? !e.prevHash : typeof e.prevHash === 'string' && timingSafeHexEqual(e.prevHash, expectedPrev);
+    if (!prevOk) {
       return {
         verified: false,
         status: 'tampered',
@@ -293,7 +294,7 @@ function verifyLedgerIntegrity(entries, { hmacKey, allowUnsignedHmac = false } =
     }
     // Verify full evidenceDigest on untruncated entries first, and ALWAYS verify storedDigest (including truncated: true)
     // so truncated entries can never bypass tamper detection.
-    if (!e.truncated && e.evidenceDigest && computeEvidenceDigest(e) !== e.evidenceDigest) {
+    if (!e.truncated && e.evidenceDigest && !timingSafeHexEqual(computeEvidenceDigest(e), e.evidenceDigest)) {
       return {
         verified: false,
         status: 'tampered',
@@ -306,7 +307,7 @@ function verifyLedgerIntegrity(entries, { hmacKey, allowUnsignedHmac = false } =
       };
     }
     if (e.storedDigest) {
-      if (computeStoredDigest(e) !== e.storedDigest) {
+      if (!timingSafeHexEqual(computeStoredDigest(e), e.storedDigest)) {
         return {
           verified: false,
           status: 'tampered',
@@ -332,7 +333,7 @@ function verifyLedgerIntegrity(entries, { hmacKey, allowUnsignedHmac = false } =
       };
     }
     const expectedHash = computeEntryHash(e, expectedPrev);
-    if (e.hash !== expectedHash) {
+    if (!timingSafeHexEqual(e.hash, expectedHash)) {
       return {
         verified: false,
         status: 'tampered',
@@ -605,46 +606,49 @@ function merkleNodeHash(leftHex, rightHex) {
   return crypto.createHash('sha256').update(`01:${leftHex}:${rightHex}`).digest('hex');
 }
 
-/** Compute deterministic RFC 6962-style binary SHA-256 Merkle root over sorted ledger entries. */
+function largestPowerOf2LessThan(n) {
+  let k = 1;
+  while (k * 2 < n) k *= 2;
+  return k;
+}
+
+/** Strict RFC 6962 §2.1 recursive Merkle Tree Hash (MTH). */
+function merkleTreeHash(leaves) {
+  const n = leaves.length;
+  if (n === 0) return null;
+  if (n === 1) return leaves[0];
+  const k = largestPowerOf2LessThan(n);
+  return merkleNodeHash(merkleTreeHash(leaves.slice(0, k)), merkleTreeHash(leaves.slice(k)));
+}
+
+/** Compute deterministic strict RFC 6962 SHA-256 Merkle root over sorted ledger entries. */
 function computeMerkleRoot(entries) {
   const list = sortedEntries(entries);
   if (!list.length) return null;
-  let layer = list.map(merkleLeafHash);
-  while (layer.length > 1) {
-    const next = [];
-    for (let i = 0; i < layer.length; i += 2) {
-      if (i + 1 < layer.length) next.push(merkleNodeHash(layer[i], layer[i + 1]));
-      else next.push(layer[i]);
-    }
-    layer = next;
-  }
-  return layer[0];
+  return merkleTreeHash(list.map(merkleLeafHash));
 }
 
-/** Build an inclusion proof for a single entry seq so auditors can verify membership without full history. */
+function buildAuditSteps(leaves, m) {
+  const n = leaves.length;
+  if (n <= 1) return [];
+  const k = largestPowerOf2LessThan(n);
+  if (m < k) {
+    return buildAuditSteps(leaves.slice(0, k), m).concat([{ position: 'right', hash: merkleTreeHash(leaves.slice(k)) }]);
+  }
+  return buildAuditSteps(leaves.slice(k), m - k).concat([{ position: 'left', hash: merkleTreeHash(leaves.slice(0, k)) }]);
+}
+
+/** Build a strict RFC 6962 inclusion proof for a single entry seq. */
 function buildMerkleProof(entries, targetSeq) {
   const list = sortedEntries(entries);
   const seqNum = Number(targetSeq);
-  let idx = list.findIndex((e) => Number(e && e.seq) === seqNum);
+  const idx = list.findIndex((e) => Number(e && e.seq) === seqNum);
   if (idx === -1) return null;
-  let layer = list.map(merkleLeafHash);
-  const leafHash = layer[idx];
-  const steps = [];
-  while (layer.length > 1) {
-    const isRight = idx % 2 === 1;
-    const siblingIdx = isRight ? idx - 1 : idx + 1;
-    if (siblingIdx < layer.length) {
-      steps.push({ position: isRight ? 'left' : 'right', hash: layer[siblingIdx] });
-    }
-    const next = [];
-    for (let i = 0; i < layer.length; i += 2) {
-      if (i + 1 < layer.length) next.push(merkleNodeHash(layer[i], layer[i + 1]));
-      else next.push(layer[i]);
-    }
-    idx = Math.floor(idx / 2);
-    layer = next;
-  }
-  return { targetSeq: seqNum, leafHash, root: layer[0], steps };
+  const leaves = list.map(merkleLeafHash);
+  const leafHash = leaves[idx];
+  const root = merkleTreeHash(leaves);
+  const steps = buildAuditSteps(leaves, idx);
+  return { targetSeq: seqNum, leafHash, root, steps };
 }
 
 /** Verify a single-entry Merkle inclusion proof against a known Merkle root. */
@@ -660,6 +664,81 @@ function verifyMerkleProof(proof, expectedRoot) {
     else return false;
   }
   return timingSafeHexEqual(cur, expectedRoot);
+}
+
+function rfcSubproof(m, leaves, b) {
+  const n = leaves.length;
+  if (m === n) return b ? [] : [merkleTreeHash(leaves)];
+  const k = largestPowerOf2LessThan(n);
+  if (m <= k) {
+    return rfcSubproof(m, leaves.slice(0, k), b).concat([merkleTreeHash(leaves.slice(k))]);
+  }
+  return rfcSubproof(m - k, leaves.slice(k), false).concat([merkleTreeHash(leaves.slice(0, k))]);
+}
+
+/** Build a sublinear O(log n) RFC 6962 §2.1.2 consistency proof between firstSize and full entries. */
+function buildConsistencyProof(entries, firstSize) {
+  const list = sortedEntries(entries);
+  const m = Number(firstSize);
+  const n = list.length;
+  if (!Number.isInteger(m) || m < 1 || m > n) return null;
+  const leaves = list.map(merkleLeafHash);
+  return {
+    firstSize: m,
+    secondSize: n,
+    firstRoot: merkleTreeHash(leaves.slice(0, m)),
+    secondRoot: merkleTreeHash(leaves),
+    proof: rfcSubproof(m, leaves, true),
+  };
+}
+
+/** Verify a sublinear RFC 6962 §2.1.4.2 consistency proof against prior & current Merkle roots. */
+function verifyConsistencyProof(cp, expectedFirstRoot, expectedSecondRoot) {
+  if (!cp || !Array.isArray(cp.proof) || typeof expectedFirstRoot !== 'string' || typeof expectedSecondRoot !== 'string') {
+    return false;
+  }
+  const m = Number(cp.firstSize);
+  const n = Number(cp.secondSize);
+  if (!Number.isInteger(m) || !Number.isInteger(n) || m < 1 || m > n) return false;
+  if (m === n) {
+    return cp.proof.length === 0 && timingSafeHexEqual(expectedFirstRoot, expectedSecondRoot);
+  }
+  if (cp.proof.length === 0) return false;
+  let fn = m - 1;
+  let sn = n - 1;
+  while ((fn & 1) === 1) {
+    fn >>= 1;
+    sn >>= 1;
+  }
+  let fr;
+  let sr;
+  let idx = 0;
+  if (fn === 0) {
+    fr = expectedFirstRoot;
+    sr = expectedFirstRoot;
+  } else {
+    if (typeof cp.proof[0] !== 'string') return false;
+    fr = cp.proof[0];
+    sr = cp.proof[0];
+    idx = 1;
+  }
+  while (idx < cp.proof.length) {
+    const c = cp.proof[idx++];
+    if (typeof c !== 'string' || sn === 0) return false;
+    if ((fn & 1) === 1 || fn === sn) {
+      fr = merkleNodeHash(c, fr);
+      sr = merkleNodeHash(c, sr);
+      while (fn !== 0 && (fn & 1) === 0) {
+        fn >>= 1;
+        sn >>= 1;
+      }
+    } else {
+      sr = merkleNodeHash(sr, c);
+    }
+    fn >>= 1;
+    sn >>= 1;
+  }
+  return sn === 0 && timingSafeHexEqual(fr, expectedFirstRoot) && timingSafeHexEqual(sr, expectedSecondRoot);
 }
 
 /**
@@ -752,6 +831,8 @@ module.exports = {
   computeMerkleRoot,
   buildMerkleProof,
   verifyMerkleProof,
+  buildConsistencyProof,
+  verifyConsistencyProof,
   verifyConsistencyPrefix,
   computeRuleHealth,
   lastScanAt,

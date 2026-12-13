@@ -2,7 +2,7 @@
  * Drift Ledger — Project Settings, Custom Column Aliases, Ship Gate Guide & Demo/Danger Controls.
  * Created 2026-12-06.
  */
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Box,
   Button,
@@ -88,6 +88,13 @@ export function SettingsPanel({
   onOpenResetModal,
   onOpenClearAllModal,
 }) {
+  const [showAdvancedSettings, setShowAdvancedSettings] = useState(false);
+  const watchedCount = String(watchedFieldsInput || '')
+    .split(/[\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean).length;
+  const aliasCount = Object.keys(parseFieldAliases(fieldAliasesInput)).length;
+
   return (
     <Stack space="space.250">
       {!canAdminister ? (
@@ -174,138 +181,173 @@ export function SettingsPanel({
                 ))}
               </Stack>
 
-              <Stack space="space.050">
-                <Label labelFor="settings-watched-fields">Custom high-risk fields (optional, comma or newline-separated)</Label>
-                <Textfield
-                  id="settings-watched-fields"
-                  name="watchedFields"
-                  value={watchedFieldsInput}
-                  isDisabled={!canAdminister || savingConfig}
-                  placeholder="e.g. budgetCap, Steel Grade, approvalLevel"
-                  onChange={(e) => setWatchedFieldsInput(e.target.value)}
-                />
-                <Text size="small" color="color.text.subtle">
-                  Multi-word headers such as &quot;Steel Grade&quot; are matched automatically alongside camelCase field keys.
-                </Text>
-              </Stack>
-
-              <Stack space="space.050">
-                <Label labelFor="settings-field-aliases">Custom column aliases (optional, SourceHeader=targetKey)</Label>
-                <Textfield
-                  id="settings-field-aliases"
-                  name="fieldAliases"
-                  value={fieldAliasesInput}
-                  isDisabled={!canAdminister || savingConfig}
-                  placeholder="e.g. Epic Ref=id, Story ID=id, Unit Price=offerPrice"
-                  onChange={(e) => setFieldAliasesInput(e.target.value)}
-                />
-                <Text size="small" color="color.text.subtle">
-                  Map custom Confluence/Notion table column headers directly to standard fields (such as id, offerPrice, tolerance, or dueDate) with zero AI.
-                </Text>
-              </Stack>
-
-              <Stack space="space.050">
-                <Label labelFor="settings-req-prefixes">Custom requirement ID prefixes (optional)</Label>
-                <Textfield
-                  id="settings-req-prefixes"
-                  name="reqIdPrefixes"
-                  value={reqPrefixesInput}
-                  isDisabled={!canAdminister || savingConfig}
-                  placeholder="e.g. REQ, ECO, CTL, SOW"
-                  onChange={(e) => setReqPrefixesInput(e.target.value)}
-                />
-                <Text size="small" color="color.text.subtle">
-                  Recognizes IDs like REQ-001, ECO-12, CTL-05, or SOW-3 across Notion, Confluence, and Jira issue keys.
-                </Text>
-              </Stack>
-
-              <Stack space="space.050">
-                <Text weight="semibold">Automatic background monitoring &amp; workflow enforcement</Text>
-                <Checkbox
-                  name="autoScan"
-                  label="Run hourly scheduled scan and check drift automatically when Jira work items are updated"
-                  isChecked={autoScanEnabled}
-                  isDisabled={!canAdminister || savingConfig}
-                  onChange={(e) => setAutoScanEnabled(Boolean(e.target.checked))}
-                />
-                <Checkbox
-                  name="syncLabels"
-                  label="Sync drift-high Jira label automatically during scans for JQL filters and boards"
-                  isChecked={syncLabelsEnabled}
-                  isDisabled={!canAdminister || savingConfig}
-                  onChange={(e) => setSyncLabelsEnabled(Boolean(e.target.checked))}
-                />
-                <Checkbox
-                  name="ignoreOrphans"
-                  label="Suppress unlinked routine work-item alerts (only check items linked to a requirement)"
-                  isChecked={ignoreOrphansEnabled}
-                  isDisabled={!canAdminister || savingConfig}
-                  onChange={(e) => setIgnoreOrphansEnabled(Boolean(e.target.checked))}
-                />
-                <Checkbox
-                  name="autoRebaselineOnFixDone"
-                  label="Automatically re-baseline linked snapshot when its Drift Ledger fix task is completed (Done)"
-                  isChecked={autoRebaselineEnabled}
-                  isDisabled={!canAdminister || savingConfig}
-                  onChange={(e) => setAutoRebaselineEnabled(Boolean(e.target.checked))}
-                />
-              </Stack>
-
-              <Stack space="space.050">
-                <Label labelFor="settings-checkpoint-issue">Audit checkpoint Jira issue key (optional external anchor)</Label>
-                <Textfield
-                  id="settings-checkpoint-issue"
-                  name="auditCheckpointIssueKey"
-                  value={checkpointIssueInput}
-                  isDisabled={!canAdminister || savingConfig}
-                  placeholder="e.g. COMP-1"
-                  onChange={(e) => setCheckpointIssueInput(e.target.value)}
-                />
-                <Text size="small" color="color.text.subtle">
-                  When set, Drift Ledger posts immutable hash-chain checkpoints as Jira comments on this issue after ledger changes.
-                </Text>
-              </Stack>
-
               <Box xcss={subSectionStyle}>
-                <Stack space="space.075">
+                <Stack space="space.125">
                   <Inline spread="space-between" alignBlock="center" shouldWrap>
-                    <Text weight="semibold">Batch auto-link existing Jira items</Text>
-                    <Button
-                      appearance="default"
-                      spacing="compact"
-                      isDisabled={!canEditIssues || batchAutoLoading}
-                      onClick={onPreviewBatchAutoLink}
-                    >
-                      {batchAutoLoading ? 'Checking...' : 'Preview auto-link matches'}
-                    </Button>
-                  </Inline>
-                  <Text size="small" color="color.text.subtle">
-                    Finds unlinked Jira issues mentioning exact REQ IDs, Notion links, or Confluence page URLs and links them in one batch.
-                  </Text>
-                  {batchAutoPreview ? (
-                    <Stack space="space.075">
-                      <Inline space="space.100" alignBlock="center" shouldWrap>
-                        <Lozenge appearance={batchAutoPreview.count > 0 ? 'inprogress' : 'default'}>
-                          {`${batchAutoPreview.count || 0} exact match(es) ready`}
+                    <Stack space="space.025">
+                      <Text weight="semibold">Advanced monitoring, field mapping &amp; audit anchors</Text>
+                      <Inline space="space.075" alignBlock="center" shouldWrap>
+                        <Lozenge appearance={watchedCount > 0 ? 'inprogress' : 'default'}>
+                          {`${watchedCount} watched field(s)`}
                         </Lozenge>
-                        {batchAutoPreview.count > 0 ? (
-                          <Button appearance="primary" spacing="compact" isDisabled={batchAutoLoading || !canEditIssues} onClick={onApplyBatchAutoLink}>
-                            {batchAutoPreview.count > 50 ? 'Link first 50 matches' : `Link all ${batchAutoPreview.count}`}
-                          </Button>
+                        <Lozenge appearance={aliasCount > 0 ? 'inprogress' : 'default'}>
+                          {`${aliasCount} alias(es)`}
+                        </Lozenge>
+                        <Lozenge appearance={autoScanEnabled ? 'success' : 'default'}>
+                          {autoScanEnabled ? 'Auto-scan ON' : 'Auto-scan OFF'}
+                        </Lozenge>
+                        {checkpointIssueInput.trim() ? (
+                          <Lozenge appearance="inprogress">{`Anchor: ${checkpointIssueInput.trim()}`}</Lozenge>
                         ) : null}
                       </Inline>
-                      {Array.isArray(batchAutoPreview.matches) && batchAutoPreview.matches.length > 0 ? (
-                        <Stack space="space.025">
-                          {batchAutoPreview.matches.slice(0, 8).map((m) => (
-                            <Text key={`autolink-${m.issueKey}`} size="small" color="color.text.subtle">
-                              {`${m.issueKey} → ${m.requirementId} (${m.matchedBy}) — ${truncateText(m.summary || '', 48)}`}
-                            </Text>
-                          ))}
-                          {batchAutoPreview.matches.length > 8 ? (
-                            <Text size="small" color="color.text.subtle">{`… and ${batchAutoPreview.matches.length - 8} more match(es)`}</Text>
+                    </Stack>
+                    <Button
+                      appearance="subtle"
+                      spacing="compact"
+                      onClick={() => setShowAdvancedSettings((prev) => !prev)}
+                    >
+                      {showAdvancedSettings ? 'Hide advanced settings' : 'Show advanced settings'}
+                    </Button>
+                  </Inline>
+
+                  {showAdvancedSettings ? (
+                    <Stack space="space.200">
+                      <Stack space="space.050">
+                        <Label labelFor="settings-watched-fields">Custom high-risk fields (optional, comma or newline-separated)</Label>
+                        <Textfield
+                          id="settings-watched-fields"
+                          name="watchedFields"
+                          value={watchedFieldsInput}
+                          isDisabled={!canAdminister || savingConfig}
+                          placeholder="e.g. budgetCap, Steel Grade, approvalLevel"
+                          onChange={(e) => setWatchedFieldsInput(e.target.value)}
+                        />
+                        <Text size="small" color="color.text.subtle">
+                          Multi-word headers such as &quot;Steel Grade&quot; are matched automatically alongside camelCase field keys.
+                        </Text>
+                      </Stack>
+
+                      <Stack space="space.050">
+                        <Label labelFor="settings-field-aliases">Custom column aliases (optional, SourceHeader=targetKey)</Label>
+                        <Textfield
+                          id="settings-field-aliases"
+                          name="fieldAliases"
+                          value={fieldAliasesInput}
+                          isDisabled={!canAdminister || savingConfig}
+                          placeholder="e.g. Epic Ref=id, Story ID=id, Unit Price=offerPrice"
+                          onChange={(e) => setFieldAliasesInput(e.target.value)}
+                        />
+                        <Text size="small" color="color.text.subtle">
+                          Map custom Confluence/Notion table column headers directly to standard fields (such as id, offerPrice, tolerance, or dueDate) with zero AI.
+                        </Text>
+                      </Stack>
+
+                      <Stack space="space.050">
+                        <Label labelFor="settings-req-prefixes">Custom requirement ID prefixes (optional)</Label>
+                        <Textfield
+                          id="settings-req-prefixes"
+                          name="reqIdPrefixes"
+                          value={reqPrefixesInput}
+                          isDisabled={!canAdminister || savingConfig}
+                          placeholder="e.g. REQ, ECO, CTL, SOW"
+                          onChange={(e) => setReqPrefixesInput(e.target.value)}
+                        />
+                        <Text size="small" color="color.text.subtle">
+                          Recognizes IDs like REQ-001, ECO-12, CTL-05, or SOW-3 across Notion, Confluence, and Jira issue keys.
+                        </Text>
+                      </Stack>
+
+                      <Stack space="space.050">
+                        <Text weight="semibold">Automatic background monitoring &amp; workflow enforcement</Text>
+                        <Checkbox
+                          name="autoScan"
+                          label="Run hourly scheduled scan and check drift automatically when Jira work items are updated"
+                          isChecked={autoScanEnabled}
+                          isDisabled={!canAdminister || savingConfig}
+                          onChange={(e) => setAutoScanEnabled(Boolean(e.target.checked))}
+                        />
+                        <Checkbox
+                          name="syncLabels"
+                          label="Sync drift-high Jira label automatically during scans for JQL filters and boards"
+                          isChecked={syncLabelsEnabled}
+                          isDisabled={!canAdminister || savingConfig}
+                          onChange={(e) => setSyncLabelsEnabled(Boolean(e.target.checked))}
+                        />
+                        <Checkbox
+                          name="ignoreOrphans"
+                          label="Suppress unlinked routine work-item alerts (only check items linked to a requirement)"
+                          isChecked={ignoreOrphansEnabled}
+                          isDisabled={!canAdminister || savingConfig}
+                          onChange={(e) => setIgnoreOrphansEnabled(Boolean(e.target.checked))}
+                        />
+                        <Checkbox
+                          name="autoRebaselineOnFixDone"
+                          label="Automatically re-baseline linked snapshot when its Drift Ledger fix task is completed (Done)"
+                          isChecked={autoRebaselineEnabled}
+                          isDisabled={!canAdminister || savingConfig}
+                          onChange={(e) => setAutoRebaselineEnabled(Boolean(e.target.checked))}
+                        />
+                      </Stack>
+
+                      <Stack space="space.050">
+                        <Label labelFor="settings-checkpoint-issue">Audit checkpoint Jira issue key (optional external anchor)</Label>
+                        <Textfield
+                          id="settings-checkpoint-issue"
+                          name="auditCheckpointIssueKey"
+                          value={checkpointIssueInput}
+                          isDisabled={!canAdminister || savingConfig}
+                          placeholder="e.g. COMP-1"
+                          onChange={(e) => setCheckpointIssueInput(e.target.value)}
+                        />
+                        <Text size="small" color="color.text.subtle">
+                          When set, Drift Ledger posts immutable hash-chain checkpoints as Jira comments on this issue after ledger changes.
+                        </Text>
+                      </Stack>
+
+                      <Box xcss={subSectionStyle}>
+                        <Stack space="space.075">
+                          <Inline spread="space-between" alignBlock="center" shouldWrap>
+                            <Text weight="semibold">Batch auto-link existing Jira items</Text>
+                            <Button
+                              appearance="default"
+                              spacing="compact"
+                              isDisabled={!canEditIssues || batchAutoLoading}
+                              onClick={onPreviewBatchAutoLink}
+                            >
+                              {batchAutoLoading ? 'Checking...' : 'Preview auto-link matches'}
+                            </Button>
+                          </Inline>
+                          <Text size="small" color="color.text.subtle">
+                            Finds unlinked Jira issues mentioning exact REQ IDs, Notion links, or Confluence page URLs and links them in one batch.
+                          </Text>
+                          {batchAutoPreview ? (
+                            <Stack space="space.075">
+                              <Inline space="space.100" alignBlock="center" shouldWrap>
+                                <Lozenge appearance={batchAutoPreview.count > 0 ? 'inprogress' : 'default'}>
+                                  {`${batchAutoPreview.count || 0} exact match(es) ready`}
+                                </Lozenge>
+                                {batchAutoPreview.count > 0 ? (
+                                  <Button appearance="primary" spacing="compact" isDisabled={batchAutoLoading || !canEditIssues} onClick={onApplyBatchAutoLink}>
+                                    {batchAutoPreview.count > 50 ? 'Link first 50 matches' : `Link all ${batchAutoPreview.count}`}
+                                  </Button>
+                                ) : null}
+                              </Inline>
+                              {Array.isArray(batchAutoPreview.matches) && batchAutoPreview.matches.length > 0 ? (
+                                <Stack space="space.025">
+                                  {batchAutoPreview.matches.slice(0, 8).map((m) => (
+                                    <Text key={`autolink-${m.issueKey}`} size="small" color="color.text.subtle">
+                                      {`${m.issueKey} → ${m.requirementId} (${m.matchedBy}) — ${truncateText(m.summary || '', 48)}`}
+                                    </Text>
+                                  ))}
+                                  {batchAutoPreview.matches.length > 8 ? (
+                                    <Text size="small" color="color.text.subtle">{`… and ${batchAutoPreview.matches.length - 8} more match(es)`}</Text>
+                                  ) : null}
+                                </Stack>
+                              ) : null}
+                            </Stack>
                           ) : null}
                         </Stack>
-                      ) : null}
+                      </Box>
                     </Stack>
                   ) : null}
                 </Stack>
