@@ -394,11 +394,15 @@ export function severityCounts(findings) {
 }
 
 /** Lozenge text + appearance for "versions behind" (null = unlinked or requirement missing). */
-export function versionsBehindView(versionsBehind, requirementId) {
+export function versionsBehindView(versionsBehind, requirementId, openFindingsCount = 0) {
   if (versionsBehind === null || versionsBehind === undefined) {
     return requirementId ? { appearance: 'moved', text: 'Requirement not found' } : { appearance: 'default', text: 'Not linked' };
   }
-  if (versionsBehind === 0) return { appearance: 'success', text: '0 versions behind (up to date)' };
+  if (versionsBehind === 0) {
+    return Number(openFindingsCount) > 0
+      ? { appearance: 'moved', text: 'Same version · Field drift active' }
+      : { appearance: 'success', text: '0 versions behind (up to date)' };
+  }
   return { appearance: 'removed', text: `${versionsBehind} ${versionsBehind === 1 ? 'version' : 'versions'} behind` };
 }
 

@@ -33,10 +33,15 @@ export function SpotlightBanner({ findings = [], suppressSingleOverlap = false, 
   const safeIdx = selectedIdx < topBlockers.length ? selectedIdx : 0;
   const top = topBlockers[safeIdx];
   const topExposure = estimateReworkExposure(top);
-  const exposureRollup = topBlockers
-    .map((f) => estimateReworkExposure(f))
-    .filter(Boolean)
-    .slice(0, 2);
+  const seenExposure = new Set(topExposure ? [topExposure] : []);
+  const extraExposure = [];
+  for (const f of topBlockers) {
+    const exp = estimateReworkExposure(f);
+    if (!exp || seenExposure.has(exp)) continue;
+    seenExposure.add(exp);
+    extraExposure.push(exp);
+    if (extraExposure.length >= 2) break;
+  }
   const title =
     doneCount > 0
       ? `Release Risk Spotlight — ${doneCount} completed deliverable(s) out of sync`
@@ -56,8 +61,8 @@ export function SpotlightBanner({ findings = [], suppressSingleOverlap = false, 
             {`${doneHighOpenCount} completed (Done) item(s) still carry open HIGH drift — ensure Workflow Validator "Drift Ledger — Block open high-risk drift" is attached to your Done transition.`}
           </Text>
         ) : null}
-        {exposureRollup.length > 1 ? (
-          <Text size="small">{`Portfolio exposure preview: ${exposureRollup.join(' · ')}`}</Text>
+        {extraExposure.length > 0 ? (
+          <Text size="small">{`Additional exposure: ${extraExposure.join(' · ')}`}</Text>
         ) : null}
         <Inline space="space.075" alignBlock="center" shouldWrap>
           {doneCount > 0 ? <Lozenge appearance="removed">{`${doneCount} Done & stale`}</Lozenge> : null}

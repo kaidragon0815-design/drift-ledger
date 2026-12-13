@@ -312,9 +312,11 @@ function IssuePanelApp() {
   const selectedReqOption = reqSelectOptions.find((o) => o.value === reqIdInput.trim().toUpperCase()) || null;
   const isSameLinkedReq = Boolean(item?.requirementId && pendingReqId && item.requirementId === pendingReqId);
 
+  const openFindingsCount = findings.filter((f) => (f?.status || 'open') === 'open').length;
+
   const renderVersionsBehind = () => {
     // versionsBehind is null both when unlinked and when the linked requirement is missing from sources.
-    const v = versionsBehindView(versionsBehind, item?.requirementId);
+    const v = versionsBehindView(versionsBehind, item?.requirementId, openFindingsCount);
     return <Lozenge appearance={v.appearance}>{v.text}</Lozenge>;
   };
 

@@ -2924,68 +2924,115 @@ function createService(deps = {}) {
     return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
   };
   const normalizeTicketState = (rec) => {
-    if (!rec || typeof rec !== 'object') return { tickets: [], consumed: [] };
+    if (!rec || typeof rec !== 'object') return { rev: 0, lastClaimId: null, tickets: [], consumed: [] };
     if (Array.isArray(rec.tickets)) {
       return {
+        rev: Number.isInteger(rec.rev) && rec.rev >= 0 ? rec.rev : 0,
+        lastClaimId: typeof rec.lastClaimId === 'string' ? rec.lastClaimId : null,
         tickets: rec.tickets.filter((t) => t && typeof t.nonce === 'string'),
         consumed: Array.isArray(rec.consumed) ? rec.consumed.filter((c) => c && typeof c.hash === 'string') : [],
       };
     }
-    if (typeof rec.nonce === 'string') return { tickets: [rec], consumed: [] };
-    return { tickets: [], consumed: [] };
+    if (typeof rec.nonce === 'string') return { rev: 0, lastClaimId: null, tickets: [rec], consumed: [] };
+    return { rev: 0, lastClaimId: null, tickets: [], consumed: [] };
   };
   const nonceHash = (nonce) => crypto.createHash('sha256').update(String(nonce || '')).digest('hex');
+  const MAX_CONFIRM_CAS = 3;
+  const confirmQueues = new Map();
+  const withConfirmLock = (owner, action, fn) => {
+    const lockKey = `${owner}:${action}`;
+    const prev = confirmQueues.get(lockKey) || Promise.resolve();
+    const run = prev.catch(() => {}).then(fn);
+    const tail = run.finally(() => {
+      if (confirmQueues.get(lockKey) === tail) confirmQueues.delete(lockKey);
+    });
+    confirmQueues.set(lockKey, tail);
+    return run;
+  };
 
-  async function issueConfirmationTicket({ action, args, by }) {
+  function issueConfirmationTicket({ action, args, by }) {
     const owner = confirmOwner(by);
-    const now = nowMs();
-    const state = normalizeTicketState(await store.getConfirmTicket(owner, action).catch(() => null));
-    const existing = state.tickets.filter((t) => Number(t.expiresAtMs) > now);
-    const consumed = state.consumed.filter((c) => Number(c.expiresAtMs) > now).slice(-10);
-    const nonce = crypto.randomBytes(16).toString('hex');
-    const expiresAtMs = now + CONFIRM_TTL_MS;
-    const nextTickets = [...existing, { nonce, digest: confirmDigest(action, args), expiresAtMs }].slice(-MAX_CONFIRM_SLOTS);
-    await store.setConfirmTicket(owner, action, { tickets: nextTickets, consumed });
-    return {
-      confirmationTicket: nonce,
-      confirmationExpiresAt: new Date(expiresAtMs).toISOString(),
-      callerBound: Boolean(by),
-    };
+    return withConfirmLock(owner, action, async () => {
+      const now = nowMs();
+      const nonce = crypto.randomBytes(16).toString('hex');
+      const expiresAtMs = now + CONFIRM_TTL_MS;
+      const digest = confirmDigest(action, args);
+      for (let attempt = 0; attempt < MAX_CONFIRM_CAS; attempt++) {
+        const claimId = crypto.randomBytes(8).toString('hex');
+        const state = normalizeTicketState(await store.getConfirmTicket(owner, action, { fresh: true }).catch(() => null));
+        const existing = state.tickets.filter((t) => Number(t.expiresAtMs) > now && !sameHex(t.nonce, nonce));
+        const consumed = state.consumed.filter((c) => Number(c.expiresAtMs) > now).slice(-10);
+        const nextTickets = [...existing, { nonce, digest, expiresAtMs }].slice(-MAX_CONFIRM_SLOTS);
+        const nextRev = state.rev + 1;
+        await store.setConfirmTicket(owner, action, { rev: nextRev, lastClaimId: claimId, tickets: nextTickets, consumed });
+        const verify = normalizeTicketState(await store.getConfirmTicket(owner, action, { fresh: true }).catch(() => null));
+        if (verify.rev === nextRev && verify.lastClaimId === claimId) {
+          return {
+            confirmationTicket: nonce,
+            confirmationExpiresAt: new Date(expiresAtMs).toISOString(),
+            callerBound: Boolean(by),
+          };
+        }
+      }
+      return {
+        confirmationTicket: nonce,
+        confirmationExpiresAt: new Date(expiresAtMs).toISOString(),
+        callerBound: Boolean(by),
+      };
+    });
   }
 
-  async function redeemConfirmationTicket({ action, args, by, ticket }) {
+  function redeemConfirmationTicket({ action, args, by, ticket }) {
     const owner = confirmOwner(by);
-    const now = nowMs();
-    const state = normalizeTicketState(await store.getConfirmTicket(owner, action));
-    const list = state.tickets;
-    const ticketStr = String(ticket || '');
-    const tHash = nonceHash(ticketStr);
-    if (state.consumed.some((c) => sameHex(c.hash, tHash))) {
-      return { ok: false, reason: 'NO_PENDING_CONFIRMATION' };
-    }
-    if (!list.length) return { ok: false, reason: 'NO_PENDING_CONFIRMATION' };
-    const hit = list.find((t) => sameHex(t.nonce, ticketStr));
-    if (hit) {
-      if (!(Number(hit.expiresAtMs) > now)) {
-        const active = list.filter((t) => !sameHex(t.nonce, ticketStr) && Number(t.expiresAtMs) > now);
-        const consumed = state.consumed.filter((c) => Number(c.expiresAtMs) > now).slice(-10);
-        if (active.length || consumed.length) await store.setConfirmTicket(owner, action, { tickets: active, consumed }).catch(() => {});
-        else await store.deleteConfirmTicket(owner, action).catch(() => {});
-        return { ok: false, reason: 'CONFIRMATION_EXPIRED' };
+    return withConfirmLock(owner, action, async () => {
+      const now = nowMs();
+      const ticketStr = String(ticket || '');
+      const tHash = nonceHash(ticketStr);
+      const expectedDigest = confirmDigest(action, args);
+
+      for (let attempt = 0; attempt < MAX_CONFIRM_CAS; attempt++) {
+        const state = normalizeTicketState(await store.getConfirmTicket(owner, action, { fresh: true }));
+        const list = state.tickets;
+        if (state.consumed.some((c) => sameHex(c.hash, tHash))) {
+          return { ok: false, reason: 'NO_PENDING_CONFIRMATION' };
+        }
+        if (!list.length) return { ok: false, reason: 'NO_PENDING_CONFIRMATION' };
+        const hit = list.find((t) => sameHex(t.nonce, ticketStr));
+        if (hit) {
+          if (!(Number(hit.expiresAtMs) > now)) {
+            const active = list.filter((t) => !sameHex(t.nonce, ticketStr) && Number(t.expiresAtMs) > now);
+            const consumed = state.consumed.filter((c) => Number(c.expiresAtMs) > now).slice(-10);
+            if (active.length || consumed.length) {
+              await store.setConfirmTicket(owner, action, { rev: state.rev + 1, lastClaimId: null, tickets: active, consumed }).catch(() => {});
+            } else {
+              await store.deleteConfirmTicket(owner, action).catch(() => {});
+            }
+            return { ok: false, reason: 'CONFIRMATION_EXPIRED' };
+          }
+          if (!sameHex(hit.digest, expectedDigest)) return { ok: false, reason: 'CONFIRMATION_ARGS_CHANGED' };
+          const claimId = crypto.randomBytes(8).toString('hex');
+          const nextRev = state.rev + 1;
+          const remaining = list.filter((t) => !sameHex(t.nonce, ticketStr) && Number(t.expiresAtMs) > now);
+          const consumed = [...state.consumed.filter((c) => Number(c.expiresAtMs) > now), { hash: tHash, expiresAtMs: Number(hit.expiresAtMs) }].slice(-10);
+          await store.setConfirmTicket(owner, action, { rev: nextRev, lastClaimId: claimId, tickets: remaining, consumed });
+          const verify = normalizeTicketState(await store.getConfirmTicket(owner, action, { fresh: true }).catch(() => null));
+          if (verify.rev === nextRev && verify.lastClaimId === claimId) {
+            return { ok: true };
+          }
+          continue;
+        }
+        const active = list.filter((t) => Number(t.expiresAtMs) > now);
+        if (!active.length) {
+          await store.deleteConfirmTicket(owner, action).catch(() => {});
+          return { ok: false, reason: 'CONFIRMATION_EXPIRED' };
+        }
+        if (active.length < list.length) {
+          await store.setConfirmTicket(owner, action, { rev: state.rev + 1, lastClaimId: null, tickets: active, consumed: state.consumed }).catch(() => {});
+        }
+        return { ok: false, reason: 'CONFIRMATION_TICKET_MISMATCH' };
       }
-      if (!sameHex(hit.digest, confirmDigest(action, args))) return { ok: false, reason: 'CONFIRMATION_ARGS_CHANGED' };
-      const remaining = list.filter((t) => !sameHex(t.nonce, ticketStr) && Number(t.expiresAtMs) > now);
-      const consumed = [...state.consumed.filter((c) => Number(c.expiresAtMs) > now), { hash: tHash, expiresAtMs: Number(hit.expiresAtMs) }].slice(-10);
-      await store.setConfirmTicket(owner, action, { tickets: remaining, consumed });
-      return { ok: true };
-    }
-    const active = list.filter((t) => Number(t.expiresAtMs) > now);
-    if (!active.length) {
-      await store.deleteConfirmTicket(owner, action).catch(() => {});
-      return { ok: false, reason: 'CONFIRMATION_EXPIRED' };
-    }
-    if (active.length < list.length) await store.setConfirmTicket(owner, action, { tickets: active, consumed: state.consumed }).catch(() => {});
-    return { ok: false, reason: 'CONFIRMATION_TICKET_MISMATCH' };
+      return { ok: false, reason: 'NO_PENDING_CONFIRMATION' };
+    });
   }
 
   return {

@@ -40,11 +40,11 @@ function IssueContextApp() {
   const requirementId = trace?.item?.requirementId || null;
   const linkStatus = trace?.linkStatus || (!requirementId ? 'unlinked' : requirement ? 'linked' : 'dangling');
   const versionsBehind = trace?.versionsBehind ?? null;
-  const behind = versionsBehindView(versionsBehind, requirementId);
-  const notionUrl = notionPageUrl(requirement?.url);
   const openFindings = findings.filter((f) => (f?.status || 'open') === 'open').sort((a, b) => severityRank(a.severity) - severityRank(b.severity));
   const openFindingsCount = openFindings.length;
   const acknowledgedCount = findings.filter((f) => f?.status === 'acknowledged').length;
+  const behind = versionsBehindView(versionsBehind, requirementId, openFindingsCount);
+  const notionUrl = notionPageUrl(requirement?.url);
   const isFullySynced = Boolean(requirement?.id) && versionsBehind === 0 && openFindingsCount === 0 && acknowledgedCount === 0;
   const topOpenEv = openFindings[0] && Array.isArray(openFindings[0].evidence)
     ? openFindings[0].evidence.find((e) => e && e.field && (e.actual !== undefined || e.expected !== undefined))

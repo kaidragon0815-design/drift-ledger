@@ -357,9 +357,11 @@ function createStore(kvsArg) {
     async getConfig(projectKey) {
       return (await kvs().get(`config:${projectKey}`)) || null;
     },
-    /** Pending write confirmation: at most one per (account, action), so storage stays bounded. */
-    async getConfirmTicket(ownerHash, action) {
-      return (await kvs().get(`confirmticket:${ownerHash}:${action}`)) || null;
+    /** Pending write confirmation: at most MAX_CONFIRM_SLOTS per (account, action), supporting fresh read for CAS. */
+    async getConfirmTicket(ownerHash, action, { fresh = false } = {}) {
+      const key = `confirmticket:${ownerHash}:${action}`;
+      if (fresh && typeof kvs().invalidateKey === 'function') kvs().invalidateKey(key);
+      return (await kvs().get(key)) || null;
     },
     async setConfirmTicket(ownerHash, action, value) {
       await kvs().set(`confirmticket:${ownerHash}:${action}`, value);
