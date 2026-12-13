@@ -50,6 +50,9 @@ const diffBoxOldStyle = xcss({
   borderWidth: 'border.width',
   borderRadius: 'radius.small',
   padding: 'space.150',
+  flexGrow: 1,
+  width: '45%',
+  minWidth: '240px',
 });
 
 const diffBoxNewStyle = xcss({
@@ -59,6 +62,9 @@ const diffBoxNewStyle = xcss({
   borderWidth: 'border.width',
   borderRadius: 'radius.small',
   padding: 'space.150',
+  flexGrow: 1,
+  width: '45%',
+  minWidth: '240px',
 });
 
 const LONG_VALUE_THRESHOLD = 40;

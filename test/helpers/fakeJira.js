@@ -73,6 +73,12 @@ function createFakeJira(clock, { denied = [], admin = false, cannotDelete = [], 
       if (!issues.has(key)) throw Object.assign(new Error(`Jira issue ${key} failed: HTTP 404`), { status: 404 });
       return structuredClone(issues.get(key));
     },
+    async getWorkItemsByKeys(keys) {
+      calls.push(['bulk', [...keys]]);
+      const items = keys.filter((k) => issues.has(k)).map((k) => structuredClone(issues.get(k)));
+      Object.defineProperty(items, 'missing', { value: keys.filter((k) => !issues.has(k)), enumerable: false });
+      return items;
+    },
     async setLink(key, value) {
       calls.push(['setLink', key, value.requirementId]);
       const w = issues.get(key);

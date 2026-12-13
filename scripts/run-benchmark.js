@@ -103,16 +103,153 @@ function runBenchmark() {
   const rulesCovered = ALL_RULES.filter((r) => (coverageRes.summary.byRule[r] || 0) >= 1);
   const allElevenRulesCovered = rulesCovered.length === ALL_RULES.length;
 
-  // 2. Cryptographic dual-digest + HMAC ledger applyScan + offline tamper test (200 findings)
+  // 2. Cryptographic dual-digest + HMAC ledger applyScan + offline tamper + Merkle + CT consistency test (200 findings)
   const hmacKey = '0123456789abcdef'.repeat(4);
   const sampleFindings = scanRes.findings.slice(0, 200);
   const t1 = performance.now();
   const entries = engine.applyScan([], sampleFindings, { now: '2026-12-12T00:00:00Z', by: 'bench', hmacKey });
   const ledgerMs = Math.round((performance.now() - t1) * 100) / 100;
   const headHash = entries.length ? entries[entries.length - 1].hash : null;
-  const cleanVerify = verifyBundleObject({ projectKey: 'BENCH', summary: { headHash }, entries }, { hmacKey });
+  const merkleRoot = engine.computeMerkleRoot(entries);
+  const merkleProof = entries.length ? engine.buildMerkleProof(entries, entries[0].seq) : null;
+  const merkleProofVerified = Boolean(
+    merkleRoot &&
+      merkleProof &&
+      engine.verifyMerkleProof(merkleProof, merkleRoot) &&
+      !engine.verifyMerkleProof({ ...merkleProof, leafHash: '0'.repeat(64) }, merkleRoot),
+  );
+  const checkpointIdx = Math.min(100, entries.length) - 1;
+  const checkpoint = checkpointIdx >= 0 ? { seq: entries[checkpointIdx].seq, headHash: entries[checkpointIdx].hash } : null;
+  const consistencyOk = checkpoint ? engine.verifyConsistencyPrefix(entries, checkpoint) : { consistent: false };
+  const rollbackCheck =
+    checkpoint && checkpointIdx > 10
+      ? engine.verifyConsistencyPrefix(entries.slice(0, 10), checkpoint)
+      : { consistent: true };
+  const cleanVerify = verifyBundleObject({ projectKey: 'BENCH', summary: { headHash, merkleRoot }, entries }, { hmacKey, ...(checkpoint ? { prevSeq: checkpoint.seq, prevHead: checkpoint.headHash } : {}) });
   const tamperedEntries = entries.map((e, idx) => (idx === 0 ? { ...e, finding: { ...e.finding, title: 'tampered' } } : e));
-  const tamperVerify = verifyBundleObject({ projectKey: 'BENCH', summary: { headHash }, entries: tamperedEntries }, { hmacKey });
+  const forkRecomputed = engine.attachHashChain(
+    tamperedEntries.map((e) => {
+      const c = { ...e };
+      delete c.prevHash;
+      delete c.hash;
+      delete c.hmac;
+      return c;
+    }),
+    [],
+    { hmacKey },
+  );
+  const forkCheck = checkpoint ? engine.verifyConsistencyPrefix(forkRecomputed, checkpoint) : { consistent: true };
+  const tamperVerify = verifyBundleObject({ projectKey: 'BENCH', summary: { headHash, merkleRoot }, entries: tamperedEntries }, { hmacKey });
+
+  // 2b. T7 Perturbation Robustness benchmark: 8 semantically equivalent format perturbations must yield 100% identical finding IDs & severities
+  const basePerturbReqs = [
+    {
+      id: 'REQ-P1',
+      source: 'notion',
+      title: '12.12 Campaign',
+      version: 2,
+      status: 'active',
+      pack: 'campaign',
+      fields: { discountPct: '25%', offerPrice: 'TWD 1,200', launchDate: '2026-12-12', skuList: ['SKU-A', 'SKU-B'] },
+      acceptance: ['Hero shows 25% off'],
+    },
+    {
+      id: 'REQ-P2',
+      source: 'confluence',
+      title: 'Mold Tolerance Spec',
+      version: 3,
+      status: 'active',
+      pack: 'mold-eco',
+      fields: { tolerance: '±0.05 mm', revEffectiveDate: '2026-12-12' },
+      acceptance: ['CNC cavity within 0.05 mm'],
+    },
+  ];
+  const basePerturbItems = [
+    {
+      key: 'DL-901',
+      summary: 'Hero banner',
+      status: 'In Progress',
+      statusCategory: 'indeterminate',
+      requirementId: 'REQ-P1',
+      snapshot: {
+        requirementVersion: 1,
+        capturedAt: '2026-12-01T00:00:00Z',
+        fields: { discountPct: '20%', offerPrice: 'TWD 1280', launchDate: '2026-12-12', skuList: ['SKU-A', 'SKU-B'] },
+        acceptance: ['Hero shows 20% off'],
+      },
+    },
+    {
+      key: 'DL-902',
+      summary: 'Tooling cavity',
+      status: 'In Progress',
+      statusCategory: 'indeterminate',
+      requirementId: 'REQ-P2',
+      snapshot: {
+        requirementVersion: 2,
+        capturedAt: '2026-12-01T00:00:00Z',
+        fields: { tolerance: '±0.10 mm', revEffectiveDate: '2026-12-01' },
+        acceptance: ['CNC cavity within 0.05 mm'],
+      },
+    },
+  ];
+  const perturbSig = (res) => res.findings.map((f) => `${f.id}|${f.ruleId}|${f.severity}`).sort().join(';;');
+  const baseSig = perturbSig(engine.scan({ requirements: basePerturbReqs, workItems: basePerturbItems, packs: ['campaign', 'mold-eco'], now: '2026-12-12T00:00:00Z' }));
+  const cloneData = (r, w) => ({ reqs: JSON.parse(JSON.stringify(r)), items: JSON.parse(JSON.stringify(w)) });
+  const variants = [
+    () => {
+      const { reqs, items } = cloneData(basePerturbReqs, basePerturbItems);
+      reqs[0].fields.discountPct = '２５％';
+      items[0].snapshot.fields.discountPct = '２０％';
+      return { reqs, items };
+    },
+    () => {
+      const { reqs, items } = cloneData(basePerturbReqs, basePerturbItems);
+      reqs[0].fields.discountPct = '  25 % \n';
+      items[0].snapshot.fields.offerPrice = '  TWD 1,280.00  ';
+      return { reqs, items };
+    },
+    () => {
+      const { reqs, items } = cloneData(basePerturbReqs, basePerturbItems);
+      reqs[1].fields.tolerance = '±50 μm';
+      items[1].snapshot.fields.tolerance = '+0.10mm / -0.10mm';
+      return { reqs, items };
+    },
+    () => {
+      const { reqs, items } = cloneData(basePerturbReqs, basePerturbItems);
+      reqs[0].fields.offerPrice = 'NT$ 1200.00';
+      items[0].snapshot.fields.offerPrice = '1280 TWD';
+      return { reqs, items };
+    },
+    () => {
+      const { reqs, items } = cloneData(basePerturbReqs, basePerturbItems);
+      reqs[0].fields.launchDate = '2026/12/12';
+      items[0].snapshot.fields.launchDate = '2026-12-12T00:00:00.000Z';
+      return { reqs, items };
+    },
+    () => {
+      const { reqs, items } = cloneData(basePerturbReqs, basePerturbItems);
+      reqs[0].fields.skuList = ['SKU-B', 'SKU-A'];
+      items[0].snapshot.fields.skuList = ['SKU-B', 'SKU-A'];
+      return { reqs, items };
+    },
+    () => {
+      const { reqs, items } = cloneData(basePerturbReqs, basePerturbItems);
+      return { reqs: reqs.reverse(), items: items.reverse() };
+    },
+    () => {
+      const { reqs, items } = cloneData(basePerturbReqs, basePerturbItems);
+      reqs[1].fields.tolerance = '+50 um / -50 μm';
+      reqs[0].fields.offerPrice = 'nt$   1,200';
+      return { reqs, items };
+    },
+  ];
+  let exactInvariantMatches = 0;
+  for (const buildVariant of variants) {
+    const { reqs, items: vItems } = buildVariant();
+    const vRes = engine.scan({ requirements: reqs, workItems: vItems, packs: ['campaign', 'mold-eco'], now: '2026-12-12T00:00:00Z' });
+    if (perturbSig(vRes) === baseSig) exactInvariantMatches += 1;
+  }
+  const invariantMatchRate = Math.round((exactInvariantMatches / variants.length) * 1000) / 1000;
 
   // 3. Security & UI Kit structural invariants
   const engineFiles = fs.readdirSync(path.join(root, 'src', 'engine')).filter((f) => f.endsWith('.js'));
@@ -138,7 +275,13 @@ function runBenchmark() {
       allElevenRulesCovered &&
       cleanVerify.ok === true &&
       tamperVerify.ok === false &&
+      merkleProofVerified === true &&
+      consistencyOk.consistent === true &&
+      rollbackCheck.consistent === false &&
+      forkCheck.consistent === false &&
+      invariantMatchRate === 1 &&
       rovo.ok === true &&
+      rovo.confirmationTicketSecurityVerified === true &&
       forgeImportsInEngine.length === 0 &&
       inlineStyleCount === 0 &&
       projectPageLines < 1700 &&
@@ -156,6 +299,11 @@ function runBenchmark() {
         allFourPacksDetected,
         engineMs,
       },
+      perturbationRobustness: {
+        variantsTested: variants.length,
+        exactInvariantMatches,
+        invariantMatchRate,
+      },
       ruleCoverage: {
         rulesExpected: ALL_RULES.length,
         rulesCovered: rulesCovered.length,
@@ -166,6 +314,11 @@ function runBenchmark() {
         ledgerMs,
         bundleVerified: cleanVerify.ok,
         tamperDetected: !tamperVerify.ok,
+        merkleRootComputed: Boolean(merkleRoot),
+        merkleProofVerified,
+        consistencyVerified: consistencyOk.consistent === true,
+        rollbackDetected: rollbackCheck.reason === 'LEDGER_ROLLBACK_DETECTED',
+        forkRewriteDetected: forkCheck.reason === 'LEDGER_FORK_OR_REWRITE_DETECTED',
       },
       rovoAndMcp: {
         ok: rovo.ok,
@@ -173,6 +326,8 @@ function runBenchmark() {
         rovoActionsVerified: rovo.rovoActionsVerified.length,
         mcpToolsVerified: rovo.mcpToolsVerified.length,
         stringConfirmForgeryBlockedCount: rovo.stringConfirmForgeryBlockedCount,
+        confirmationTicketSecurityVerified: rovo.confirmationTicketSecurityVerified,
+        untrustedDataIsolationVerified: rovo.untrustedDataIsolationVerified,
         promptInjectionBlocked: rovo.promptInjectionBlocked,
       },
       invariants: {

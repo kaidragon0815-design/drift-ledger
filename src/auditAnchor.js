@@ -5,6 +5,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { computeMerkleRoot } = require('./engine/ledger');
 
 const HMAC_SECRET_KEY = 'ledger:hmac-key';
 
@@ -183,6 +184,7 @@ function buildOfflineAuditBundle({ projectKey, entries = [], integrity = null, c
       totalEntries: list.length,
       lastSeq: (last && last.seq) || 0,
       headHash: (last && last.hash) || null,
+      merkleRoot: computeMerkleRoot(list),
       integrityStatus: (integrity && integrity.status) || 'unknown',
       legacyCount: (integrity && integrity.legacyCount) || 0,
       truncatedCount: (integrity && integrity.truncatedCount) || 0,

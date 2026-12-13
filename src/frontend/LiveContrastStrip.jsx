@@ -45,6 +45,9 @@ const staleBoxStyle = xcss({
   borderWidth: 'border.width',
   borderRadius: 'radius.small',
   padding: 'space.150',
+  flexGrow: 1,
+  width: '45%',
+  minWidth: '240px',
 });
 
 const latestBoxStyle = xcss({
@@ -54,6 +57,9 @@ const latestBoxStyle = xcss({
   borderWidth: 'border.width',
   borderRadius: 'radius.small',
   padding: 'space.150',
+  flexGrow: 1,
+  width: '45%',
+  minWidth: '240px',
 });
 
 export function LiveContrastStrip({

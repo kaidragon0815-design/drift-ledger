@@ -699,13 +699,21 @@ test('v3.3 smart matching, batchAutoLink, bulk actions, unlinkRequirement, RBAC 
   actions.setServiceFactory(() => svc);
   try {
     const confirmReq = await actions.acknowledgeDrift(
-      { projectKey: 'DL', findingId: ackTargetFinding.id, expiresAt: '2026-12-20' },
+      { projectKey: 'DL', findingId: ackTargetFinding.id, note: 'Approved via Rovo', expiresAt: '2026-12-20' },
       {},
     );
     assert.equal(confirmReq.confirmationRequired, true);
     assert.equal(confirmReq.action, 'acknowledge-drift');
+    assert.ok(confirmReq.confirmationTicket);
     const ackDone = await actions.acknowledgeDrift(
-      { projectKey: 'DL', findingId: ackTargetFinding.id, note: 'Approved via Rovo', expiresAt: '2026-12-20', confirmed: true },
+      {
+        projectKey: 'DL',
+        findingId: ackTargetFinding.id,
+        note: 'Approved via Rovo',
+        expiresAt: '2026-12-20',
+        confirmationTicket: confirmReq.confirmationTicket,
+        confirmed: true,
+      },
       {},
     );
     assert.equal(ackDone.ok, true);

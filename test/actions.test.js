@@ -154,7 +154,7 @@ test('service end-to-end with memory KVS + fake Jira + fake Confluence', async (
   assert.equal(saved.ok, true);
 
   const empty = await svc.getOverview({ projectKey: 'DL' });
-  assert.deepEqual(Object.keys(empty).sort(), ['config', 'configStale', 'demoLoaded', 'findings', 'lastScanAt', 'ledgerIntegrity', 'onboarding', 'permissions', 'reqTitles', 'score', 'summary', 'trend', 'warnings']);
+  assert.deepEqual(Object.keys(empty).sort(), ['config', 'configStale', 'demoLoaded', 'findings', 'lastScanAt', 'ledgerIntegrity', 'onboarding', 'permissions', 'reqTitles', 'score', 'summary', 'trend', 'warnings', 'workStatusSource']);
   assert.equal(empty.ledgerIntegrity.verified, false);
   assert.equal(empty.ledgerIntegrity.status, 'empty');
   assert.equal(empty.lastScanAt, null);

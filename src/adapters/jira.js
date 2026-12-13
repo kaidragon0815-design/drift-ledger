@@ -221,6 +221,32 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
     return issueToWorkItem(json);
   }
 
+  /**
+   * Live status/summary/assignee for many issues in at most ceil(n/100) calls (Jira bulk fetch, as the calling user).
+   * Keys the caller cannot see or that no longer exist are simply absent from the result (reported in `missing`).
+   */
+  async function getWorkItemsByKeys(issueKeys, { max = 200 } = {}) {
+    const keys = [...new Set((issueKeys || []).map((k) => String(k || '').trim().toUpperCase()).filter((k) => ISSUE_KEY_RE.test(k)))].slice(0, max);
+    const items = [];
+    const missing = [];
+    for (let i = 0; i < keys.length; i += 100) {
+      const chunk = keys.slice(i, i + 100);
+      const json = await requestJson(
+        route`/rest/api/3/issue/bulkfetch`,
+        { method: 'POST', body: JSON.stringify({ issueIdsOrKeys: chunk, fields: ['summary', 'status', 'assignee'] }) },
+        'Jira bulk fetch',
+      );
+      for (const issue of (json && json.issues) || []) {
+        if (issue && issue.key) items.push(issueToWorkItem(issue));
+      }
+      for (const err of (json && json.issueErrors) || []) {
+        if (err && err.issueIdOrKey) missing.push(String(err.issueIdOrKey));
+      }
+    }
+    Object.defineProperty(items, 'missing', { value: missing, enumerable: false });
+    return items;
+  }
+
   async function getLink(issueKey) {
     const key = assertIssueKey(issueKey);
     const res = await fetchWithRetry(() => asUser().requestJira(route`/rest/api/3/issue/${key}/properties/${LINK_PROPERTY}`, { headers: { Accept: 'application/json' } }));
@@ -564,6 +590,7 @@ function createJiraClient({ forge = forgeApi, asApp = false } = {}) {
   return {
     searchProjectIssues,
     getWorkItem,
+    getWorkItemsByKeys,
     getLink,
     setLink,
     deleteLinkProperty,

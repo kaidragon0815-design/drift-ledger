@@ -35,6 +35,18 @@ const checklistBoxStyle = xcss({
   padding: 'space.200',
 });
 
+const setupModeCardStyle = xcss({
+  backgroundColor: 'elevation.surface',
+  borderColor: 'color.border',
+  borderStyle: 'solid',
+  borderWidth: 'border.width',
+  borderRadius: 'radius.medium',
+  padding: 'space.200',
+  flexGrow: 1,
+  width: '45%',
+  minWidth: '240px',
+});
+
 const staleCardStyle = xcss({
   backgroundColor: 'color.background.danger',
   borderColor: 'color.border.danger',
@@ -42,6 +54,9 @@ const staleCardStyle = xcss({
   borderWidth: 'border.width',
   borderRadius: 'radius.small',
   padding: 'space.150',
+  flexGrow: 1,
+  width: '45%',
+  minWidth: '240px',
 });
 
 const latestCardStyle = xcss({
@@ -51,6 +66,9 @@ const latestCardStyle = xcss({
   borderWidth: 'border.width',
   borderRadius: 'radius.small',
   padding: 'space.150',
+  flexGrow: 1,
+  width: '45%',
+  minWidth: '240px',
 });
 
 const EXAMPLE_CATCHES = [
@@ -183,7 +201,7 @@ export function OnboardingHero({
 
         {/* Two setup modes side by side */}
         <Inline space="space.150" alignBlock="stretch" grow="fill" shouldWrap>
-          <Box xcss={checklistBoxStyle}>
+          <Box xcss={setupModeCardStyle}>
             <Stack space="space.050">
               <Inline space="space.075" alignBlock="center" shouldWrap>
                 <Text weight="semibold">Confluence Native (Zero-Egress)</Text>
@@ -194,7 +212,7 @@ export function OnboardingHero({
               </Text>
             </Stack>
           </Box>
-          <Box xcss={checklistBoxStyle}>
+          <Box xcss={setupModeCardStyle}>
             <Stack space="space.050">
               <Inline space="space.075" alignBlock="center" shouldWrap>
                 <Text weight="semibold">Notion Read-Only (Opt-in)</Text>

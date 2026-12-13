@@ -1024,7 +1024,22 @@ function createService(deps = {}) {
       .filter((s) => s.status !== 'resolved' && s.finding)
       .map((s) => withState(s))
       .sort(compareFindings);
-    const findings = enrichFindings(rawFindings, workMeta, reqTitles);
+    // Work item status changes after a scan (e.g. moved to Done), so refresh it live for the issues that carry
+    // active findings. Fresh scan results (extra.workMeta) are already current; any failure falls back to the snapshot.
+    let workStatusSource = extra.workMeta ? 'scan' : 'snapshot';
+    let liveMeta = {};
+    if (!extra.workMeta && typeof jira().getWorkItemsByKeys === 'function') {
+      const activeKeys = [...new Set(rawFindings.map((f) => f.workItemKey).filter(Boolean))];
+      if (activeKeys.length) {
+        try {
+          liveMeta = buildWorkMeta(await timings.track('jira', jira().getWorkItemsByKeys(activeKeys)));
+          workStatusSource = 'live';
+        } catch {
+          workStatusSource = 'snapshot';
+        }
+      }
+    }
+    const findings = enrichFindings(rawFindings, { ...workMeta, ...liveMeta }, reqTitles);
     const lastScanAt = (scanStatus && scanStatus.lastScanAt) || ledgerView.lastScanAt;
     const demoLoaded = Boolean(demo && demo.items && Object.keys(demo.items).length);
     const persistedWarnings = scanStatus && Array.isArray(scanStatus.warnings) ? scanStatus.warnings : [];
@@ -1050,6 +1065,7 @@ function createService(deps = {}) {
       ...(scanStatus ? { scanStatus: { ok: scanStatus.ok !== false, at: scanStatus.lastScanAt || scanStatus.at || null, mode: scanStatus.mode || 'manual', error: scanStatus.error || null } } : {}),
       configStale,
       reqTitles,
+      workStatusSource,
       ...(permissions ? { permissions } : {}),
     };
   }
@@ -2887,6 +2903,40 @@ function createService(deps = {}) {
     };
   }
 
+  // ---- Write confirmation tickets (Rovo / MCP writes) ----
+  // A write needs two calls: the first returns a preview plus a single-use ticket bound to the caller, the action
+  // and the exact arguments; the second must echo that ticket with confirmed=true. A ticket cannot be replayed,
+  // reused for different arguments (e.g. a swapped issue key) or redeemed after it expires.
+  const CONFIRM_TTL_MS = 10 * 60 * 1000;
+  const confirmOwner = (by) => crypto.createHash('sha256').update(String(by || 'anonymous')).digest('hex').slice(0, 24);
+  const sortedJson = (obj) => JSON.stringify(Object.keys(obj || {}).sort().reduce((acc, k) => ((acc[k] = obj[k]), acc), {}));
+  const confirmDigest = (action, args) => crypto.createHash('sha256').update(`${action}\n${sortedJson(args)}`).digest('hex');
+  const sameHex = (a, b) => {
+    if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length || !a.length) return false;
+    return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+  };
+
+  async function issueConfirmationTicket({ action, args, by }) {
+    const nonce = crypto.randomBytes(16).toString('hex');
+    const expiresAtMs = nowMs() + CONFIRM_TTL_MS;
+    await store.setConfirmTicket(confirmOwner(by), action, { nonce, digest: confirmDigest(action, args), expiresAtMs });
+    return { confirmationTicket: nonce, confirmationExpiresAt: new Date(expiresAtMs).toISOString() };
+  }
+
+  async function redeemConfirmationTicket({ action, args, by, ticket }) {
+    const owner = confirmOwner(by);
+    const rec = await store.getConfirmTicket(owner, action);
+    if (!rec) return { ok: false, reason: 'NO_PENDING_CONFIRMATION' };
+    if (!(Number(rec.expiresAtMs) > nowMs())) {
+      await store.deleteConfirmTicket(owner, action).catch(() => {});
+      return { ok: false, reason: 'CONFIRMATION_EXPIRED' };
+    }
+    if (!sameHex(rec.nonce, String(ticket || ''))) return { ok: false, reason: 'CONFIRMATION_TICKET_MISMATCH' };
+    if (!sameHex(rec.digest, confirmDigest(action, args))) return { ok: false, reason: 'CONFIRMATION_ARGS_CHANGED' };
+    await store.deleteConfirmTicket(owner, action);
+    return { ok: true };
+  }
+
   return {
     getAdminSettings,
     saveNotionToken,
@@ -2924,6 +2974,8 @@ function createService(deps = {}) {
     previewFixTask,
     listDrift,
     explainDrift,
+    issueConfirmationTicket,
+    redeemConfirmationTicket,
     store,
     timings: () => timings.snapshot(),
   };

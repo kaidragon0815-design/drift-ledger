@@ -168,6 +168,11 @@ modules:
           type: string
           required: true
           description: Requirement id from the requirement table, e.g. REQ-C01.
+        confirmationTicket:
+          title: Confirmation ticket
+          type: string
+          required: false
+          description: Single-use ticket returned by the previous call of this action. Send it back unchanged together with confirmed=true after the user said yes; it only works for the exact same inputs and expires after 10 minutes.
         confirmed:
           title: Confirmed by user
           type: boolean
@@ -200,6 +205,11 @@ modules:
           required: false
           description: Optional drifted Jira issue key so findings on unscanned projects
             can be recorded automatically.
+        confirmationTicket:
+          title: Confirmation ticket
+          type: string
+          required: false
+          description: Single-use ticket returned by the previous call of this action. Send it back unchanged together with confirmed=true after the user said yes; it only works for the exact same inputs and expires after 10 minutes.
         confirmed:
           title: Confirmed by user
           type: boolean
@@ -238,6 +248,11 @@ modules:
           type: string
           required: false
           description: Optional expiry date (YYYY-MM-DD) after which the acknowledgement expires and blocks shipping again.
+        confirmationTicket:
+          title: Confirmation ticket
+          type: string
+          required: false
+          description: Single-use ticket returned by the previous call of this action. Send it back unchanged together with confirmed=true after the user said yes; it only works for the exact same inputs and expires after 10 minutes.
         confirmed:
           title: Confirmed by user
           type: boolean
@@ -272,6 +287,11 @@ modules:
           type: string
           required: false
           description: Jira project key to scan, e.g. DL. Defaults to the project in context.
+        confirmationTicket:
+          title: Confirmation ticket
+          type: string
+          required: false
+          description: Single-use ticket returned by the previous call of this action. Send it back unchanged together with confirmed=true after the user said yes; it only works for the exact same inputs and expires after 10 minutes.
         confirmed:
           title: Confirmed by user
           type: boolean

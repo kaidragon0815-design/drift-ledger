@@ -596,6 +596,143 @@ function openSingleFinding(ledgerEntries, finding, { by = 'drift-ledger', note =
   );
 }
 
+function merkleLeafHash(entry) {
+  const digestInput = entry && entry.hash ? String(entry.hash) : computeEntryHash(entry || {}, null);
+  return crypto.createHash('sha256').update(`00:${digestInput}`).digest('hex');
+}
+
+function merkleNodeHash(leftHex, rightHex) {
+  return crypto.createHash('sha256').update(`01:${leftHex}:${rightHex}`).digest('hex');
+}
+
+/** Compute deterministic RFC 6962-style binary SHA-256 Merkle root over sorted ledger entries. */
+function computeMerkleRoot(entries) {
+  const list = sortedEntries(entries);
+  if (!list.length) return null;
+  let layer = list.map(merkleLeafHash);
+  while (layer.length > 1) {
+    const next = [];
+    for (let i = 0; i < layer.length; i += 2) {
+      if (i + 1 < layer.length) next.push(merkleNodeHash(layer[i], layer[i + 1]));
+      else next.push(layer[i]);
+    }
+    layer = next;
+  }
+  return layer[0];
+}
+
+/** Build an inclusion proof for a single entry seq so auditors can verify membership without full history. */
+function buildMerkleProof(entries, targetSeq) {
+  const list = sortedEntries(entries);
+  const seqNum = Number(targetSeq);
+  let idx = list.findIndex((e) => Number(e && e.seq) === seqNum);
+  if (idx === -1) return null;
+  let layer = list.map(merkleLeafHash);
+  const leafHash = layer[idx];
+  const steps = [];
+  while (layer.length > 1) {
+    const isRight = idx % 2 === 1;
+    const siblingIdx = isRight ? idx - 1 : idx + 1;
+    if (siblingIdx < layer.length) {
+      steps.push({ position: isRight ? 'left' : 'right', hash: layer[siblingIdx] });
+    }
+    const next = [];
+    for (let i = 0; i < layer.length; i += 2) {
+      if (i + 1 < layer.length) next.push(merkleNodeHash(layer[i], layer[i + 1]));
+      else next.push(layer[i]);
+    }
+    idx = Math.floor(idx / 2);
+    layer = next;
+  }
+  return { targetSeq: seqNum, leafHash, root: layer[0], steps };
+}
+
+/** Verify a single-entry Merkle inclusion proof against a known Merkle root. */
+function verifyMerkleProof(proof, expectedRoot) {
+  if (!proof || typeof proof.leafHash !== 'string' || !Array.isArray(proof.steps) || typeof expectedRoot !== 'string') {
+    return false;
+  }
+  let cur = proof.leafHash;
+  for (const step of proof.steps) {
+    if (!step || typeof step.hash !== 'string') return false;
+    if (step.position === 'left') cur = merkleNodeHash(step.hash, cur);
+    else if (step.position === 'right') cur = merkleNodeHash(cur, step.hash);
+    else return false;
+  }
+  return timingSafeHexEqual(cur, expectedRoot);
+}
+
+/**
+ * CT-style append-only consistency verification: checks that the current ledger strictly extends
+ * an externally anchored checkpoint { seq, headHash } without history rollback, deletion, or rewrite.
+ */
+function verifyConsistencyPrefix(entries, checkpoint) {
+  if (!checkpoint || checkpoint.seq === undefined || checkpoint.seq === null || !checkpoint.headHash) {
+    return { consistent: false, reason: 'INVALID_CHECKPOINT' };
+  }
+  const list = sortedEntries(entries);
+  const targetSeq = Number(checkpoint.seq);
+  const headSeq = list.length ? Number(list[list.length - 1].seq || 0) : 0;
+  if (!list.length || headSeq < targetSeq) {
+    return { consistent: false, reason: 'LEDGER_ROLLBACK_DETECTED', checkpointSeq: targetSeq, headSeq };
+  }
+  const found = list.find((e) => Number(e && e.seq) === targetSeq);
+  if (!found) {
+    return { consistent: false, reason: 'CHECKPOINT_SEQ_MISSING', checkpointSeq: targetSeq, headSeq };
+  }
+  const actualHash = typeof found.hash === 'string' ? found.hash : '';
+  if (!timingSafeHexEqual(actualHash, String(checkpoint.headHash))) {
+    return {
+      consistent: false,
+      reason: 'LEDGER_FORK_OR_REWRITE_DETECTED',
+      checkpointSeq: targetSeq,
+      headSeq,
+      expectedHash: String(checkpoint.headHash),
+      actualHash: actualHash || null,
+    };
+  }
+  return {
+    consistent: true,
+    checkpointSeq: found.seq,
+    headSeq,
+    newEntriesSinceCheckpoint: list.filter((e) => Number(e && e.seq) > targetSeq).length,
+  };
+}
+
+/** Compute per-rule noise health (exception/acknowledgement ratio) from replayed ledger state. */
+function computeRuleHealth(entries, { now } = {}) {
+  const state = replay(entries, { now });
+  const byRule = {};
+  let totalFindings = 0;
+  let totalAcknowledged = 0;
+  for (const st of state.values()) {
+    const ruleId = (st && st.finding && st.finding.ruleId) || 'UNKNOWN';
+    if (!byRule[ruleId]) byRule[ruleId] = { total: 0, open: 0, acknowledged: 0, resolved: 0, exceptionRate: 0 };
+    const bucket = byRule[ruleId];
+    bucket.total += 1;
+    totalFindings += 1;
+    if (st.status === 'acknowledged') {
+      bucket.acknowledged += 1;
+      totalAcknowledged += 1;
+    } else if (st.status === 'resolved') {
+      bucket.resolved += 1;
+    } else {
+      bucket.open += 1;
+    }
+  }
+  for (const bucket of Object.values(byRule)) {
+    bucket.exceptionRate = bucket.total ? Math.round((bucket.acknowledged / bucket.total) * 1000) / 1000 : 0;
+  }
+  return {
+    byRule,
+    summary: {
+      totalFindings,
+      acknowledged: totalAcknowledged,
+      exceptionRate: totalFindings ? Math.round((totalAcknowledged / totalFindings) * 1000) / 1000 : 0,
+    },
+  };
+}
+
 module.exports = {
   ENTRY_TYPES,
   CHUNK_SIZE,
@@ -612,6 +749,11 @@ module.exports = {
   computeStoredDigest,
   computeEntryHmac,
   verifyLedgerIntegrity,
+  computeMerkleRoot,
+  buildMerkleProof,
+  verifyMerkleProof,
+  verifyConsistencyPrefix,
+  computeRuleHealth,
   lastScanAt,
   lastSeq,
   chunkEntries,

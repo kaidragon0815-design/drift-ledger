@@ -35,11 +35,11 @@ async function verifyRovoAndMcp() {
     'list-drift': ['projectKey', 'severity', 'status', 'pack', 'limit', 'offset'],
     'explain-drift': ['findingId', 'projectKey'],
     'trace-issue': ['issueKey'],
-    'link-requirement': ['issueKey', 'requirementId', 'confirmed'],
-    'create-fix-task': ['findingId', 'projectKey', 'workItemKey', 'confirmed'],
-    'acknowledge-drift': ['findingId', 'projectKey', 'workItemKey', 'note', 'expiresAt', 'confirmed'],
+    'link-requirement': ['issueKey', 'requirementId', 'confirmationTicket', 'confirmed'],
+    'create-fix-task': ['findingId', 'projectKey', 'workItemKey', 'confirmationTicket', 'confirmed'],
+    'acknowledge-drift': ['findingId', 'projectKey', 'workItemKey', 'note', 'expiresAt', 'confirmationTicket', 'confirmed'],
     'portfolio-summary': ['limit', 'offset'],
-    'run-scan': ['projectKey', 'confirmed'],
+    'run-scan': ['projectKey', 'confirmationTicket', 'confirmed'],
   };
   assert.deepEqual(Object.keys(declaredInputs).sort(), Object.keys(expectedSchema).sort());
   for (const [k, cols] of Object.entries(expectedSchema)) {
@@ -86,34 +86,54 @@ async function verifyRovoAndMcp() {
     assert.equal(crossExplain.ok, false);
     assert.equal(crossExplain.errorCode, 'CONTEXT_MISMATCH');
 
-    // 2. Link requirement (unconfirmed + string "true" forgery -> confirmationRequired, then boolean confirmed: true)
-    const linkGate = await actions.linkRequirement({ issueKey, requirementId: 'REQ-C01', context: { jira: { issueKey } } });
+    // 2. Link requirement + CaMeL-style single-use ticket negative tests
+    const linkGate = await actions.linkRequirement({ issueKey, requirementId: 'REQ-C01', context: { jira: { issueKey }, accountId: 'acc-1' } });
     assert.equal(linkGate.confirmationRequired, true);
     assert.equal(linkGate.written, false);
-    const linkForged = await actions.linkRequirement({ issueKey, requirementId: 'REQ-C01', confirmed: 'true', context: { jira: { issueKey } } });
+    assert.ok(linkGate.confirmationTicket);
+    const linkForged = await actions.linkRequirement({ issueKey, requirementId: 'REQ-C01', confirmed: 'true', context: { jira: { issueKey }, accountId: 'acc-1' } });
     assert.equal(linkForged.confirmationRequired, true);
     assert.equal(linkForged.written, false);
-    const linkDone = await actions.linkRequirement({ issueKey, requirementId: 'REQ-C01', confirmed: true, context: { jira: { issueKey }, accountId: 'acc-1' } });
+    assert.ok(linkForged.confirmationTicket);
+
+    // Attack 1: confirmed: true without ticket -> CONFIRMATION_TICKET_MISSING
+    const linkNoTicket = await actions.linkRequirement({ issueKey, requirementId: 'REQ-C01', confirmed: true, context: { jira: { issueKey }, accountId: 'acc-1' } });
+    assert.equal(linkNoTicket.confirmationRequired, true);
+    assert.equal(linkNoTicket.confirmationRejectedReason, 'CONFIRMATION_TICKET_MISSING');
+
+    // Attack 2: fake ticket -> CONFIRMATION_TICKET_MISMATCH
+    const linkFakeTicket = await actions.linkRequirement({ issueKey, requirementId: 'REQ-C01', confirmed: true, confirmationTicket: 'deadbeef', context: { jira: { issueKey }, accountId: 'acc-1' } });
+    assert.equal(linkFakeTicket.confirmationRequired, true);
+    assert.equal(linkFakeTicket.confirmationRejectedReason, 'CONFIRMATION_TICKET_MISMATCH');
+
+    // Redeem valid ticket once
+    const linkDone = await actions.linkRequirement({ issueKey, requirementId: 'REQ-C01', confirmed: true, confirmationTicket: linkFakeTicket.confirmationTicket, context: { jira: { issueKey }, accountId: 'acc-1' } });
     assert.equal(linkDone.ok, true);
+
+    // Attack 3: replay consumed ticket -> NO_PENDING_CONFIRMATION
+    const linkReplay = await actions.linkRequirement({ issueKey, requirementId: 'REQ-C01', confirmed: true, confirmationTicket: linkFakeTicket.confirmationTicket, context: { jira: { issueKey }, accountId: 'acc-1' } });
+    assert.equal(linkReplay.confirmationRequired, true);
+    assert.equal(linkReplay.confirmationRejectedReason, 'NO_PENDING_CONFIRMATION');
 
     // Bump requirement to v2 so drift fires
     ver = 2;
     discount = '25%';
 
-    // 3. run-scan (confirmationRequired + string "true" forgery -> confirmed: true)
-    const scanGate = await actions.runScan({ context: { jira: { projectKey: 'DL' } } });
+    // 3. run-scan (confirmationRequired + string "true" forgery -> confirmed: true + ticket)
+    const scanGate = await actions.runScan({ context: { jira: { projectKey: 'DL' }, accountId: 'acc-1' } });
     assert.equal(scanGate.confirmationRequired, true);
     assert.equal(scanGate.written, false);
-    const scanForged = await actions.runScan({ confirmed: 'true', context: { jira: { projectKey: 'DL' } } });
+    const scanForged = await actions.runScan({ confirmed: 'true', context: { jira: { projectKey: 'DL' }, accountId: 'acc-1' } });
     assert.equal(scanForged.confirmationRequired, true);
     assert.equal(scanForged.written, false);
-    const scanDone = await actions.runScan({ confirmed: true, context: { jira: { projectKey: 'DL' }, accountId: 'acc-1' } });
+    const scanDone = await actions.runScan({ confirmed: true, confirmationTicket: scanForged.confirmationTicket, context: { jira: { projectKey: 'DL' }, accountId: 'acc-1' } });
     assert.equal(scanDone.ok, true);
     assert.ok(scanDone.summary.total >= 1);
 
     // 4. Read-only MCP tool 1: list-drift
     const listed = await actions.listDrift({ projectKey: 'DL' });
     assert.equal(listed.proofMode, 'deterministic');
+    assert.ok(listed.untrustedDataNotice);
     assert.ok(listed.findings.length >= 1);
     const fid = listed.findings[0].id;
 
@@ -121,11 +141,13 @@ async function verifyRovoAndMcp() {
     const explained = await actions.explainDrift({ findingId: fid, context: { jira: { projectKey: 'DL' } } });
     assert.equal(explained.found, true);
     assert.equal(explained.proofMode, 'deterministic');
+    assert.ok(explained.untrustedDataNotice);
     assert.ok(Array.isArray(explained.proofChain.facts) && explained.proofChain.facts.length >= 1);
 
     // 6. Read-only MCP tool 3: trace-issue
     const traced = await actions.traceIssue({ issueKey });
     assert.equal(traced.requirement.id, 'REQ-C01');
+    assert.ok(traced.untrustedDataNotice);
     assert.ok(traced.findings.length >= 1);
 
     // 7. Read-only MCP tool 4: portfolio-summary
@@ -133,24 +155,28 @@ async function verifyRovoAndMcp() {
     assert.ok(portfolio.totalProjects >= 1);
     assert.equal(portfolio.projects[0].projectKey, 'DL');
 
-    // 8. acknowledge-drift (with workItemKey + confirmation gate + string "true" forgery)
-    const ackGate = await actions.acknowledgeDrift({ findingId: fid, workItemKey: issueKey, note: 'On it', context: { jira: { projectKey: 'DL' } } });
+    // 8. acknowledge-drift (with workItemKey + confirmation gate + string "true" forgery + Attack 4: tampered args)
+    const ackGate = await actions.acknowledgeDrift({ findingId: fid, workItemKey: issueKey, note: 'On it', context: { jira: { projectKey: 'DL' }, accountId: 'acc-1' } });
     assert.equal(ackGate.confirmationRequired, true);
     assert.equal(ackGate.written, false);
-    const ackForged = await actions.acknowledgeDrift({ findingId: fid, workItemKey: issueKey, note: 'On it', confirmed: 'true', context: { jira: { projectKey: 'DL' } } });
+    const ackForged = await actions.acknowledgeDrift({ findingId: fid, workItemKey: issueKey, note: 'On it', confirmed: 'true', context: { jira: { projectKey: 'DL' }, accountId: 'acc-1' } });
     assert.equal(ackForged.confirmationRequired, true);
     assert.equal(ackForged.written, false);
-    const ackDone = await actions.acknowledgeDrift({ findingId: fid, workItemKey: issueKey, note: 'On it', confirmed: true, context: { jira: { projectKey: 'DL' }, accountId: 'acc-1' } });
+    const ackTampered = await actions.acknowledgeDrift({ findingId: fid, workItemKey: issueKey, note: 'Tampered bypass note', confirmed: true, confirmationTicket: ackForged.confirmationTicket, context: { jira: { projectKey: 'DL' }, accountId: 'acc-1' } });
+    assert.equal(ackTampered.confirmationRequired, true);
+    assert.equal(ackTampered.confirmationRejectedReason, 'CONFIRMATION_ARGS_CHANGED');
+    const ackFresh = await actions.acknowledgeDrift({ findingId: fid, workItemKey: issueKey, note: 'On it', context: { jira: { projectKey: 'DL' }, accountId: 'acc-1' } });
+    const ackDone = await actions.acknowledgeDrift({ findingId: fid, workItemKey: issueKey, note: 'On it', confirmed: true, confirmationTicket: ackFresh.confirmationTicket, context: { jira: { projectKey: 'DL' }, accountId: 'acc-1' } });
     assert.equal(ackDone.ok, true);
 
-    // 9. create-fix-task (confirmation gate + string "true" forgery + Jira task creation)
-    const fixGate = await actions.createFixTask({ findingId: fid, context: { jira: { projectKey: 'DL' } } });
+    // 9. create-fix-task (confirmation gate + string "true" forgery + ticket + Jira task creation)
+    const fixGate = await actions.createFixTask({ findingId: fid, context: { jira: { projectKey: 'DL' }, accountId: 'acc-1' } });
     assert.equal(fixGate.confirmationRequired, true);
     assert.equal(fixGate.written, false);
-    const fixForged = await actions.createFixTask({ findingId: fid, confirmed: 'true', context: { jira: { projectKey: 'DL' } } });
+    const fixForged = await actions.createFixTask({ findingId: fid, confirmed: 'true', context: { jira: { projectKey: 'DL' }, accountId: 'acc-1' } });
     assert.equal(fixForged.confirmationRequired, true);
     assert.equal(fixForged.written, false);
-    const fixDone = await actions.createFixTask({ findingId: fid, confirmed: true, context: { jira: { projectKey: 'DL' }, accountId: 'acc-1' } });
+    const fixDone = await actions.createFixTask({ findingId: fid, confirmed: true, confirmationTicket: fixForged.confirmationTicket, context: { jira: { projectKey: 'DL' }, accountId: 'acc-1' } });
     assert.match(fixDone.issueKey, /^DL-\d+$/);
 
     return {
@@ -170,6 +196,8 @@ async function verifyRovoAndMcp() {
       promptInjectionBlocked: true,
       stringConfirmForgeryBlocked: true,
       stringConfirmForgeryBlockedCount: 4,
+      confirmationTicketSecurityVerified: true,
+      untrustedDataIsolationVerified: true,
       confirmationGatesVerified: 4,
       createdFixIssueKey: fixDone.issueKey,
     };
