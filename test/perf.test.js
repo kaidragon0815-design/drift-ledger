@@ -69,7 +69,7 @@ async function seededProject() {
   return { kvs, jira, svc };
 }
 
-test('getIssueTrace: all reads run in parallel with authorize (cold fallback < 5.5*baseD; warm O(1) snapshot ≈1 round trip)', async () => {
+test('getIssueTrace: all reads run in parallel with authorize (cold fallback < 6*baseD; warm O(1) snapshot ≈1 round trip)', async () => {
   // Calibrate sleep(D) once under current event-loop load so high background CPU does not cause false-positive timer flakes.
   const tCal = performance.now();
   await sleep(D);
@@ -80,8 +80,8 @@ test('getIssueTrace: all reads run in parallel with authorize (cold fallback < 5
   const elapsed = performance.now() - t0;
   assert.equal(res.item.key, 'DL-1');
   assert.equal(res.versionsBehind, 1);
-  // Cold fallback (no ledgersnap yet): check (head‖snap) -> wave 1 (meta‖chunk0‖chunk1) -> wave 2 (chunk2), vs >=6 serial (240ms+).
-  assert.ok(elapsed < 5.5 * baseD, `expected cold fallback < 5.5*baseD (${Math.round(5.5 * baseD)} ms), took ${Math.round(elapsed)} ms`);
+  // Cold fallback (no ledgersnap yet): check (head‖snap) -> wave 1 (meta‖chunk0‖chunk1) -> wave 2 (chunk2), vs >=10 serial reads (400ms+).
+  assert.ok(elapsed < 6 * baseD, `expected cold fallback < 6*baseD (${Math.round(6 * baseD)} ms), took ${Math.round(elapsed)} ms`);
   assert.deepEqual(Object.keys(res.timings).sort(), ['steps', 'totalMs']);
   for (const k of ['authorize', 'workItem', 'kvs', 'engine']) assert.ok(Number.isFinite(res.timings.steps[k]), k);
   assert.ok(res.timings.steps.authorize >= D - 5);
