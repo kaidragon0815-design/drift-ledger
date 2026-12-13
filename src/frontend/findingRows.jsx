@@ -270,7 +270,7 @@ export function buildFindingRows({
                         onChange={() => toggleFindingSelection(sub.id)}
                       />
                       <Lozenge appearance={severityAppearance(sub.severity)}>{severityLabel(sub.severity)}</Lozenge>
-                      <Text size="small">{sub.title}</Text>
+                      <Text size="small">{sub.title || formatRuleLabel(sub.ruleId)}</Text>
                       <Button appearance="subtle" spacing="compact" onClick={() => setDetailFinding(sub)}>
                         Diff
                       </Button>

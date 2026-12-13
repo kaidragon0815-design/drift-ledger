@@ -18,6 +18,7 @@ import {
 import {
   evidenceView,
   formatRuleLabel,
+  isWorkItemDone,
   packShortLabel,
   severityAppearance,
   severityLabel,
@@ -111,13 +112,7 @@ export function ImpactRadarSection({
                               <Text weight="semibold">{group.requirementId}</Text>
                             )}
                             {f.workItemStatus ? (
-                              <Lozenge
-                                appearance={
-                                  f.workItemStatusCategory === 'done' || /done|closed|resolved|已完成|已結案|已關閉/i.test(f.workItemStatus)
-                                    ? 'success'
-                                    : 'inprogress'
-                                }
-                              >
+                              <Lozenge appearance={isWorkItemDone(f) ? 'success' : 'inprogress'}>
                                 {f.workItemStatus}
                               </Lozenge>
                             ) : null}

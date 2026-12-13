@@ -165,6 +165,8 @@ test('v3.7.0 Rovo 4/4 string-confirm forgery block & end-to-end self-audit bench
   assert.equal(bench.ok, true);
   assert.equal(bench.scaleBenchmark.zeroFalsePositives, true);
   assert.equal(bench.scaleBenchmark.allFourPacksDetected, true);
+  assert.equal(bench.ruleCoverage.rulesExpected, 11);
+  assert.equal(bench.ruleCoverage.allElevenRulesCovered, true);
   assert.ok(bench.scaleBenchmark.engineMs < 500, `engine scan in ${bench.scaleBenchmark.engineMs} ms`);
   assert.equal(bench.ledgerSecurity.bundleVerified, true);
   assert.equal(bench.ledgerSecurity.tamperDetected, true);

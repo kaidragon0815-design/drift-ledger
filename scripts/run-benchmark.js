@@ -10,6 +10,7 @@ const timing = require('../src/timing');
 timing.setTimingSink(() => {});
 
 const engine = require('../src/engine');
+const { buildDemoDataset } = require('../src/demo/loader');
 const { verifyBundleObject } = require('./verify-bundle');
 const { verifyRovoAndMcp } = require('./verify-rovo-actions');
 
@@ -75,6 +76,33 @@ function runBenchmark() {
   const detectedPacks = new Set(scanRes.findings.map((f) => f && f.pack).filter(Boolean));
   const allFourPacksDetected = packs.every((p) => detectedPacks.has(p));
 
+  // Rule coverage: deterministic demo dataset (phase 2, all scenarios) + one dangling link exercises all 11 rules
+  const ALL_RULES = [
+    'REQ_CHANGED_AFTER_START',
+    'KEY_FIELD_MISMATCH',
+    'DONE_BUT_DEPRECATED',
+    'ORPHAN_WORK_ITEM',
+    'UNCOVERED_REQUIREMENT',
+    'ACCEPTANCE_CHANGED',
+    'DANGLING_LINK',
+    'CAMPAIGN_CREATIVE_STALE',
+    'SUPERSEDED_REVISION',
+    'UNAPPROVED_PROOF_IN_PRODUCTION',
+    'TERMS_NOT_EFFECTIVE',
+  ];
+  const demo = buildDemoDataset({ scenario: 'all', phase: 2 });
+  const danglingItem = {
+    key: 'DEMO-999',
+    summary: 'Linked to a requirement that no source returns any more',
+    status: 'In Progress',
+    statusCategory: 'indeterminate',
+    requirementId: 'REQ-GONE-1',
+    snapshot: { requirementVersion: 1, capturedAt: '2026-12-01T00:00:00Z', fields: {} },
+  };
+  const coverageRes = engine.scan({ ...demo, workItems: [...demo.workItems, danglingItem], now: '2026-12-06T01:00:00.000Z' });
+  const rulesCovered = ALL_RULES.filter((r) => (coverageRes.summary.byRule[r] || 0) >= 1);
+  const allElevenRulesCovered = rulesCovered.length === ALL_RULES.length;
+
   // 2. Cryptographic dual-digest + HMAC ledger applyScan + offline tamper test (200 findings)
   const hmacKey = '0123456789abcdef'.repeat(4);
   const sampleFindings = scanRes.findings.slice(0, 200);
@@ -107,6 +135,7 @@ function runBenchmark() {
       scanRes.findings.length > 0 &&
       zeroFalsePositives &&
       allFourPacksDetected &&
+      allElevenRulesCovered &&
       cleanVerify.ok === true &&
       tamperVerify.ok === false &&
       rovo.ok === true &&
@@ -126,6 +155,11 @@ function runBenchmark() {
         zeroFalsePositives,
         allFourPacksDetected,
         engineMs,
+      },
+      ruleCoverage: {
+        rulesExpected: ALL_RULES.length,
+        rulesCovered: rulesCovered.length,
+        allElevenRulesCovered,
       },
       ledgerSecurity: {
         entriesSealed: entries.length,
