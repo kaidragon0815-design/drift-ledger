@@ -7,7 +7,6 @@ import {
   Box,
   Button,
   ButtonGroup,
-  Grid,
   Heading,
   Inline,
   Link,
@@ -115,7 +114,7 @@ export function LiveContrastStrip({
             ) : null}
           </ButtonGroup>
         </Inline>
-        <Grid templateColumns="1fr 1fr" columnGap="space.150">
+        <Inline space="space.150" alignBlock="stretch" grow="fill" shouldWrap>
           <Box xcss={staleBoxStyle}>
             <Stack space="space.050">
               <Text size="small" color="color.text.subtle" weight="semibold">
@@ -132,7 +131,7 @@ export function LiveContrastStrip({
               <Heading size="small">{nowRequired}</Heading>
             </Stack>
           </Box>
-        </Grid>
+        </Inline>
         <Inline spread="space-between" alignBlock="center" shouldWrap>
           <Text size="small" color="color.text.subtle">
             {exposure || top.title || formatRuleLabel(top.ruleId)}

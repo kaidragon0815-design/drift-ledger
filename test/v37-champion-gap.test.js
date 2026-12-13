@@ -119,6 +119,38 @@ test('v3.7.0 ledger stableJson handles undefined fields across KVS JSON round-tr
   assert.equal(integrity.verified, true, integrity.reason || 'verified');
 });
 
+test('v3.7.3 every @forge/react named import in the frontend is actually exported by the installed UI Kit (no React #130 crashes)', () => {
+  const uiKitOut = path.join(__dirname, '..', 'node_modules', '@forge', 'react', 'out');
+  let dts = '';
+  (function walk(d) {
+    for (const f of fs.readdirSync(d)) {
+      const p = path.join(d, f);
+      if (fs.statSync(p).isDirectory()) walk(p);
+      else if (p.endsWith('.d.ts')) dts += `${fs.readFileSync(p, 'utf8')}\n`;
+    }
+  })(uiKitOut);
+  const exported = new Set();
+  for (const m of dts.matchAll(/export\s+(?:declare\s+)?(?:const|function|class)\s+([A-Za-z_]\w*)/g)) exported.add(m[1]);
+  for (const m of dts.matchAll(/export\s*\{([^}]*)\}/g)) {
+    for (const part of m[1].split(',')) {
+      const name = part.trim().split(/\s+as\s+/).pop().trim();
+      if (name) exported.add(name);
+    }
+  }
+  const feDir = path.join(__dirname, '..', 'src', 'frontend');
+  const missing = [];
+  for (const f of fs.readdirSync(feDir).filter((x) => x.endsWith('.jsx'))) {
+    const src = fs.readFileSync(path.join(feDir, f), 'utf8');
+    const m = src.match(/import\s+(?:ForgeReconciler,\s*)?\{([^}]+)\}\s+from\s+'@forge\/react'/);
+    if (!m) continue;
+    for (const name of m[1].split(',').map((s) => s.trim()).filter(Boolean)) {
+      if (!exported.has(name)) missing.push(`${f}: ${name}`);
+    }
+  }
+  assert.ok(exported.has('Inline') && exported.has('Box'), 'UI Kit export scan is working');
+  assert.deepEqual(missing, [], `UI Kit components not exported by @forge/react: ${missing.join(', ')}`);
+});
+
 test('v3.7.0 helpers.jsx computeProjectRiskTelemetry & Chinese Done status consistency', async () => {
   const { computeProjectRiskTelemetry, isWorkItemDone } = await helpers();
   assert.equal(isWorkItemDone({ workItemStatus: '已完成', workItemStatusCategory: 'indeterminate' }), true);

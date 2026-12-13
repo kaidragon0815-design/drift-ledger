@@ -6,7 +6,6 @@ import React, { useState } from 'react';
 import {
   Box,
   Button,
-  Grid,
   Heading,
   Icon,
   Inline,
@@ -158,7 +157,7 @@ export function OnboardingHero({
                 ))}
               </Inline>
             </Inline>
-            <Grid templateColumns="1fr 1fr" columnGap="space.150">
+            <Inline space="space.150" alignBlock="stretch" grow="fill" shouldWrap>
               <Box xcss={staleCardStyle}>
                 <Stack space="space.050">
                   <Text size="small" color="color.text.subtle" weight="semibold">
@@ -175,7 +174,7 @@ export function OnboardingHero({
                   <Heading size="small">{example.nowValue}</Heading>
                 </Stack>
               </Box>
-            </Grid>
+            </Inline>
             <Text size="small" color="color.text.subtle">
               {example.impact}
             </Text>
@@ -183,7 +182,7 @@ export function OnboardingHero({
         </Box>
 
         {/* Two setup modes side by side */}
-        <Grid templateColumns="1fr 1fr" columnGap="space.150">
+        <Inline space="space.150" alignBlock="stretch" grow="fill" shouldWrap>
           <Box xcss={checklistBoxStyle}>
             <Stack space="space.050">
               <Inline space="space.075" alignBlock="center" shouldWrap>
@@ -210,7 +209,7 @@ export function OnboardingHero({
               </Text>
             </Stack>
           </Box>
-        </Grid>
+        </Inline>
 
         {/* 3-step onboarding checklist */}
         <Box xcss={checklistBoxStyle}>

@@ -7,7 +7,6 @@ import {
   Box,
   Button,
   DynamicTable,
-  Grid,
   Inline,
   Label,
   Lozenge,
@@ -75,7 +74,7 @@ export function FindingsSection({
 }) {
   return (
     <Stack space="space.150">
-      <Grid templateColumns="2fr 1fr 1fr 1fr auto" columnGap="space.100" alignItems="end">
+      <Inline space="space.100" alignBlock="end" shouldWrap>
         <Stack space="space.050">
           <Label labelFor="findings-search">Search findings</Label>
           <Textfield
@@ -149,7 +148,7 @@ export function FindingsSection({
             </Button>
           ) : null}
         </Inline>
-      </Grid>
+      </Inline>
 
       {batchAutoPreview ? (
         <Box xcss={checklistBoxStyle}>

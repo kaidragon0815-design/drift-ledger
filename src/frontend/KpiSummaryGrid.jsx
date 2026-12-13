@@ -5,7 +5,6 @@
 import React from 'react';
 import {
   Box,
-  Grid,
   Heading,
   Inline,
   Lozenge,
@@ -141,7 +140,7 @@ export function KpiSummaryGrid({
         </Stack>
       </Box>
 
-      <Grid templateColumns="repeat(4, 1fr)" columnGap="space.200">
+      <Inline space="space.200" alignBlock="stretch" grow="fill" shouldWrap>
         <Pressable
           xcss={(severityFilter?.value || 'all') === 'all' ? summaryCardActiveStyle : summaryCardStyle}
           onClick={() => onToggleKpiSeverity(null)}
@@ -201,7 +200,7 @@ export function KpiSummaryGrid({
             </Text>
           </Stack>
         </Pressable>
-      </Grid>
+      </Inline>
     </Stack>
   );
 }

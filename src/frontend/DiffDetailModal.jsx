@@ -6,7 +6,6 @@ import React from 'react';
 import {
   Box,
   Button,
-  Grid,
   Heading,
   Inline,
   Link,
@@ -141,7 +140,7 @@ export function DiffDetailModal({ finding, isPreviewMode = false, onClose, onAck
                             ) : null}
                           </Inline>
                         </Inline>
-                        <Grid templateColumns="1fr 1fr" columnGap="space.150">
+                        <Inline space="space.150" alignBlock="stretch" grow="fill" shouldWrap>
                           <Box xcss={diffBoxOldStyle}>
                             <Stack space="space.050">
                               <Text size="small" color="color.text.subtle" weight="semibold">
@@ -158,7 +157,7 @@ export function DiffDetailModal({ finding, isPreviewMode = false, onClose, onAck
                               {renderDiffValue(evRow.nowRequired)}
                             </Stack>
                           </Box>
-                        </Grid>
+                        </Inline>
                         {evRow.wordDiff ? (
                           <Stack space="space.050">
                             {Array.isArray(evRow.wordDiff.segments) && evRow.wordDiff.segments.length ? (
